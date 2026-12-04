@@ -1351,27 +1351,62 @@ pub fn dialog_field_on(
         // Mixed case at the same size the reference window labels its fields
         // with. A field label is read alongside the value under it, not
         // announced.
+        .child(field_label(name.clone()))
         .child(
-            crate::Label::new(name.clone())
-                .size(crate::LabelSize::Small)
-                .color(crate::Color::Muted),
-        )
-        .child(
-            gpui::div()
-                .w_full()
-                .debug_selector(move || format!("DIALOG-FIELD-{name}"))
-                .bg(ground)
-                .rounded_lg()
+            field_box(name, ground)
                 // A minimum rather than a fixed height, with the line centred in
                 // it: a fixed box stops fitting the moment the text scale moves.
                 .when(!tall, |field| field.flex().items_center().min_h(px(34.)))
                 .when(tall, |field| field.min_h(px(84.)))
-                .px_2()
-                .py_1()
-                .border_1()
-                .border_color(border_dim())
                 .child(inside),
         )
+}
+
+/// A field that takes every row the window has left under its label, instead
+/// of the height of what it holds.
+///
+/// For the one big input a dialog exists for -- a pasted script -- where a
+/// fixed or content-sized box leaves the window's height unused and does not
+/// follow the window as it is resized. The caller's input must itself fill the
+/// box (`size_full`), since a multi-line editor has no height of its own.
+pub fn dialog_field_fill(
+    name: impl Into<crate::SharedString>,
+    cx: &App,
+    inside: impl gpui::IntoElement,
+) -> gpui::Div {
+    let name = name.into();
+    gpui::div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .gap_1()
+        .child(field_label(name.clone()))
+        .child(
+            field_box(name, cx.theme().colors().editor_background)
+                .flex_1()
+                .min_h(px(84.))
+                .child(inside),
+        )
+}
+
+fn field_label(name: crate::SharedString) -> crate::Label {
+    crate::Label::new(name)
+        .size(crate::LabelSize::Small)
+        .color(crate::Color::Muted)
+}
+
+fn field_box(name: crate::SharedString, ground: Hsla) -> gpui::Div {
+    gpui::div()
+        .w_full()
+        .debug_selector(move || format!("DIALOG-FIELD-{name}"))
+        .bg(ground)
+        .rounded_lg()
+        .px_2()
+        .py_1()
+        .border_1()
+        .border_color(border_dim())
 }
 
 /// The floor every labelled action in a dialog footer is sized to, so a row of

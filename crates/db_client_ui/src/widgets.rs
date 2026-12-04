@@ -30,6 +30,16 @@ pub(crate) fn dialog_surface(name: impl Into<SharedString>, window: &Window, cx:
     cyberpunk::dialog_shell(name, window, cx).occlude()
 }
 
+/// [`dialog_surface`] for a window whose one big input should use all the room
+/// the editor window gives it, and follow that window as it is resized.
+pub(crate) fn dialog_surface_large(
+    name: impl Into<SharedString>,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    cyberpunk::dialog_shell_large(name, window, cx).occlude()
+}
+
 /// Wraps a single-line editor in the bordered field chrome shared by the
 /// database client's dialogs, so every text input reads the same. The caller
 /// still sets the width (`flex_1`, `w(...)`) and any `debug_selector`.

@@ -4,7 +4,7 @@ use db_client::connection::ConnectionId;
 use editor::Editor;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Window,
-    prelude::*, px,
+    prelude::*,
 };
 use ui::{
     Button, Icon, IconName, Label, LabelSize, PopoverMenu, PopoverMenuHandle, cyberpunk, prelude::*,
@@ -299,7 +299,7 @@ impl Focusable for ExecDialog {
 
 impl Render for ExecDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::widgets::dialog_surface("Exec SQL", window, cx)
+        crate::widgets::dialog_surface_large("Exec SQL", window, cx)
             .track_focus(&self.focus_handle)
             .key_context("ExecDialog")
             .child(crate::widgets::dialog_header(
@@ -315,11 +315,10 @@ impl Render for ExecDialog {
                 cyberpunk::dialog_body().child(
                     v_flex()
                         .id("exec-dialog-body")
-                        .w_full()
-                        .px_3()
-                        .pb_3()
-                        .gap_2()
-                        .overflow_y_scroll()
+                        .size_full()
+                        .px_2()
+                        .pb_2()
+                        .gap_1()
                         .child(
                             Label::new(
                                 "Runs a script of one or more statements sequentially, \
@@ -328,13 +327,13 @@ impl Render for ExecDialog {
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                         )
-                        .child(cyberpunk::dialog_field(
+                        .child(cyberpunk::dialog_field_fill(
                             "Script",
-                            true,
                             cx,
-                            // A definite height, because a multi-line editor has
-                            // none of its own and would otherwise paint a sliver.
-                            div().w_full().h(px(220.)).child(self.sql_editor.clone()),
+                            // The box has a definite size from the flex layout,
+                            // which a multi-line editor needs to avoid painting
+                            // a sliver.
+                            div().size_full().child(self.sql_editor.clone()),
                         )),
                 ),
             )
@@ -513,6 +512,7 @@ mod tests {
     const BORDER_AND_A_LITTLE: gpui::Pixels = px(1.5);
 
     use super::*;
+    use gpui::px;
 
     #[test]
     fn split_sql_statements_separates_a_multi_statement_script() {
@@ -816,6 +816,61 @@ mod tests {
             footer.bottom(),
             header.bottom(),
             shell.bottom()
+        );
+    }
+
+    #[gpui::test]
+    async fn the_script_field_follows_the_window_and_leaves_thin_margins(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        let window = cx.add_window(|window, cx| ExecDialog::new("qa".into(), window, cx));
+        let cx = &mut gpui::VisualTestContext::from_window(*window, cx);
+
+        let measure = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let shell = cx
+                .debug_bounds("DIALOG-SHELL")
+                .expect("the dialog shell is painted");
+            let field = cx
+                .debug_bounds("DIALOG-FIELD-Script")
+                .expect("the script field is painted");
+            (shell, field)
+        };
+
+        cx.simulate_resize(gpui::size(px(1400.), px(1000.)));
+        let (tall_shell, tall_field) = measure(cx);
+        cx.simulate_resize(gpui::size(px(1000.), px(600.)));
+        let (short_shell, short_field) = measure(cx);
+
+        assert!(
+            tall_field.size.height > short_field.size.height + px(300.),
+            "the script field is {:?} tall in a 1000px window and {:?} in a 600px one, so it \
+             does not follow the window",
+            tall_field.size.height,
+            short_field.size.height
+        );
+        assert!(
+            tall_field.size.width > short_field.size.width + px(300.),
+            "the script field is {:?} wide in a 1400px window and {:?} in a 1000px one",
+            tall_field.size.width,
+            short_field.size.width
+        );
+        let side_margin = tall_field.left() - tall_shell.left();
+        assert!(
+            side_margin <= px(16.) && tall_shell.right() - tall_field.right() <= px(16.),
+            "the field is {side_margin:?} from the left edge of the dialog, a wide frame"
+        );
+        assert!(
+            short_field.size.height > px(220.) && short_field.bottom() < short_shell.bottom(),
+            "the field is {:?} tall in a short window and must stay inside {:?}",
+            short_field.size.height,
+            short_shell.bottom()
         );
     }
 
