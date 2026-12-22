@@ -6,7 +6,7 @@ use language::Buffer;
 use project::{InProcessSemantics, InProcessSemanticsContext, InProcessSpan};
 use ruff_db::files::{File, FilePath};
 use ruff_db::source::source_text;
-use ruff_text_size::TextRange;
+use ruff_text_size::{TextLen as _, TextRange, TextSize};
 use text::PointUtf16;
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use util::ResultExt as _;
@@ -51,19 +51,46 @@ fn spans_of(
     (!spans.is_empty()).then_some(spans)
 }
 
+/// The module the name stands for. After `import a.b`, `ty` takes the `a` of
+/// `a.b.c` to be defined by that import and leads to `b`, and the `b` to `a`;
+/// the type it gives either name is the right module.
+fn module_meant(database: &ProjectDatabase, file: File, offset: TextSize) -> Option<File> {
+    let found = ty_ide::goto_type_definition(database, database.program_file(file), offset)?;
+    let mut targets = found.value.into_iter();
+    let only = targets.next()?;
+    let whole_file = TextRange::up_to(source_text(database, only.file()).as_str().text_len());
+    (targets.next().is_none() && only.full_range() == whole_file).then(|| only.file())
+}
+
+/// What a module is called, which is the same for a stub and for its source.
+fn module_name(database: &ProjectDatabase, file: File) -> Option<String> {
+    let path = Path::new(file.path(database).as_str());
+    let stem = path.file_stem()?;
+    let name = match stem == "__init__" {
+        true => path.parent()?.file_name()?,
+        false => stem,
+    };
+    Some(name.to_string_lossy().into_owned())
+}
+
 /// Where the name is defined. `ty` itself goes on from a stub to the source it
 /// describes, where the interpreter has that; what is written in C has none.
 pub(crate) fn definitions_of(project: &PythonProject, asked: &Asked) -> Option<Vec<InProcessSpan>> {
     project.ask(&asked.path, &asked.text, |database, file| {
         let found = ty_ide::goto_definition(database, database.program_file(file), asked.offset)?;
-        spans_of(
-            database,
-            found
-                .value
-                .into_iter()
-                .map(|target| (target.file(), target.focus_range())),
-            Some(&project.stubs),
-        )
+        let mut places: Vec<_> = found
+            .value
+            .into_iter()
+            .map(|target| (target.file(), target.focus_range()))
+            .collect();
+        if let [(named, range)] = places.as_slice()
+            && range.is_empty()
+            && let Some(module) = module_meant(database, file, asked.offset)
+            && module_name(database, module) != module_name(database, *named)
+        {
+            places = vec![(module, TextRange::default())];
+        }
+        spans_of(database, places, Some(&project.stubs))
     })
 }
 
@@ -176,7 +203,6 @@ mod tests {
     use language::{LanguageName, Toolchain};
     use project::{Project, ProjectPath};
     use ruff_db::system::SystemPathBuf;
-    use ruff_text_size::TextSize;
     use settings::SettingsStore;
     use std::path::PathBuf;
     use util::rel_path::RelPath;
@@ -235,6 +261,28 @@ mod tests {
             from_the_stub.iter().all(|span| span.text == "Sized"),
             "{from_the_stub:?}"
         );
+    }
+
+    #[test]
+    fn each_part_of_a_dotted_module_leads_to_its_own_file() {
+        const ASKING: &str = "import shop.till\n\nshop.till.pay()\n";
+        let (_held, root) = a_directory();
+        let shop = root.join("shop");
+        std::fs::create_dir(&shop).expect("a package");
+        std::fs::write(shop.join("__init__.py"), "").expect("its own file");
+        std::fs::write(shop.join("till.py"), "def pay():\n    pass\n").expect("a module");
+        let path = root.join("asking.py");
+        std::fs::write(&path, ASKING).expect("a file to ask about");
+        let project = PythonProject::discover(&root).expect("a project");
+
+        for (name, file) in [
+            ("shop", "__init__.py"),
+            ("till", "till.py"),
+            ("pay", "till.py"),
+        ] {
+            let led_to = the_only(definitions_of(&project, &asked_at(&path, ASKING, name)));
+            assert_eq!(led_to.path, shop.join(file), "{name}");
+        }
     }
 
     #[test]
