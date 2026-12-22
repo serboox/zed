@@ -91,6 +91,7 @@ struct Occurrence {
 }
 
 struct SourceFile {
+    language: String,
     text: String,
     tree: Tree,
 }
@@ -109,7 +110,11 @@ impl SourceFile {
             .set_language(&languages::grammar_parsing(language)?)
             .ok()?;
         let tree = parser.parse(&text, None)?;
-        Some(Self { text, tree })
+        Some(Self {
+            language: language.to_string(),
+            text,
+            tree,
+        })
     }
 
     fn line(&self, row: u32) -> &str {
@@ -170,9 +175,37 @@ impl SourceFile {
         }
     }
 
+    /// What is declared at `at` with everything it is written inside of, as in
+    /// `Shelf.sell.price`.
+    fn python_name_at(&self, at: Position) -> Vec<&str> {
+        let mut names = vec![self.word_at(at)];
+        let mut node = self.node_at(at);
+        while let Some(current) = node {
+            node = current.parent();
+            if !matches!(current.kind(), "class_definition" | "function_definition") {
+                continue;
+            }
+            let Some(name) = current.child_by_field_name("name") else {
+                continue;
+            };
+            let start = name.start_position();
+            if (start.row, start.column) != (at.row as usize, at.column as usize) {
+                names.push(name.utf8_text(self.text.as_bytes()).unwrap_or_default());
+            }
+        }
+        names.reverse();
+        names
+    }
+
     fn is_one_declaration(&self, one: Position, other: Position) -> bool {
         if one.row == other.row {
             return true;
+        }
+        // A name assigned twice in one scope is one thing, as are a property
+        // and its setter; what surrounds two names says nothing here.
+        if self.language == "python" {
+            return !self.word_at(one).is_empty()
+                && self.python_name_at(one) == self.python_name_at(other);
         }
         let (first, second) = (self.declaration_at(one), self.declaration_at(other));
         let is_above = |at: Position, node: Option<Node>| {
@@ -229,7 +262,10 @@ impl SourceFile {
 
     fn occurrences(&self, language: &str, path: &Arc<str>) -> Vec<Occurrence> {
         let text = self.text.as_bytes();
-        let packages = per_language::foreign_qualifiers(language, self.tree.root_node(), text, "");
+        let packages = match language {
+            "python" => self.python_modules_imported(),
+            _ => per_language::foreign_qualifiers(language, self.tree.root_node(), text, ""),
+        };
         let mut found = Vec::new();
         self.each_leaf(|steps| {
             let Some(leaf) = steps.last() else {
@@ -250,7 +286,10 @@ impl SourceFile {
             if name.is_empty()
                 || name == "_"
                 || language == "java" && name == "var"
-                || is_no_use(steps, name)
+                || match language {
+                    "python" => is_no_use_in_python(steps),
+                    _ => is_no_use(steps, name),
+                }
             {
                 return;
             }
@@ -266,6 +305,30 @@ impl SourceFile {
             });
         });
         found
+    }
+
+    /// The names an `import shop` or an `import shop.shelves as shelves` gives
+    /// to modules. What a `from` brings in may be anything.
+    fn python_modules_imported(&self) -> HashSet<String> {
+        let mut modules = HashSet::new();
+        let mut walking = vec![self.tree.root_node()];
+        while let Some(node) = walking.pop() {
+            if node.kind() != "import_statement" {
+                walking.extend(node.named_children(&mut node.walk()));
+                continue;
+            }
+            for named in node.children_by_field_name("name", &mut node.walk()) {
+                let name = match named.kind() {
+                    "aliased_import" => named.child_by_field_name("alias"),
+                    _ => named.named_child(0),
+                };
+                if let Some(name) = name.and_then(|name| name.utf8_text(self.text.as_bytes()).ok())
+                {
+                    modules.insert(name.to_string());
+                }
+            }
+        }
+        modules
     }
 
     /// Hands over every leaf with all the nodes it is in, outermost first.
@@ -333,6 +396,7 @@ fn is_a_function_kind(kind: &str) -> bool {
             | "func_literal"
             | "function_definition"
             | "lambda_expression"
+            | "lambda"
             | "constructor_declaration"
             | "compact_constructor_declaration"
             | "static_initializer"
@@ -469,6 +533,52 @@ fn is_no_use(steps: &[Step], name: &str) -> bool {
     }
 }
 
+/// The same for Python, whose grammar calls nearly every name an `identifier`
+/// and leaves it to the nodes around to say what it is.
+fn is_no_use_in_python(steps: &[Step]) -> bool {
+    let [before @ .., leaf] = steps else {
+        return true;
+    };
+    // `(first, *rest)` binds what the pattern around it does.
+    let mut around = before.iter().rev().skip_while(|step| {
+        matches!(
+            step.node.kind(),
+            "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern"
+        )
+    });
+    let Some(parent) = around.next() else {
+        return true;
+    };
+    let field = match before.last() {
+        Some(direct) if direct.node == parent.node => leaf.field,
+        _ => before
+            .iter()
+            .rev()
+            .take_while(|step| step.node != parent.node)
+            .last()
+            .and_then(|step| step.field),
+    };
+    match (parent.node.kind(), field) {
+        ("keyword_argument", Some("name")) => false,
+        (_, Some("name" | "alias")) => true,
+        (
+            "assignment" | "for_statement" | "for_in_clause" | "type_alias_statement",
+            Some("left"),
+        ) => true,
+        (
+            "parameters"
+            | "lambda_parameters"
+            | "typed_parameter"
+            | "dictionary_splat_pattern"
+            | "as_pattern_target"
+            | "global_statement"
+            | "nonlocal_statement",
+            _,
+        ) => true,
+        _ => false,
+    }
+}
+
 fn how_it_is_written(steps: &[Step], text: &[u8], packages: &HashSet<String>) -> Written {
     let [before @ .., leaf] = steps else {
         return Written::Plain;
@@ -485,6 +595,10 @@ fn how_it_is_written(steps: &[Step], text: &[u8], packages: &HashSet<String>) ->
     match (parent.node.kind(), leaf.field) {
         ("selector_expression", Some("field")) => match text_of("operand") {
             Some(operand) if packages.contains(operand) => Written::Qualified,
+            _ => Written::Member,
+        },
+        ("attribute", Some("attribute")) => match text_of("object") {
+            Some(object) if packages.contains(object) => Written::Qualified,
             _ => Written::Member,
         },
         // Java writes a type and a value before the dot alike, and only the
@@ -599,6 +713,8 @@ impl OurSide {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
             trusted_worktrees::init(Default::default(), cx);
+            // Before the project, whose events it follows, as in the editor.
+            python_types::init(cx);
         });
         let project = Project::test(fs::RealFs::new(None, cx.executor()), [root], cx).await;
         let held = tempfile::tempdir().expect("a directory for the index");
@@ -1145,11 +1261,17 @@ fn origin_of(file: &Whereabouts, root: &Path, language: &str) -> Origin {
         Whereabouts::Class { .. } => return Origin::StandardLibrary,
         Whereabouts::File(path) => path,
     };
-    if path.starts_with(root) {
+    // The environment is usually inside the project.
+    let is_installed = language == "python"
+        && path
+            .components()
+            .any(|part| part.as_os_str() == "site-packages");
+    if path.starts_with(root) && !is_installed {
         return Origin::Project;
     }
     let written = path.to_string_lossy();
     let is_standard = match language {
+        "python" => is_of_the_python_library(path),
         // A toolchain fetched by `go` itself is kept among the modules.
         "go" => !written.contains("/pkg/mod/") || written.contains("/golang.org/toolchain@"),
         "rust" => written.contains("/rustlib/src/rust/"),
@@ -1160,6 +1282,58 @@ fn origin_of(file: &Whereabouts, root: &Path, language: &str) -> Origin {
         true => Origin::StandardLibrary,
         false => Origin::Dependency,
     }
+}
+
+/// The module a file of Python holds, whoever keeps that file: `json/decoder`
+/// for a stub of any copy of typeshed and for the interpreter's own source.
+///
+/// `None` for a file of the project, which is itself and nothing else.
+fn python_module_at(path: &Path) -> Option<PathBuf> {
+    let parts: Vec<&str> = path.iter().filter_map(|part| part.to_str()).collect();
+    let after = |found: &dyn Fn(usize, &str) -> bool| {
+        parts
+            .iter()
+            .enumerate()
+            .rposition(|(at, part)| found(at, part))
+            .map(|at| at + 1)
+    };
+    let is_versioned = |part: &str| {
+        part.strip_prefix("python3")
+            .is_some_and(|version| version.starts_with('.'))
+    };
+    let start = after(&|_, part| matches!(part, "site-packages" | "dist-packages"))
+        // Typeshed keeps the stubs of a library under the library's name.
+        .or_else(|| {
+            after(&|at, _| {
+                at.checked_sub(2).and_then(|before| parts.get(before)) == Some(&"typeshed-fallback")
+                    && parts.get(at - 1) == Some(&"stubs")
+            })
+        })
+        .or_else(|| after(&|_, part| part == "stdlib"))
+        .or_else(|| after(&|_, part| is_versioned(part)))?;
+    let module: PathBuf = parts.get(start..)?.iter().collect();
+    // `requests-stubs` is where a package of nothing but stubs is installed.
+    let module: PathBuf = module
+        .iter()
+        .filter_map(|part| part.to_str())
+        .map(|part| part.strip_suffix("-stubs").unwrap_or(part))
+        .collect();
+    match module.file_stem()?.to_str()? {
+        "__init__" => module.parent().map(Path::to_path_buf),
+        _ => Some(module.with_extension("")),
+    }
+}
+
+fn is_of_the_python_library(path: &Path) -> bool {
+    let is_part = |name: &str| path.iter().any(|part| part == name);
+    !is_part("site-packages")
+        && !is_part("dist-packages")
+        && !is_part("stubs")
+        && python_module_at(path).is_some()
+}
+
+fn is_a_stub(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "pyi")
 }
 
 /// Every file an answer lies in, read and parsed once.
@@ -1185,7 +1359,41 @@ impl Files {
         file
     }
 
+    /// Whether both places declare one and the same thing of Python in two
+    /// different files, as two copies of typeshed do, or a stub and its source.
+    fn is_the_same_in_python(&mut self, ours: &Place, theirs: &Resolved) -> bool {
+        let Whereabouts::File(path) = &theirs.file else {
+            return false;
+        };
+        if *path == ours.path
+            || self.language != "python"
+            || python_module_at(path).is_none()
+            || python_module_at(path) != python_module_at(&ours.path)
+        {
+            return false;
+        }
+        let (Some(our_file), Some(their_file)) = (self.of(&ours.path), self.of(path)) else {
+            return false;
+        };
+        let their_place = their_file.position_of(theirs.row, theirs.character);
+        // The start of a file stands for the module.
+        let start = Position { row: 0, column: 0 };
+        match (ours.at == start, their_place == start) {
+            (true, true) => true,
+            (false, false) => {
+                our_file.python_name_at(ours.at) == their_file.python_name_at(their_place)
+            }
+            _ => false,
+        }
+    }
+
     fn is_right(&mut self, ours: &Place, theirs: &Resolved) -> bool {
+        if let Whereabouts::File(path) = &theirs.file
+            && is_a_stub(path) == is_a_stub(&ours.path)
+            && self.is_the_same_in_python(ours, theirs)
+        {
+            return true;
+        }
         match &theirs.file {
             Whereabouts::File(path) if *path != ours.path => return false,
             Whereabouts::Class { source, .. } if !ours.path.ends_with(source) => return false,
@@ -1238,6 +1446,9 @@ impl Files {
         let Whereabouts::File(path) = &theirs.file else {
             return false;
         };
+        if self.language == "python" {
+            return self.is_the_same_in_python(ours, theirs);
+        }
         let (Some(our_file), Some(their_file)) = (self.of(&ours.path), self.of(path)) else {
             return false;
         };
@@ -1478,6 +1689,11 @@ impl Report {
             };
             let is_the_other = files.is_the_other_declaration(only, first, &asked.name);
             report.the_other_declaration += usize::from(is_the_other);
+            // A stub beside its source is most of what differs in Python, and
+            // would leave no room for what is really wrong.
+            if is_the_other && settings.language == "python" {
+                continue;
+            }
             if report.wrong_ones.len() < WRONG_ONES_SHOWN {
                 let remark = match is_the_other {
                     true => ", the other declaration",
@@ -1695,6 +1911,114 @@ fn only_uses_are_sampled_and_never_declarations() {
             used("price", Written::Plain),
         ]
     );
+}
+
+#[test]
+fn a_name_python_binds_is_no_use_of_it() {
+    assert_eq!(
+        names_used(
+            "python",
+            "import shop.shelves as shelves\n\n\n\
+             def sell(shelf: Shelf, *rest, count=LIMIT):\n    \
+             first, (second, *others) = shelf.prices\n    \
+             for price in rest:\n        first += price\n    \
+             with shelves.open(path=second) as held:\n        held.close()\n"
+        ),
+        [
+            used("shop", Written::Plain),
+            used("shelves", Written::Plain),
+            used("Shelf", Written::Plain),
+            used("LIMIT", Written::Plain),
+            used("shelf", Written::Plain),
+            used("prices", Written::Member),
+            used("rest", Written::Plain),
+            used("first", Written::Plain),
+            used("price", Written::Plain),
+            used("shelves", Written::Plain),
+            used("open", Written::Qualified),
+            used("path", Written::Plain),
+            used("second", Written::Plain),
+            used("held", Written::Plain),
+            used("close", Written::Member),
+        ]
+    );
+}
+
+#[test]
+fn a_module_of_python_is_known_by_its_name_wherever_it_is_kept() {
+    let module = |path: &str| python_module_at(Path::new(path));
+    for same in [
+        "/cache/python_stubs/stdlib/json/__init__.pyi",
+        "/npm/pyright/dist/typeshed-fallback/stdlib/json/__init__.pyi",
+        "/usr/lib/python3.12/json/__init__.py",
+    ] {
+        assert_eq!(module(same), Some(PathBuf::from("json")), "{same}");
+        assert!(is_of_the_python_library(Path::new(same)), "{same}");
+    }
+    for same in [
+        "/work/shop/.venv/lib/python3.12/site-packages/requests/api.py",
+        "/npm/pyright/dist/typeshed-fallback/stubs/requests/requests/api.pyi",
+        "/work/shop/.venv/lib/python3.12/site-packages/requests-stubs/api.pyi",
+    ] {
+        assert_eq!(module(same), Some(PathBuf::from("requests/api")), "{same}");
+        assert!(!is_of_the_python_library(Path::new(same)), "{same}");
+    }
+    assert_eq!(module("/work/shop/shelves.py"), None);
+}
+
+#[test]
+fn two_copies_of_one_python_declaration_are_told_from_two_declarations() {
+    let held = tempfile::tempdir().expect("a directory");
+    let written = |path: &str, text: &str| {
+        let path = held.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+        std::fs::write(&path, text).expect("the file");
+        path
+    };
+    const STUB: &str =
+        "class list:\n    def append(self): ...\nclass deque:\n    def append(self): ...\n";
+    let ours = written("ours/stdlib/shelves.pyi", STUB);
+    let theirs = written("theirs/stdlib/shelves.pyi", &format!("import os\n{STUB}"));
+    let source = written(
+        "lib/python3.12/shelves.py",
+        "class list:\n    def append(self):\n        pass\n",
+    );
+    let mut files = Files {
+        language: "python".to_string(),
+        read: HashMap::new(),
+    };
+    let place = Place {
+        path: ours,
+        at: Position { row: 1, column: 8 },
+    };
+    let mut judged = |path: &Path, row| {
+        let theirs = Resolved {
+            file: Whereabouts::File(path.to_path_buf()),
+            row,
+            character: 8,
+        };
+        (
+            files.is_right(&place, &theirs),
+            files.is_the_other_declaration(&place, &theirs, "append"),
+        )
+    };
+    assert_eq!(judged(&theirs, 2), (true, true), "the other copy");
+    assert_eq!(judged(&theirs, 4), (false, false), "of another class");
+    assert_eq!(judged(&source, 1), (false, true), "the source of a stub");
+}
+
+#[test]
+fn a_python_name_assigned_twice_in_one_scope_is_one_declaration() {
+    let file = SourceFile::parsed(
+        "python",
+        "def sell():\n    price = 1\n    price = 2\n    count = 3\n\n\ndef buy():\n    price = 4\n"
+            .to_string(),
+    )
+    .expect("the text is parsed");
+    let at = |row| Position { row, column: 4 };
+    assert!(file.is_one_declaration(at(1), at(2)));
+    assert!(!file.is_one_declaration(at(1), at(3)));
+    assert!(!file.is_one_declaration(at(1), at(7)));
 }
 
 #[test]

@@ -386,8 +386,21 @@ pub(crate) fn owner_of(language: &str, defined: Node, contents: &[u8]) -> Option
         "rust" => rust_owner(defined, contents),
         "go" => go_owner(defined, contents),
         "java" => java_owner(defined, contents),
+        "python" => python_owner(defined, contents),
         _ => None,
     }
+}
+
+fn python_owner(defined: Node, contents: &[u8]) -> Option<String> {
+    let mut current = defined;
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            "class_definition" => return name_of(parent, contents),
+            "function_definition" => return None,
+            _ => current = parent,
+        }
+    }
+    None
 }
 
 fn name_of(declaration: Node, contents: &[u8]) -> Option<String> {

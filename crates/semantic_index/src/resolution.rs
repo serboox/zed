@@ -1,5 +1,6 @@
 use anyhow::Result;
 
+use crate::per_language;
 use crate::symbols::{HowDeclared, Symbols};
 
 /// What the index is prepared to say about a name, with no language server
@@ -89,6 +90,11 @@ pub fn what_a_symbol_means(
     }
     if store.is_a_member_name(language, name)? {
         return Ok(WhatItMeans::AskTheServer(WhyNot::AMemberOfAType));
+    }
+    if let HowDeclared::Once(only) = &declared
+        && per_language::is_declared_as_a_local_is(&only.language, &only.kind)
+    {
+        return Ok(WhatItMeans::AskTheServer(WhyNot::AlsoALocalBinding));
     }
     if declared == HowDeclared::Several {
         let Some(declared_in) = declared_in else {
@@ -245,6 +251,30 @@ mod tests {
             )
             .expect("recording occurrences");
         store
+    }
+
+    /// `LIMIT = 1` in a function binds a local, and nothing the store holds of a
+    /// file of Python tells the two apart.
+    #[test]
+    fn a_python_name_that_is_only_assigned_is_not_answered_about() {
+        let store = Symbols::open_in_memory().expect("a store");
+        for (path, name, kind) in [
+            ("one.py", "LIMIT", "assignment"),
+            ("two.py", "sweep", "function_definition"),
+        ] {
+            let mut declared = definition(path, name, 1);
+            declared.language = "python".to_string();
+            declared.kind = kind.to_string();
+            store.record(path, &[declared]).expect("recording");
+        }
+        assert_eq!(
+            what_a_name_means(&store, "python", "LIMIT").expect("an answer"),
+            WhatItMeans::AskTheServer(WhyNot::AlsoALocalBinding)
+        );
+        assert_eq!(
+            what_a_name_means(&store, "python", "sweep").expect("an answer"),
+            WhatItMeans::TheseAre(Vec::new())
+        );
     }
 
     #[test]

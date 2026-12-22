@@ -15,7 +15,7 @@ use project::{
     InvalidationStrategy, LocationLink, Project, ProjectTransaction,
     lsp_store::{BufferSemanticTokens, CacheInlayHints},
 };
-use semantic_index::candidates::AskedFrom;
+use semantic_index::candidates::{self, AskedFrom, BroughtIn};
 use semantic_index::definitions::{A_WHOLE_FILE, Definition};
 use semantic_index::dependencies::{Asker, Dependencies, LookedFor, MOST_ANSWERS};
 use semantic_index::meaning::Meant;
@@ -338,6 +338,7 @@ impl IndexFirst {
                         path_and_text
                             .as_ref()
                             .is_none_or(|(path, text)| index.can_be_meant(path, text, start, one))
+                            && self.is_more_than_a_guess(index, &word, buffer, one, cx)
                     })
                     .collect(),
                 WhatItMeans::AskTheServer(WhyNot::NothingIsIndexed) => Vec::new(),
@@ -467,27 +468,18 @@ impl IndexFirst {
         with_guesses: bool,
         cx: &App,
     ) -> Vec<(PathBuf, Definition)> {
-        if word.meaning() == InScope::PerhapsLocal {
-            return Vec::new();
-        }
-        let Some(path) = buffer
-            .read(cx)
-            .file()
-            .map(|file| file.path().to_string().replace('\\', "/"))
-        else {
-            return Vec::new();
-        };
         let snapshot = &word.snapshot;
         let start = word.range.start;
-        let head = the_head_of(snapshot);
-        let mut brought_in = index.brought_in_by(&word.language, &head);
-        brought_in.extend(index.reached_by_includes(&word.language, &path, &head));
-        let asked = AskedFrom {
-            path: &path,
-            row: snapshot.offset_to_point(start).row,
-            brought_in: &brought_in,
-            through_a_value: snapshot.reversed_chars_at(start).next() == Some('.'),
+        // What is selected from a value is no local, whatever else the file
+        // binds under the name.
+        if word.meaning() == InScope::PerhapsLocal && !is_selected(snapshot, start) {
+            return Vec::new();
+        }
+        let Some(path) = path_of(buffer, cx) else {
+            return Vec::new();
         };
+        let brought_in = what_the_file_brings_in(index, word, &path);
+        let asked = asked_from_the_word(word, &path, &brought_in);
         match self.parsed(&word.language, snapshot) {
             Some(text) => index.declarations_a_word_may_mean(
                 &text,
@@ -498,6 +490,27 @@ impl IndexFirst {
             ),
             None => index.declarations_a_name_may_mean(&word.language, &word.name, asked),
         }
+    }
+
+    /// Whether the only declaration the project has under a name is worth
+    /// sending the reader to. See [`candidates::is_told_by_the_file`] for the one
+    /// language where that alone is not enough.
+    fn is_more_than_a_guess(
+        &self,
+        index: &crate::SymbolIndex,
+        word: &AskedWord,
+        buffer: &Entity<Buffer>,
+        one: &Definition,
+        cx: &App,
+    ) -> bool {
+        if word.language != "python" {
+            return true;
+        }
+        let Some(path) = path_of(buffer, cx) else {
+            return false;
+        };
+        let brought_in = what_the_file_brings_in(index, word, &path);
+        candidates::is_told_by_the_file(one, asked_from_the_word(word, &path, &brought_in))
     }
 
     /// What the qualifier written before the name under the cursor says.
@@ -669,6 +682,7 @@ impl IndexFirst {
                                 .is_none_or(|(path, text)| {
                                     index.can_be_meant(&path, &text, word.range.start, one)
                                 })
+                                && self.is_more_than_a_guess(index, &word, buffer, one, cx)
                         }),
                     _ => None,
                 },
@@ -1557,6 +1571,34 @@ pub(crate) fn qualifier_before(
     Some(qualifier)
 }
 
+fn is_selected(snapshot: &language::BufferSnapshot, word_starts_at: usize) -> bool {
+    snapshot.reversed_chars_at(word_starts_at).next() == Some('.')
+}
+
+fn what_the_file_brings_in(
+    index: &crate::SymbolIndex,
+    word: &AskedWord,
+    path: &str,
+) -> Vec<BroughtIn> {
+    let head = the_head_of(&word.snapshot);
+    let mut brought_in = index.brought_in_by(&word.language, &head);
+    brought_in.extend(index.reached_by_includes(&word.language, path, &head));
+    brought_in
+}
+
+fn asked_from_the_word<'a>(
+    word: &AskedWord,
+    path: &'a str,
+    brought_in: &'a [BroughtIn],
+) -> AskedFrom<'a> {
+    AskedFrom {
+        path,
+        row: word.snapshot.offset_to_point(word.range.start).row,
+        brought_in,
+        through_a_value: is_selected(&word.snapshot, word.range.start),
+    }
+}
+
 /// The path of this buffer's file as the store spells it.
 pub(crate) fn path_of(buffer: &Entity<Buffer>, cx: &App) -> Option<String> {
     buffer
@@ -1885,6 +1927,9 @@ impl SemanticsProvider for IndexFirst {
                 && let Some(spans) = from_a_source.await
             {
                 if let Some(places) = places_of(project.clone(), spans, cx).await {
+                    for place in &places {
+                        keep_from_being_edited(&project, &place.buffer, cx)?;
+                    }
                     return Ok(Some(
                         places
                             .into_iter()

@@ -19453,6 +19453,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "paths",
  "project",
  "ruff_db",
  "ruff_notebook",
@@ -19464,6 +19465,7 @@ dependencies = [
  "ty_ide",
  "ty_project",
  "ty_python_semantic",
+ "util",
 ]
 
 [[package]]
