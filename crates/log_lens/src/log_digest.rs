@@ -23,9 +23,9 @@ const ROWS_DROPPED_AT_MOST: usize = 512;
 /// Finds the part of the terminal's text that has not been read yet.
 ///
 /// The terminal keeps thousands of lines, but a program can only change the
-/// ones on its screen. So the text read last time is kept from the top of the
-/// screen down, and the next read starts there: what follows the kept text is
-/// the only text the readers see.
+/// ones on its screen. So the text read last time is kept from a little above
+/// the screen down, and the next read starts there: what follows the kept text
+/// is the only text the readers see.
 ///
 /// Matching on text alone cannot separate a run of byte-identical lines from a
 /// scroll through that run, so the least-scrolled reading is taken. A terminal
@@ -92,11 +92,11 @@ impl TerminalTail {
     fn remember(&mut self, content: &ContentFromRow) -> String {
         let complete = complete_lines(&content.text);
         let on_screen = complete
-            .get(content.screen_offset..)
+            .get(content.resume_offset..)
             .filter(|lines| !lines.is_empty());
         self.last_read = Some(match on_screen {
             Some(lines) => LastRead {
-                row: content.screen_row,
+                row: content.resume_row,
                 lines: lines.to_string(),
             },
             // A cleared screen has nothing to match against, and the unfinished

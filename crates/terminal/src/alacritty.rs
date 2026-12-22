@@ -1001,12 +1001,19 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     term.bounds_to_string(start, end)
 }
 
+/// How many rows above the screen a reader compares with what it has read. A
+/// full scrollback drops an old row for each new one, so the same row number may
+/// hold the same few lines again: a program that repeats itself is only told
+/// from one that has stopped by a long stretch of its output.
+const ROWS_TO_RECOGNISE_A_PLACE_BY: i32 = 512;
+
 /// The text from `row` down, where rows are counted from the oldest one kept.
 pub(super) fn content_text_from_row(term: &Term<ZedListener>, row: usize) -> ContentFromRow {
     let grid = term.grid();
     let topmost = term.topmost_line().0;
     let bottommost = term.bottommost_line().0;
-    let screen_start = find_logical_line_start(grid, 0, topmost);
+    let resume_at =
+        find_logical_line_start(grid, topmost.max(-ROWS_TO_RECOGNISE_A_PLACE_BY), topmost);
     let start = find_logical_line_start(
         grid,
         topmost.saturating_add(row as i32).min(bottommost),
@@ -1018,20 +1025,20 @@ pub(super) fn content_text_from_row(term: &Term<ZedListener>, row: usize) -> Con
             AlacPoint::new(Line(last), term.last_column()),
         )
     };
-    let (text, screen_offset, resume) = if start < screen_start {
-        let mut text = text_between(start, screen_start - 1);
+    let (text, resume_offset, resume) = if start < resume_at {
+        let mut text = text_between(start, resume_at - 1);
         text.push('\n');
-        let screen_offset = text.len();
-        text.push_str(&text_between(screen_start, bottommost));
-        (text, screen_offset, screen_start)
+        let resume_offset = text.len();
+        text.push_str(&text_between(resume_at, bottommost));
+        (text, resume_offset, resume_at)
     } else {
         (text_between(start, bottommost), 0, start)
     };
     ContentFromRow {
         text,
         first_row: (start - topmost) as usize,
-        screen_row: (resume - topmost) as usize,
-        screen_offset,
+        resume_row: (resume - topmost) as usize,
+        resume_offset,
     }
 }
 

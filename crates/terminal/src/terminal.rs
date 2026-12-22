@@ -1524,11 +1524,11 @@ pub struct ContentFromRow {
     /// The row `text` starts at: the one asked for, or an earlier one where
     /// that one continues a wrapped line, or where it no longer exists.
     pub first_row: usize,
-    /// Where the part a program can still change starts: everything above the
-    /// screen is settled.
-    pub screen_row: usize,
-    /// The place of `screen_row` in `text`.
-    pub screen_offset: usize,
+    /// Where the next read should start: at the screen, which a program can
+    /// still change, and enough rows above it to recognise the place by.
+    pub resume_row: usize,
+    /// The place of `resume_row` in `text`.
+    pub resume_offset: usize,
 }
 
 pub struct Terminal {

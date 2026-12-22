@@ -272,6 +272,8 @@ fn logfmt_rust_and_jvm_lines_each_yield_a_level_and_a_message() {
     assert_eq!(last.time.as_deref(), Some("11:23:53.245"));
 }
 
+const ROWS_ABOVE_THE_SCREEN: usize = 512;
+
 /// A terminal that holds `text`, one row for each line, on a screen of
 /// `screen_rows`.
 fn grid(text: &str, screen_rows: usize) -> impl FnMut(usize) -> ContentFromRow {
@@ -279,17 +281,30 @@ fn grid(text: &str, screen_rows: usize) -> impl FnMut(usize) -> ContentFromRow {
     move |row| {
         let screen = rows.len().saturating_sub(screen_rows);
         let first_row = row.min(rows.len() - 1);
-        let screen_row = screen.max(first_row);
+        let resume_row = screen.saturating_sub(ROWS_ABOVE_THE_SCREEN).max(first_row);
         ContentFromRow {
             text: rows[first_row..].join("\n"),
             first_row,
-            screen_row,
-            screen_offset: rows[first_row..screen_row]
+            resume_row,
+            resume_offset: rows[first_row..resume_row]
                 .iter()
                 .map(|row| row.len() + 1)
                 .sum(),
         }
     }
+}
+
+/// A full scrollback drops a row for each new one, so the place the last read
+/// ended at can hold the very same lines although the program has gone on.
+#[test]
+fn output_that_repeats_itself_is_not_taken_for_output_that_has_stopped() {
+    let before = format!("{}A\nB\nfirst", numbered(0..1_000));
+    let after = format!("{}A\nB\nfirst\nA\nB\nsecond", numbered(3..1_000));
+    let mut tail = TerminalTail::default();
+    tail.advance(grid(&before, 3));
+    let (advance, provisional) = tail.advance(grid(&after, 3));
+    assert_eq!(advance, Advance::Appended("first\nA\nB".to_string()));
+    assert_eq!(provisional, "second");
 }
 
 fn numbered(lines: std::ops::Range<usize>) -> String {
@@ -315,7 +330,11 @@ fn a_read_starts_at_the_screen_and_not_at_the_top_of_the_scrollback() {
         Advance::Appended("line 8999\nline 9000\nline 9001".to_string())
     );
     assert_eq!(provisional, "line 9002");
-    assert_eq!(asked_for, vec![8_961], "one read, from the old screen down");
+    assert_eq!(
+        asked_for,
+        vec![8_961 - ROWS_ABOVE_THE_SCREEN],
+        "one read, from a little above the old screen"
+    );
 
     asked_for.clear();
     let text = numbered(100..9_103);
@@ -331,7 +350,7 @@ fn a_read_starts_at_the_screen_and_not_at_the_top_of_the_scrollback() {
     assert_eq!(text.lines().count(), 100);
     assert_eq!(provisional, "line 9102");
     assert!(
-        asked_for.iter().all(|row| *row > 8_000),
+        asked_for.iter().all(|row| *row > 7_000),
         "no read may start near the top: {asked_for:?}"
     );
 }

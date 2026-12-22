@@ -265,6 +265,9 @@ pub struct HierarchyPanel {
     active: bool,
     scroll_handle: UniformListScrollHandle,
     content: Content,
+    /// Which tree is shown. Another question or another direction makes another
+    /// one, and an answer asked for by an earlier tree is no part of it.
+    tree: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -293,6 +296,7 @@ impl HierarchyPanel {
             active: false,
             scroll_handle: UniformListScrollHandle::new(),
             content: Content::Empty,
+            tree: 0,
             _subscriptions: Vec::new(),
         })
     }
@@ -337,6 +341,8 @@ impl HierarchyPanel {
         cx: &mut Context<Self>,
     ) {
         self.content = Content::Loading { direction };
+        self.tree += 1;
+        let tree = self.tree;
         cx.notify();
 
         let lsp_store = self.project.read(cx).lsp_store();
@@ -378,6 +384,9 @@ impl HierarchyPanel {
                 }
             }
             this.update(cx, |this, cx| {
+                if this.tree != tree {
+                    return;
+                }
                 this.content = match result {
                     Ok(outcome) => Content::Ready {
                         direction,
@@ -408,6 +417,7 @@ impl HierarchyPanel {
             return;
         };
         *direction = direction.flip();
+        self.tree += 1;
         if let HierarchyOutcome::Found(nodes) = outcome {
             for node in nodes {
                 node.expansion = Expansion::Collapsed;
@@ -450,6 +460,7 @@ impl HierarchyPanel {
         };
         let source = node.row.source.clone();
         node.expansion = Expansion::Loading;
+        let tree = self.tree;
         cx.notify();
 
         let lsp_store = self.project.read(cx).lsp_store();
@@ -467,19 +478,12 @@ impl HierarchyPanel {
             )
             .await;
             this.update(cx, |this, cx| {
-                let Content::Ready {
-                    direction: direction_now,
-                    outcome,
-                    ..
-                } = &mut this.content
-                else {
-                    return;
-                };
-                // The tree may have been turned around while this was looked
-                // for, and these are then no children of the other direction.
-                if *direction_now != direction {
+                if this.tree != tree {
                     return;
                 }
+                let Content::Ready { outcome, .. } = &mut this.content else {
+                    return;
+                };
                 if let Some(node) = node_at_mut(outcome, &path) {
                     node.expansion = match result {
                         Ok(outcome) => Expansion::Loaded(outcome),
