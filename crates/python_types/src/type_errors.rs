@@ -1,10 +1,9 @@
-use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{App, Global};
 use ruff_db::diagnostic::{Diagnostic, Severity, UnifiedFile};
-use ruff_db::files::{File, system_path_to_file};
+use ruff_db::files::File;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 
 use crate::{PythonProject, TypesFromTy};
@@ -61,36 +60,21 @@ impl TypeChecker {
 }
 
 /// Asks `ty` to check one file and reads what it said.
-///
-/// Returns nothing rather than propagating a panic, for the same reason the
-/// hover side does: a type-inference query that falls over is a file whose
-/// errors go unreported, and must not be the end of the editor being typed
-/// into.
 pub(crate) fn check(
     project: &PythonProject,
     path: &SystemPath,
     text: &str,
 ) -> Vec<lsp::Diagnostic> {
-    let Ok(mut database) = project.database.lock() else {
-        return Vec::new();
-    };
-    if project.open.record(path, text.to_string()) {
-        File::sync_path(&mut *database, path);
-    }
-    let database = &*database;
-
-    std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let Ok(file) = system_path_to_file(database, path) else {
-            return Vec::new();
-        };
-        database
+    let found = project.ask(path, text, |database, file| {
+        let found = database
             .check_file(file)
             .iter()
             .filter(|found| !is_also_ruffs_to_report(found))
             .filter_map(|found| read_one(found, file, text))
-            .collect()
-    }))
-    .unwrap_or_default()
+            .collect();
+        Some(found)
+    });
+    found.unwrap_or_default()
 }
 
 /// Whether the linter already reports this, so that a reader is not shown the

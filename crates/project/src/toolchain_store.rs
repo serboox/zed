@@ -226,6 +226,26 @@ impl ToolchainStore {
         })
     }
 
+    /// The toolchain chosen in this worktree, or the first of them where its
+    /// parts have their own. Nothing for a project of another machine.
+    pub fn toolchain_nearest_the_root(
+        &self,
+        worktree_id: WorktreeId,
+        language_name: &LanguageName,
+        cx: &App,
+    ) -> Option<Toolchain> {
+        let ToolchainStoreInner::Local(local) = &self.mode else {
+            return None;
+        };
+        local
+            .read(cx)
+            .active_toolchains
+            .get(&(worktree_id, language_name.clone()))?
+            .values()
+            .next()
+            .cloned()
+    }
+
     pub(crate) fn active_toolchain(
         &self,
         path: ProjectPath,

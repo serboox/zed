@@ -332,49 +332,92 @@ mod tests {
         );
     }
 
-    /// A Python name `ty` resolves to nothing -- a member read off a module it
-    /// could not import -- is the other half of the same rule: the index knows
-    /// the name from the file that declares it, and still answers.
-    #[gpui::test]
-    async fn a_python_name_ty_resolves_to_nothing_still_gets_the_index_answer(
+    /// Where a go-to from the last `take_stock` of `asking.py` leads.
+    async fn where_take_stock_leads(
+        files: &[(&str, &str)],
         cx: &mut TestAppContext,
-    ) {
-        let files = [
-            (
-                "pyproject.toml",
-                "[project]\nname = \"asked\"\nversion = \"0\"\n",
-            ),
-            ("counting.py", "def take_stock() -> int:\n    return 1\n"),
-            (
-                "asking.py",
-                "import a_module_that_is_not_installed\n\nheld = a_module_that_is_not_installed.take_stock\n",
-            ),
-        ];
+    ) -> Vec<(String, String)> {
+        let mut files = files.to_vec();
+        files.push((
+            "pyproject.toml",
+            "[project]\nname = \"asked\"\nversion = \"0\"\n",
+        ));
         let (at, _index_at, project, over) = a_project_with_ty_and_the_index(&files, cx).await;
         let asking = opened(&project, &at.path().join("asking.py"), cx).await;
-        let position = at_the_word(&asking, "installed.take_stock", cx);
         let position = asking.read_with(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
-            let at = position.to_offset(&snapshot) + "installed.".len();
-            snapshot.anchor_before(at)
+            let at = snapshot
+                .text()
+                .rfind("take_stock")
+                .expect("the name is written");
+            snapshot.anchor_before(at + 1)
         });
-
         let answered = cx
             .update(|cx| {
                 over.definitions(&asking, position, editor::GotoDefinitionKind::Symbol, cx)
             })
             .expect("something takes the question")
             .await
-            .expect("and answers it")
-            .expect("with somewhere to go");
-        let places: Vec<(String, String)> = answered
+            .expect("and does not fail");
+        let mut places: Vec<(String, String)> = answered
             .iter()
+            .flatten()
             .map(|link| what_it_points_at(&link.target, cx))
             .collect();
+        places.sort();
+        places
+    }
+
+    const A_SHELF: &str = "class Shelf:\n    def take_stock(self) -> int:\n        return 1\n";
+    const A_TILL: &str = "class Till:\n    def take_stock(self) -> int:\n        return 2\n";
+
+    /// Nothing says what `held` is, so `ty` resolves nothing. The one method of
+    /// that name is an answer only where the file uses the module it is in.
+    #[gpui::test]
+    async fn a_member_of_no_known_type_leads_to_the_only_one_of_an_imported_module(
+        cx: &mut TestAppContext,
+    ) {
+        let knowing =
+            "from shelves import Shelf\n\n\ndef count(held):\n    return held.take_stock()\n";
         assert_eq!(
-            places,
-            vec![("counting.py".to_string(), "take_stock".to_string())],
-            "the declaring file, found by the index where ty resolved nothing"
+            where_take_stock_leads(&[("shelves.py", A_SHELF), ("asking.py", knowing)], cx).await,
+            vec![("shelves.py".to_string(), "take_stock".to_string())]
+        );
+    }
+
+    #[gpui::test]
+    async fn the_only_declaration_of_a_name_is_no_answer_where_nothing_leads_to_it(
+        cx: &mut TestAppContext,
+    ) {
+        let of_a_library = "import a_module_that_is_not_installed\n\n\
+                            held = a_module_that_is_not_installed.take_stock\n";
+        assert_eq!(
+            where_take_stock_leads(&[("shelves.py", A_SHELF), ("asking.py", of_a_library)], cx)
+                .await,
+            vec![]
+        );
+    }
+
+    #[gpui::test]
+    async fn a_member_of_no_known_type_is_offered_from_every_class_that_has_it(
+        cx: &mut TestAppContext,
+    ) {
+        // `take_stock` is also a local here, which a member never is.
+        let asking = "def count(held, take_stock):\n    return held.take_stock()\n";
+        assert_eq!(
+            where_take_stock_leads(
+                &[
+                    ("shelves.py", A_SHELF),
+                    ("tills.py", A_TILL),
+                    ("asking.py", asking)
+                ],
+                cx
+            )
+            .await,
+            vec![
+                ("shelves.py".to_string(), "take_stock".to_string()),
+                ("tills.py".to_string(), "take_stock".to_string()),
+            ]
         );
     }
 }

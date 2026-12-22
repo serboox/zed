@@ -100,7 +100,11 @@ impl InProcessCompletions for ProjectSymbols {
         let Some(language) = language_of(index, buffer, cx) else {
             return nothing();
         };
-        let found = index.names_to_write(&language, &prefix, MOST_THE_INDEX_IS_ASKED_FOR);
+        let mut found = index.names_to_write(&language, &prefix, MOST_THE_INDEX_IS_ASKED_FOR);
+        // What a class of Python holds has no import line that would bring it.
+        if language == "python" && snapshot.reversed_chars_at(start).next() != Some('.') {
+            found.retain(|one| one.owner.is_none());
+        }
         let root = index.root().to_path_buf();
         let written_in = buffer
             .read(cx)

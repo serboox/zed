@@ -145,9 +145,11 @@ fn symbol_kind_of(node_kind: &str) -> SymbolKind {
         | "variable_declaration"
         | "variable_declarator"
         | "let_declaration"
-        | "var_declaration" => SymbolKind::Variable,
+        | "var_declaration"
+        | "assignment" => SymbolKind::Variable,
         "type_item"
         | "type_alias_declaration"
+        | "type_alias_statement"
         | "type_definition"
         | "type_declaration"
         | "associated_type" => SymbolKind::TypeParameter,

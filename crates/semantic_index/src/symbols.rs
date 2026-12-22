@@ -295,7 +295,7 @@ fn written_in_the_family() -> String {
 /// Which arrangement of tables this version reads. Raised whenever a column
 /// changes meaning or leaves, so a store written before the change is rebuilt
 /// from the files rather than read as though it agreed.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 impl Symbols {
     /// Opens the symbols kept at `path`, creating them if there are none.

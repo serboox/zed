@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use streaming_iterator::StreamingIterator as _;
@@ -126,6 +126,7 @@ pub fn in_file(
     };
 
     let mut found = Vec::new();
+    let mut python_scopes = Vec::new();
     let mut named_at: HashSet<usize> = HashSet::new();
     let mut cursor = tree_sitter::QueryCursor::new();
     let mut matches = cursor.matches(&language.outline, tree.root_node(), contents);
@@ -169,6 +170,9 @@ pub fn in_file(
             continue;
         }
         named_at.insert(per_language::the_declared_name(&language.name, first).start_byte());
+        if language.name == "python" {
+            python_scopes.push(per_language::python_scope_of(defined));
+        }
         found.push(declared(
             path,
             named.join(" "),
@@ -178,6 +182,7 @@ pub fn in_file(
             contents,
         ));
     }
+    attach_what_is_assigned_again(&mut found, &python_scopes);
     for (defined, captured) in
         per_language::declared_beside_the_outline(&language.name, tree.root_node())
     {
@@ -238,6 +243,27 @@ pub fn in_file(
         }
     }
     Ok(found)
+}
+
+/// Leaves one declaration to a name a scope of Python binds several times: its
+/// `class` or `def` where it has one, and what is assigned first where not.
+///
+/// `scopes` holds the scope of every one in `found`.
+fn attach_what_is_assigned_again(found: &mut [Definition], scopes: &[usize]) {
+    let is_assigned =
+        |one: &Definition| per_language::is_declared_as_a_local_is(&one.language, &one.kind);
+    let mut declares: HashMap<(usize, String), usize> = HashMap::new();
+    for (at, (one, scope)) in found.iter().zip(scopes).enumerate() {
+        let kept = declares.entry((*scope, one.name.clone())).or_insert(at);
+        if !is_assigned(one) && found.get(*kept).is_some_and(is_assigned) {
+            *kept = at;
+        }
+    }
+    for (at, (one, scope)) in found.iter_mut().zip(scopes).enumerate() {
+        if is_assigned(one) && declares.get(&(*scope, one.name.clone())) != Some(&at) {
+            one.standing = Standing::Attaches;
+        }
+    }
 }
 
 fn declared(
@@ -372,6 +398,38 @@ mod tests {
             found.iter().all(|one| !one.kind.is_empty()),
             "every definition has the grammar's own name for its node"
         );
+    }
+
+    #[test]
+    fn what_a_python_file_and_its_classes_assign_is_declared_once_a_scope() {
+        let found = found_in_language(
+            "python",
+            "shop/shelves.py",
+            "LIMIT = 1\nLIMIT = 2\nname: str\ntype Shelves = list[Shelf]\nsweep = None\n\n\n\
+             @cached\ndef sweep():\n    LIMIT = 3\n\n\n\
+             class Shelf:\n    LIMIT = 4\n    LIMIT = 5\n\n    def sell(self):\n        count = 6\n\n\n\
+             shelf.count = 7\n",
+        );
+        assert_eq!(
+            declared_as(&found, "LIMIT"),
+            vec![
+                (1, Standing::Defines, None),
+                (2, Standing::Attaches, None),
+                (14, Standing::Defines, Some("Shelf")),
+                (15, Standing::Attaches, Some("Shelf")),
+            ]
+        );
+        assert_eq!(
+            declared_as(&found, "sweep"),
+            vec![(5, Standing::Attaches, None), (9, Standing::Defines, None),]
+        );
+        assert_eq!(
+            declared_as(&found, "sell"),
+            vec![(17, Standing::Defines, Some("Shelf"))]
+        );
+        assert_eq!(declared_as(&found, "name").len(), 1);
+        assert_eq!(declared_as(&found, "Shelves").len(), 1);
+        assert_eq!(declared_as(&found, "count"), vec![], "neither is declared");
     }
 
     /// An `impl` block is captured with two names, the trait and the type, and
