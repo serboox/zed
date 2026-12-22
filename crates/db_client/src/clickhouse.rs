@@ -101,6 +101,37 @@ impl ClickHouseProvider {
         Ok(parsed)
     }
 
+    /// Runs a query where the server lets it neither write nor change a setting.
+    async fn read_for_the_grid(&self, database: &str, prefixed: &str) -> Result<QueryResult> {
+        let start = Instant::now();
+        let database = (!database.is_empty()).then_some(database);
+        let response = self.query_json_as(prefixed, database, true).await?;
+        let columns: Vec<String> = response.meta.into_iter().map(|meta| meta.name).collect();
+        let rows: Vec<Vec<Option<String>>> = response
+            .data
+            .into_iter()
+            .take(MAX_RESULT_ROWS)
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::String(text) => Some(text),
+                        other => Some(other.to_string()),
+                    })
+                    .collect()
+            })
+            .collect();
+        let rows_affected = rows.len() as u64;
+        Ok(QueryResult {
+            raw_documents: None,
+            columns,
+            rows,
+            rows_affected,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            timing: None,
+        })
+    }
+
     async fn data_skipping_indices(
         &self,
         database: &str,
@@ -113,8 +144,8 @@ impl ClickHouseProvider {
              FROM system.data_skipping_indices
              WHERE database = '{}' AND table = '{}'
              ORDER BY name",
-            database.replace('\'', "\\'"),
-            table.replace('\'', "\\'"),
+            in_quotes(database),
+            in_quotes(table),
         );
         let resp = self.query_json(&sql, Some(database)).await?;
         Ok(index_infos_from_rows(resp.data))
@@ -163,6 +194,16 @@ struct ClickHouseColumnMeta {
     #[serde(rename = "type")]
     #[allow(dead_code)]
     data_type: String,
+}
+
+// ClickHouse reads a backslash as an escape both in a string and in a quoted
+// name, so a name that holds one could otherwise end its quoting early.
+fn in_quotes(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn in_backticks(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('`', "\\`")
 }
 
 fn is_read_query(sql: &str) -> bool {
@@ -600,7 +641,7 @@ impl DbProvider for ClickHouseProvider {
     async fn list_tables(&self, database: &str) -> Result<Vec<TableInfo>> {
         let sql = format!(
             "SELECT name, engine FROM system.tables WHERE database = '{}' ORDER BY name",
-            database.replace('\'', "\\'")
+            in_quotes(database)
         );
         let resp = self.query_json(&sql, Some(database)).await?;
         Ok(resp
@@ -623,7 +664,7 @@ impl DbProvider for ClickHouseProvider {
     async fn list_views(&self, database: &str) -> Result<Vec<String>> {
         let sql = format!(
             "SELECT name FROM system.tables WHERE database = '{}' AND engine LIKE '%View%' ORDER BY name",
-            database.replace('\'', "\\'")
+            in_quotes(database)
         );
         let resp = self.query_json(&sql, Some(database)).await?;
         Ok(resp
@@ -636,8 +677,8 @@ impl DbProvider for ClickHouseProvider {
     async fn describe_table(&self, database: &str, table: &str) -> Result<Vec<ColumnInfo>> {
         let sql = format!(
             "SELECT name, type, is_in_primary_key FROM system.columns WHERE database = '{}' AND table = '{}' ORDER BY position",
-            database.replace('\'', "\\'"),
-            table.replace('\'', "\\'"),
+            in_quotes(database),
+            in_quotes(table),
         );
         let resp = self.query_json(&sql, Some(database)).await?;
         Ok(resp
@@ -693,8 +734,8 @@ impl DbProvider for ClickHouseProvider {
     async fn get_table_ddl(&self, database: &str, table: &str) -> Result<String> {
         let sql = format!(
             "SHOW CREATE TABLE `{}`.`{}`",
-            database.replace('`', "\\`"),
-            table.replace('`', "\\`"),
+            in_backticks(database),
+            in_backticks(table),
         );
         let url = format!(
             "{}/?database={}&default_format=TabSeparatedRaw",
@@ -725,7 +766,7 @@ impl DbProvider for ClickHouseProvider {
     }
 
     async fn get_database_ddl(&self, database: &str) -> Result<String> {
-        let sql = format!("SHOW CREATE DATABASE `{}`", database.replace('`', "\\`"));
+        let sql = format!("SHOW CREATE DATABASE `{}`", in_backticks(database));
         let url = format!(
             "{}/?database={}&default_format=TabSeparatedRaw",
             self.base_url,
@@ -756,38 +797,24 @@ impl DbProvider for ClickHouseProvider {
 
     async fn execute_read_only(&self, database: &str, query: &str) -> Result<QueryResult> {
         crate::read_only::check_sql(query, crate::read_only::Language::ClickHouse)?;
-        let start = Instant::now();
-        let database = (!database.is_empty()).then_some(database);
         let prefixed = format!(
             "{}{}",
             crate::application_name_comment(crate::DEFAULT_APPLICATION_NAME),
             query
         );
-        let response = self.query_json_as(&prefixed, database, true).await?;
-        let columns: Vec<String> = response.meta.into_iter().map(|meta| meta.name).collect();
-        let rows: Vec<Vec<Option<String>>> = response
-            .data
-            .into_iter()
-            .take(MAX_RESULT_ROWS)
-            .map(|row| {
-                row.into_iter()
-                    .map(|value| match value {
-                        serde_json::Value::Null => None,
-                        serde_json::Value::String(text) => Some(text),
-                        other => Some(other.to_string()),
-                    })
-                    .collect()
-            })
-            .collect();
-        let rows_affected = rows.len() as u64;
-        Ok(QueryResult {
-            raw_documents: None,
-            columns,
-            rows,
-            rows_affected,
-            execution_time_ms: start.elapsed().as_millis() as u64,
-            timing: None,
-        })
+        self.read_for_the_grid(database, &prefixed).await
+    }
+
+    async fn execute_guarded(&self, database: &str, sql: &str) -> Result<QueryResult> {
+        crate::read_only::check_statement(sql, crate::read_only::Language::ClickHouse)?;
+        let running = self.statements.start(self.statements.arrive())?;
+        let prefixed = format!(
+            "{}{}{}",
+            crate::application_name_comment(crate::DEFAULT_APPLICATION_NAME),
+            tag_comment(Some(running.tag())),
+            sql
+        );
+        self.read_for_the_grid(database, &prefixed).await
     }
 
     fn can_interrupt(&self) -> bool {
@@ -875,10 +902,10 @@ impl DbProvider for ClickHouseProvider {
     async fn rename_table(&self, database: &str, old_name: &str, new_name: &str) -> Result<()> {
         let sql = format!(
             "RENAME TABLE `{}`.`{}` TO `{}`.`{}`",
-            database.replace('`', "\\`"),
-            old_name.replace('`', "\\`"),
-            database.replace('`', "\\`"),
-            new_name.replace('`', "\\`"),
+            in_backticks(database),
+            in_backticks(old_name),
+            in_backticks(database),
+            in_backticks(new_name),
         );
         self.execute_dml(&sql, Some(database)).await?;
         Ok(())

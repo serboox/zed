@@ -89,12 +89,43 @@ impl SqliteProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = at;
     }
 
+    /// Runs `sql` on the file opened for reading only, so that SQLite itself
+    /// refuses a write.
+    async fn read_from_the_file(&self, sql: &str) -> Result<QueryResult> {
+        let mut connection = self
+            .connect_options
+            .clone()
+            .read_only(true)
+            .connect()
+            .await
+            .context("Failed to open the SQLite database for reading")?;
+        make_query_only(&mut connection, true).await?;
+        let answer = run_query(&mut connection, sql).await;
+        if let Err(error) = connection.close().await {
+            log::warn!("closing a read-only connection: {error:#}");
+        }
+        answer
+    }
+
     async fn open_the_transaction_connection(&self) -> Result<SqliteConnection> {
         self.connect_options
             .connect()
             .await
             .context("Failed to open a connection for the transaction")
     }
+}
+
+async fn make_query_only(connection: &mut SqliteConnection, query_only: bool) -> Result<()> {
+    let pragma = if query_only {
+        "PRAGMA query_only = ON"
+    } else {
+        "PRAGMA query_only = OFF"
+    };
+    sqlx::raw_sql(AssertSqlSafe(pragma))
+        .execute(&mut *connection)
+        .await
+        .with_context(|| format!("Failed to run `{pragma}`"))?;
+    Ok(())
 }
 
 #[async_trait]
@@ -313,22 +344,23 @@ impl DbProvider for SqliteProvider {
 
     async fn execute_read_only(&self, _database: &str, query: &str) -> Result<QueryResult> {
         crate::read_only::check_sql(query, crate::read_only::Language::Sqlite)?;
-        // The file opened for reading only, so SQLite itself refuses a write.
-        let mut connection = self
-            .connect_options
-            .clone()
-            .read_only(true)
-            .connect()
-            .await
-            .context("Failed to open the SQLite database for reading")?;
-        sqlx::raw_sql(AssertSqlSafe("PRAGMA query_only = ON"))
-            .execute(&mut connection)
-            .await
-            .context("Failed to make the SQLite connection query-only")?;
-        let answer = run_query(&mut connection, query).await;
-        if let Err(error) = connection.close().await {
-            log::warn!("closing a read-only connection: {error:#}");
+        self.read_from_the_file(query).await
+    }
+
+    async fn execute_guarded(&self, _database: &str, sql: &str) -> Result<QueryResult> {
+        crate::read_only::check_statement(sql, crate::read_only::Language::Sqlite)?;
+        if self.can_hold_transactions {
+            return self.read_from_the_file(sql).await;
         }
+        // An in-memory database is only there on the connection that made it.
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .context("Failed to take a connection for the query")?;
+        make_query_only(&mut connection, true).await?;
+        let answer = run_query(&mut connection, sql).await;
+        make_query_only(&mut connection, false).await?;
         answer
     }
 
@@ -858,6 +890,59 @@ mod tests {
             .await
             .expect("failed to create the table");
         (directory, provider)
+    }
+
+    #[tokio::test]
+    async fn a_read_only_connection_reads_and_sqlite_refuses_the_rest() {
+        let (_directory, provider) = a_provider_on_a_real_file().await;
+        provider
+            .execute_query("held.db", "INSERT INTO people (name) VALUES ('Ann')")
+            .await
+            .expect("insert");
+        let answer = provider
+            .execute_guarded("held.db", "SELECT name FROM people -- who")
+            .await
+            .expect("a read runs");
+        assert_eq!(answer.rows, [[Some("Ann".to_string())]]);
+        for write in [
+            "BEGIN",
+            "DELETE FROM people",
+            "SELECT 1; DELETE FROM people",
+        ] {
+            let error = provider
+                .execute_guarded("held.db", write)
+                .await
+                .expect_err(write);
+            assert!(crate::read_only::is_refusal(&error), "{write}: {error:#}");
+        }
+        provider
+            .read_from_the_file("DELETE FROM people")
+            .await
+            .expect_err("past the check of the text SQLite refuses it");
+        assert_eq!(names_via_the_console(&provider).await, ["Ann"]);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_connection_reads_the_database_that_is_in_memory() {
+        let options = SqliteConnectOptions::new().filename(":memory:");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .expect("open");
+        let provider = SqliteProvider::new(pool, options, "memory".to_string());
+        provider
+            .execute_query("", "CREATE TABLE people (name TEXT)")
+            .await
+            .expect("create");
+        provider
+            .execute_guarded("", "SELECT name FROM people")
+            .await
+            .expect("the table is there");
+        provider
+            .execute_query("", "INSERT INTO people VALUES ('Ann')")
+            .await
+            .expect("the connection still writes afterwards");
     }
 
     async fn names_via_the_console(provider: &SqliteProvider) -> Vec<String> {

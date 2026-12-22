@@ -215,6 +215,12 @@ impl DbProvider for CassandraProvider {
         self.execute_query(database, query).await
     }
 
+    async fn execute_guarded(&self, database: &str, sql: &str) -> Result<QueryResult> {
+        // As above, and the server takes a single statement at a time.
+        crate::read_only::check_statement(sql, crate::read_only::Language::Cql)?;
+        self.execute_query(database, sql).await
+    }
+
     async fn execute_query(&self, database: &str, cql: &str) -> Result<QueryResult> {
         use futures::StreamExt as _;
 

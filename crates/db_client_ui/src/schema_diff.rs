@@ -1,3 +1,4 @@
+use db_client::TableName;
 use db_client::connection::DatabaseDriver;
 use db_client::schema::{CheckConstraintInfo, ColumnInfo, FkInfo, IndexInfo};
 use gpui::{
@@ -216,11 +217,12 @@ impl SchemaDiff {
     /// same per-dialect DDL generators Modify Table's editors use. Each
     /// statement is tagged with the object kind it came from so a UI can
     /// render a per-line marker without re-deriving the script a second time.
-    pub fn categorized_script(
+    pub fn categorized_script<'a>(
         &self,
-        table: &str,
+        table: impl Into<TableName<'a>>,
         driver: DatabaseDriver,
     ) -> Vec<(ScriptLineKind, String)> {
+        let table = table.into();
         let mut lines: Vec<(ScriptLineKind, String)> =
             generate_alter_statements(table, driver, &self.column_changes)
                 .into_iter()
@@ -272,7 +274,7 @@ pub struct SchemaDiffView {
 impl SchemaDiffView {
     pub fn new(
         diff: &SchemaDiff,
-        table: &str,
+        table: TableName<'_>,
         driver: DatabaseDriver,
         title: SharedString,
         on_run: Arc<dyn Fn(String, &mut Window, &mut App)>,

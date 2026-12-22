@@ -5,20 +5,22 @@ use smol::lock::Mutex as AsyncMutex;
 use sqlx::AssertSqlSafe;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlSslMode};
 use sqlx::{Column as _, Connection as _, Row as _, TypeInfo as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::MAX_RESULT_ROWS;
 
-use crate::connection::{ConnectionConfig, SslMode};
+use crate::connection::{ConnectionConfig, DatabaseDriver, SslMode};
 use crate::interrupt::{
     BETWEEN_LOOKS, CONTROL_TIMEOUT, HOW_LONG_TO_LOOK_FOR_THE_STATEMENT, Interrupt, Interrupted,
-    StatementCancelled, StatementTracker, tag_comment,
+    RunningGuard, StatementCancelled, StatementTracker, tag_comment,
 };
 use crate::provider::DbProvider;
 use crate::schema::{
     CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo,
-    ProcedureKind, QueryResult, QueryTiming, TableInfo, TableKind, TriggerInfo, UserInfo,
+    ProcedureKind, QueryResult, QueryTiming, SequenceInfo, TableInfo, TableKind, TriggerInfo,
+    UserInfo,
 };
 
 /// A transaction being held open, and the connection it lives on.
@@ -181,11 +183,15 @@ fn is_a_read_query(sql: &str) -> bool {
     let first_word = words.split(' ').next().unwrap_or_default();
     matches!(
         first_word,
-        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH"
+        // `ANALYZE` answers with rows both as `ANALYZE TABLE` and as MariaDB's
+        // way to run a query and describe how it went.
+        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH" | "ANALYZE"
     )
 }
 
 pub struct MySqlProvider {
+    /// MySQL itself or MariaDB, whose information schema differs in places.
+    driver: DatabaseDriver,
     pool: RwLock<MySqlPool>,
     connect_options: MySqlConnectOptions,
     // Serializes every DB operation on the provider. The pool is already
@@ -232,6 +238,9 @@ pub struct MySqlProvider {
     /// Cleared whenever the pool is replaced: a fresh connection has had no
     /// `USE` applied to it.
     current_database: Mutex<Option<String>>,
+    /// Whether the session on the pool's connection was told to refuse writes.
+    /// Cleared together with `current_database`.
+    session_refuses_writes: AtomicBool,
     /// How long a transaction here may sit idle before it is given up on, or
     /// nothing where the reader asked for no limit.
     ///
@@ -251,8 +260,7 @@ pub struct MySqlProvider {
 
 /// Bounds how long a silently dead physical connection can stall a caller
 /// before this provider gives up on it and opens a replacement -- see
-/// `ensure_live_pool`, which is the only place that runs a probe under this
-/// bound.
+/// `ensure_live_pool` and `lend_a_connection`.
 ///
 /// `max_connections(1)` means the pool has exactly one physical connection.
 /// sqlx's own health checks (`test_before_acquire`, and the ping run when a
@@ -363,6 +371,7 @@ impl MySqlProvider {
             .await
             .context("Failed to connect to MySQL")?;
         Ok(Self {
+            driver: config.driver,
             pool: RwLock::new(pool),
             connect_options: opts,
             op_lock: AsyncMutex::new(()),
@@ -370,9 +379,19 @@ impl MySqlProvider {
             held: AsyncMutex::new(None),
             transaction_opened_at: Mutex::new(None),
             current_database: Mutex::new(None),
+            session_refuses_writes: AtomicBool::new(false),
             transaction_idle_limit: config.transaction_idle_limit(),
             row_stall_limit: config.row_stall_limit(),
         })
+    }
+
+    fn default_value(&self, stored: Option<Vec<u8>>) -> Option<String> {
+        let stored = stored.map(bytes_to_string);
+        if self.driver == DatabaseDriver::MariaDb {
+            stored.and_then(mariadb_default_value)
+        } else {
+            stored
+        }
     }
 
     /// Returns a cheap clone of the pool currently in use, without probing
@@ -396,6 +415,7 @@ impl MySqlProvider {
             .current_database
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.session_refuses_writes.store(false, Ordering::Relaxed);
     }
 
     fn the_current_database(&self) -> Option<String> {
@@ -408,20 +428,21 @@ impl MySqlProvider {
     /// Switches the connection's database, unless it is already the one asked
     /// for. Must be called while holding `op_lock`, which is what makes the
     /// remembered name true of the one physical connection.
-    async fn switch_to(&self, pool: &MySqlPool, database: &str) -> Result<()> {
+    async fn switch_to(
+        &self,
+        connection: &mut sqlx::MySqlConnection,
+        database: &str,
+    ) -> Result<()> {
         if !needs_a_switch(self.the_current_database().as_deref(), database) {
             return Ok(());
         }
         // Must use the text protocol; MySQL rejects `USE` in the
-        // prepared-statement protocol (error 1295). Bounded so a connection
-        // that dies here cannot hang forever holding `op_lock`.
+        // prepared-statement protocol (error 1295).
         let use_stmt = format!("USE `{}`", database.replace('`', "``"));
-        tokio::time::timeout(
-            ROW_FETCH_TIMEOUT,
-            sqlx::raw_sql(AssertSqlSafe(use_stmt.as_str())).execute(pool),
+        within_a_round_trip(
+            sqlx::raw_sql(AssertSqlSafe(use_stmt.as_str())).execute(&mut *connection),
         )
         .await
-        .context("Timed out switching database -- the connection stalled")?
         .context("Failed to switch database")?;
         *self
             .current_database
@@ -551,29 +572,140 @@ impl MySqlProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = at;
     }
 
-    /// One attempt at the caller's SQL on the pool, with the database
-    /// switched first when it is not already the current one.
+    /// Takes the pool's connection, with `database` current on it.
+    ///
+    /// The pool pings a connection before it lends it, and on one that died in
+    /// silence it waits for the answer as long as its own limit of 30 seconds.
+    /// With [`RECONNECT_TIMEOUT`] on top of that the caller would wait a minute,
+    /// so the ping gets the time a round trip deserves. A new connection that
+    /// takes longer to open gets its full time in `reconnect`.
+    async fn lend_a_connection(
+        &self,
+        pool: &MySqlPool,
+        database: &str,
+    ) -> Result<sqlx::pool::PoolConnection<sqlx::MySql>> {
+        let mut connection = within_a_round_trip(pool.acquire())
+            .await
+            .context("Failed to take a connection for the query")?;
+        self.switch_to(&mut connection, database).await?;
+        Ok(connection)
+    }
+
+    /// Opens the transaction a statement of a read-only connection runs in, where
+    /// the server refuses whatever writes.
+    ///
+    /// The session is told as well as the transaction: DDL ends the transaction
+    /// it finds and would then run outside it. Dropped rather than ended by
+    /// whoever asked for it: sqlx then rolls it back before the connection is
+    /// used again, which costs the reader no round trip.
+    async fn begin_read_only<'connection>(
+        &self,
+        connection: &'connection mut sqlx::MySqlConnection,
+    ) -> Result<sqlx::Transaction<'connection, sqlx::MySql>> {
+        self.session_refuses_writes.store(true, Ordering::Relaxed);
+        within_a_round_trip(
+            connection.begin_with("SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY"),
+        )
+        .await
+        .context("Failed to open a read-only transaction")
+    }
+
+    /// Undoes what [`Self::begin_read_only`] left on the session.
+    async fn allow_writes(&self, connection: &mut sqlx::MySqlConnection) -> Result<()> {
+        if !self.session_refuses_writes.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        within_a_round_trip(
+            sqlx::raw_sql(AssertSqlSafe("SET SESSION TRANSACTION READ WRITE"))
+                .execute(&mut *connection),
+        )
+        .await
+        .context("Failed to allow writes on the session again")?;
+        self.session_refuses_writes.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// One attempt at the caller's SQL on the pool.
     async fn run_the_query(
         &self,
         pool: &MySqlPool,
         database: &str,
         sql: &str,
-        pool_wait_ms: u64,
+        access: Access,
         tag: Option<&str>,
     ) -> Result<QueryResult> {
-        self.switch_to(pool, database).await?;
-        let mut connection = pool
-            .acquire()
-            .await
-            .context("Failed to take a connection for the query")?;
-        run_the_statement(
-            &mut connection,
-            sql,
-            pool_wait_ms,
-            self.row_stall_limit,
-            tag,
-        )
-        .await
+        let asked_at = Instant::now();
+        let mut connection = self.lend_a_connection(pool, database).await?;
+        let pool_wait_ms = asked_at.elapsed().as_millis() as u64;
+        let limit = self.row_stall_limit;
+        match access {
+            Access::ReadAndWrite => {
+                self.allow_writes(&mut connection).await?;
+                run_the_statement(&mut connection, sql, pool_wait_ms, limit, tag).await
+            }
+            Access::ReadOnly => {
+                let mut transaction = self.begin_read_only(&mut connection).await?;
+                run_the_statement(&mut transaction, sql, pool_wait_ms, limit, tag).await
+            }
+        }
+    }
+
+    /// Runs a statement of the console outside any held transaction. Must be
+    /// called while holding `op_lock`.
+    async fn run_on_the_pool(
+        &self,
+        database: &str,
+        sql: &str,
+        access: Access,
+        running: &RunningGuard<'_>,
+    ) -> Result<QueryResult> {
+        // The connection is not probed first. A probe is a round trip of its
+        // own, and on a distant server it costs as much as the query it guards
+        // -- measured against a stage server over a corporate link, a `SELECT 1`
+        // and the query after it cost 195 ms each. So the query is sent straight
+        // away, and only a failure meaning the connection died is answered by
+        // reconnecting and sending it once more. A statement the server rejected
+        // is never sent twice, and neither is one that may have half-applied.
+        let pool = self.current_pool();
+        let tag = Some(running.tag());
+        match self.run_the_query(&pool, database, sql, access, tag).await {
+            Err(error) if the_connection_died(&error) => {
+                // A session that was ended on purpose to stop this statement is
+                // not a dead connection: sending the statement again on a new
+                // one would run what the reader had just stopped.
+                if running.was_cancelled() {
+                    return Err(StatementCancelled.into());
+                }
+                let fresh = self.reconnect().await?;
+                self.run_the_query(&fresh, database, sql, access, tag).await
+            }
+            answer => answer,
+        }
+    }
+
+    async fn export_from_the_pool(
+        &self,
+        database: &str,
+        sql: &str,
+        sink: &mut dyn crate::provider::RowSink,
+        access: Access,
+        running: &RunningGuard<'_>,
+    ) -> Result<u64> {
+        let pool = self.ensure_live_pool().await?;
+        let mut connection = self.lend_a_connection(&pool, database).await?;
+        let limit = self.row_stall_limit;
+        let tag = Some(running.tag());
+        let answer = match access {
+            Access::ReadAndWrite => {
+                self.allow_writes(&mut connection).await?;
+                stream_into_the_sink(&mut connection, sql, sink, limit, tag).await
+            }
+            Access::ReadOnly => {
+                let mut transaction = self.begin_read_only(&mut connection).await?;
+                stream_into_the_sink(&mut transaction, sql, sink, limit, tag).await
+            }
+        };
+        answer.map_err(|error| running.explained(error))
     }
 
     fn current_pool(&self) -> MySqlPool {
@@ -694,13 +826,18 @@ impl MySqlProvider {
 
     /// Reads the grant statements for a single account. SHOW GRANTS does not
     /// accept bind parameters, so the account is quoted inline; single quotes
-    /// are escaped to keep the statement well-formed.
+    /// are escaped to keep the statement well-formed. A backslash means
+    /// different things in a string in different sessions and nothing in
+    /// backticks, which cannot hold the empty name of an anonymous account.
     async fn show_grants(&self, user: &str, host: &str) -> Result<Vec<String>> {
-        let sql = format!(
-            "SHOW GRANTS FOR '{}'@'{}'",
-            user.replace('\'', "''"),
-            host.replace('\'', "''"),
-        );
+        let quoted = |name: &str| {
+            if name.contains('\\') {
+                self.driver.quote_identifier(name)
+            } else {
+                format!("'{}'", name.replace('\'', "''"))
+            }
+        };
+        let sql = format!("SHOW GRANTS FOR {}@{}", quoted(user), quoted(host));
         let pool = self.current_pool();
         let query = sqlx::query(AssertSqlSafe(sql.as_str())).fetch_all(&pool);
         let rows = Self::bounded_metadata(query, "Failed to read grants").await?;
@@ -714,6 +851,24 @@ impl MySqlProvider {
             })
             .collect())
     }
+}
+
+/// What a statement on the pool's connection may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    ReadAndWrite,
+    ReadOnly,
+}
+
+/// Bounds one exchange that comes before the caller's statement. One that takes
+/// too long reads as a connection that died, and since nothing of the caller's
+/// was sent over it yet, the statement may be tried on another.
+async fn within_a_round_trip<T>(
+    exchange: impl std::future::Future<Output = sqlx::Result<T>>,
+) -> sqlx::Result<T> {
+    tokio::time::timeout(CONNECTION_HEALTH_TIMEOUT, exchange)
+        .await
+        .unwrap_or(Err(sqlx::Error::PoolTimedOut))
 }
 
 /// Runs one statement and reads back whatever it answers with.
@@ -790,6 +945,7 @@ async fn run_the_statement(
 /// transaction held on a connection of its own.
 async fn kill_the_statement(
     options: &MySqlConnectOptions,
+    statements: &StatementTracker,
     tag: &str,
     how: Interrupt,
 ) -> Result<Interrupted> {
@@ -800,7 +956,7 @@ async fn kill_the_statement(
     .await
     .context("Timed out opening a connection to stop the statement")?
     .context("Failed to open a connection to stop the statement")?;
-    let answer = find_and_kill(&mut control, tag, how).await;
+    let answer = find_and_kill(&mut control, statements, tag, how).await;
     match tokio::time::timeout(CONTROL_TIMEOUT, control.close()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -813,6 +969,7 @@ async fn kill_the_statement(
 
 async fn find_and_kill(
     control: &mut sqlx::MySqlConnection,
+    statements: &StatementTracker,
     tag: &str,
     how: Interrupt,
 ) -> Result<Interrupted> {
@@ -844,15 +1001,21 @@ async fn find_and_kill(
         if let Some(id) = target {
             let kill = match how {
                 Interrupt::Statement => format!("KILL QUERY {id}"),
-                Interrupt::Session => format!("KILL {id}"),
+                Interrupt::Session => {
+                    statements.session_is_being_ended(tag);
+                    format!("KILL {id}")
+                }
             };
-            tokio::time::timeout(
+            let answer = tokio::time::timeout(
                 CONTROL_TIMEOUT,
                 sqlx::raw_sql(AssertSqlSafe(kill.as_str())).execute(&mut *control),
             )
             .await
-            .context("Timed out asking the server to stop the statement")?
-            .context("The server refused to stop the statement")?;
+            .context("Timed out asking the server to stop the statement")?;
+            if answer.is_err() {
+                statements.session_was_kept(tag);
+            }
+            answer.context("The server refused to stop the statement")?;
             return Ok(Interrupted::Requested);
         }
         if Instant::now() >= deadline {
@@ -1146,6 +1309,57 @@ fn bytes_to_string(bytes: Vec<u8>) -> String {
 }
 
 #[cfg(test)]
+mod dead_connection_tests {
+    use super::*;
+
+    /// A server that takes a connection and never says a word, which is what a
+    /// dropped VPN looks like from here. The clock is the runtime's own and
+    /// jumps from one timeout to the next.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_on_a_silent_connection_fails_within_the_promised_time() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let config = ConnectionConfig {
+            driver: DatabaseDriver::MySQL,
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().expect("an address").port(),
+            ..Default::default()
+        };
+        let connect_options = mysql_connect_options(&config);
+        let provider = MySqlProvider {
+            driver: config.driver,
+            pool: RwLock::new(
+                MySqlPoolOptions::new()
+                    .max_connections(1)
+                    .connect_lazy_with(connect_options.clone()),
+            ),
+            connect_options,
+            op_lock: AsyncMutex::new(()),
+            statements: StatementTracker::new(),
+            held: AsyncMutex::new(None),
+            transaction_opened_at: Mutex::new(None),
+            current_database: Mutex::new(None),
+            session_refuses_writes: AtomicBool::new(false),
+            transaction_idle_limit: None,
+            row_stall_limit: None,
+        };
+
+        let promised = CONNECTION_HEALTH_TIMEOUT + RECONNECT_TIMEOUT;
+        for database in ["", "shop"] {
+            let started = tokio::time::Instant::now();
+            provider
+                .execute_query(database, "SELECT 1")
+                .await
+                .expect_err("nobody answers");
+            let waited = started.elapsed();
+            assert!(
+                waited <= promised + Duration::from_secs(1),
+                "waited {waited:?}, and {promised:?} was promised"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod connect_options_tests {
     use super::{mysql_connect_options, needs_a_switch, the_connection_died};
     use crate::connection::{ConnectionConfig, SslMode};
@@ -1429,6 +1643,7 @@ mod transaction_statement_tests {
             is_a_read_query("/* ApplicationName=Zed */ SELECT 1"),
             "a comment in front must not send a read query down the write branch"
         );
+        assert!(is_a_read_query("ANALYZE FORMAT=JSON SELECT 1"));
         assert!(!is_a_read_query("INSERT INTO orders (id) VALUES (1)"));
         assert!(!is_a_read_query("START TRANSACTION"));
         assert!(!is_a_read_query("COMMIT"));
@@ -1505,9 +1720,11 @@ impl DbProvider for MySqlProvider {
 
         Ok(rows
             .into_iter()
+            .map(|(name, table_type)| (name, bytes_to_string(table_type)))
+            .filter(|(_, table_type)| table_type != MARIADB_SEQUENCE)
             .map(|(name, table_type)| TableInfo {
                 name: bytes_to_string(name),
-                kind: if bytes_to_string(table_type) == "VIEW" {
+                kind: if table_type == "VIEW" {
                     TableKind::View
                 } else {
                     TableKind::Table
@@ -1572,19 +1789,10 @@ impl DbProvider for MySqlProvider {
     ) -> Result<Vec<CheckConstraintInfo>> {
         let _guard = self.op_lock.lock().await;
         let pool = self.current_pool();
-        let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
-            "-- name: ListCheckConstraints :many
-             SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE
-             FROM information_schema.CHECK_CONSTRAINTS cc
-             JOIN information_schema.TABLE_CONSTRAINTS tc
-               ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
-              AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
-             WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? AND tc.CONSTRAINT_TYPE = 'CHECK'
-             ORDER BY cc.CONSTRAINT_NAME",
-        )
-        .bind(database)
-        .bind(table)
-        .fetch_all(&pool);
+        let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(check_constraints_query(self.driver))
+            .bind(database)
+            .bind(table)
+            .fetch_all(&pool);
         let rows = Self::bounded_metadata(query, "Failed to list check constraints").await?;
 
         Ok(rows
@@ -1620,7 +1828,7 @@ impl DbProvider for MySqlProvider {
                     data_type: bytes_to_string(data_type),
                     is_nullable: bytes_to_string(nullable) == "YES",
                     column_key: if key.is_empty() { None } else { Some(key) },
-                    default_value: default_value.map(bytes_to_string),
+                    default_value: self.default_value(default_value),
                     extra: bytes_to_string(extra),
                 }
             })
@@ -1671,7 +1879,7 @@ impl DbProvider for MySqlProvider {
                     data_type: bytes_to_string(data_type),
                     is_nullable: bytes_to_string(nullable) == "YES",
                     column_key: if key.is_empty() { None } else { Some(key) },
-                    default_value: default_value.map(bytes_to_string),
+                    default_value: self.default_value(default_value),
                     extra: bytes_to_string(extra),
                 });
         }
@@ -1744,7 +1952,7 @@ impl DbProvider for MySqlProvider {
             if effect == WhatItDoesToTheTransaction::Finishes && answer.is_ok() {
                 self.release_the_transaction(&mut held);
             }
-            return answer;
+            return answer.map_err(|error| running.explained(error));
         }
 
         if effect == WhatItDoesToTheTransaction::Opens {
@@ -1760,33 +1968,31 @@ impl DbProvider for MySqlProvider {
         }
         drop(held);
 
-        // The connection is not probed first. A probe is a round trip of its
-        // own, and on a distant server it costs as much as the query it guards
-        // -- measured against a stage server over a corporate link, a `SELECT 1`
-        // and the query after it cost 195 ms each. So the query is sent straight
-        // away, and only a failure meaning the connection died is answered by
-        // reconnecting and sending it once more. A statement the server rejected
-        // is never sent twice, and neither is one that may have half-applied.
-        let pool_wait_start = Instant::now();
-        let pool = self.current_pool();
-        let pool_wait_ms = pool_wait_start.elapsed().as_millis() as u64;
-        match self
-            .run_the_query(&pool, database, sql, pool_wait_ms, Some(running.tag()))
+        self.run_on_the_pool(database, sql, Access::ReadAndWrite, &running)
             .await
-        {
-            Err(error) if the_connection_died(&error) => {
-                // A session that was ended on purpose to stop this statement is
-                // not a dead connection: sending the statement again on a new
-                // one would run what the reader had just stopped.
-                if running.was_cancelled() {
-                    return Err(StatementCancelled.into());
-                }
-                let fresh = self.reconnect().await?;
-                self.run_the_query(&fresh, database, sql, pool_wait_ms, Some(running.tag()))
-                    .await
-            }
-            answer => answer,
-        }
+    }
+
+    async fn execute_guarded(&self, database: &str, sql: &str) -> Result<QueryResult> {
+        crate::read_only::check_statement(sql, crate::read_only::Language::MySql)?;
+        let arrival = self.statements.arrive();
+        let _guard = self.op_lock.lock().await;
+        let running = self.statements.start(arrival)?;
+        self.run_on_the_pool(database, sql, Access::ReadOnly, &running)
+            .await
+    }
+
+    async fn execute_guarded_streaming(
+        &self,
+        database: &str,
+        sql: &str,
+        sink: &mut dyn crate::provider::RowSink,
+    ) -> Result<u64> {
+        crate::read_only::check_statement(sql, crate::read_only::Language::MySql)?;
+        let arrival = self.statements.arrive();
+        let _guard = self.op_lock.lock().await;
+        let running = self.statements.start(arrival)?;
+        self.export_from_the_pool(database, sql, sink, Access::ReadOnly, &running)
+            .await
     }
 
     async fn execute_query_streaming(
@@ -1826,24 +2032,13 @@ impl DbProvider for MySqlProvider {
                 self.row_stall_limit,
                 Some(running.tag()),
             )
-            .await;
+            .await
+            .map_err(|error| running.explained(error));
         }
         drop(held);
 
-        let pool = self.ensure_live_pool().await?;
-        self.switch_to(&pool, database).await?;
-        let mut connection = pool
-            .acquire()
+        self.export_from_the_pool(database, sql, sink, Access::ReadAndWrite, &running)
             .await
-            .context("Failed to take a connection for the export")?;
-        stream_into_the_sink(
-            &mut connection,
-            sql,
-            sink,
-            self.row_stall_limit,
-            Some(running.tag()),
-        )
-        .await
     }
 
     async fn execute_read_only(&self, database: &str, query: &str) -> Result<QueryResult> {
@@ -1890,7 +2085,7 @@ impl DbProvider for MySqlProvider {
         let Some(running) = self.statements.cancel() else {
             return Ok(Interrupted::NothingRunning);
         };
-        kill_the_statement(&self.connect_options, &running.tag, how).await
+        kill_the_statement(&self.connect_options, &self.statements, &running.tag, how).await
     }
 
     fn holds_transactions(&self) -> bool {
@@ -2050,6 +2245,34 @@ impl DbProvider for MySqlProvider {
             .collect())
     }
 
+    async fn list_sequences(&self, database: &str) -> Result<Vec<SequenceInfo>> {
+        if self.driver != DatabaseDriver::MariaDb {
+            return Ok(Vec::new());
+        }
+        let _guard = self.op_lock.lock().await;
+        let pool = self.current_pool();
+        let query = sqlx::query_as::<_, (Vec<u8>,)>(
+            "-- name: ListSequences :many
+             SELECT TABLE_NAME
+             FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'SEQUENCE'
+             ORDER BY TABLE_NAME",
+        )
+        .bind(database)
+        .fetch_all(&pool);
+        let rows = Self::bounded_metadata(query, "Failed to list sequences").await?;
+
+        // The numbers are in the sequence itself, a query each.
+        Ok(rows
+            .into_iter()
+            .map(|(name,)| SequenceInfo {
+                name: bytes_to_string(name),
+                current_value: None,
+                increment: None,
+            })
+            .collect())
+    }
+
     async fn list_events(&self, database: &str) -> Result<Vec<EventInfo>> {
         let _guard = self.op_lock.lock().await;
         let pool = self.current_pool();
@@ -2139,6 +2362,45 @@ impl DbProvider for MySqlProvider {
     }
 }
 
+/// How MariaDB lists a sequence among the tables.
+const MARIADB_SEQUENCE: &str = "SEQUENCE";
+
+/// MariaDB names an unnamed check `CONSTRAINT_1` in every table that has one, so
+/// there the name alone would bring in the checks of other tables. MySQL keeps
+/// the names unique in a database and has no `TABLE_NAME` to compare.
+fn check_constraints_query(driver: DatabaseDriver) -> &'static str {
+    if driver == DatabaseDriver::MariaDb {
+        "-- name: ListCheckConstraints :many
+             SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE
+             FROM information_schema.CHECK_CONSTRAINTS cc
+             WHERE cc.CONSTRAINT_SCHEMA = ? AND cc.TABLE_NAME = ?
+             ORDER BY cc.CONSTRAINT_NAME"
+    } else {
+        "-- name: ListCheckConstraints :many
+             SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE
+             FROM information_schema.CHECK_CONSTRAINTS cc
+             JOIN information_schema.TABLE_CONSTRAINTS tc
+               ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
+              AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
+             WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? AND tc.CONSTRAINT_TYPE = 'CHECK'
+             ORDER BY cc.CONSTRAINT_NAME"
+    }
+}
+
+/// MariaDB writes a column's default the way it stands in the DDL: text in
+/// quotes, and the word `NULL` for a nullable column with none. MySQL gives the
+/// bare text and an SQL `NULL`, which is what the interface expects.
+fn mariadb_default_value(stored: String) -> Option<String> {
+    if stored == "NULL" {
+        return None;
+    }
+    let text = stored
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .map(|text| text.replace("''", "'"));
+    Some(text.unwrap_or(stored))
+}
+
 fn rename_table_sql(database: &str, old_name: &str, new_name: &str) -> String {
     format!(
         "RENAME TABLE `{}`.`{}` TO `{}`.`{}`",
@@ -2220,6 +2482,30 @@ mod rename_table_tests {
     use super::*;
 
     #[test]
+    fn a_mariadb_default_reads_like_a_mysql_one() {
+        let read = |stored: &str| mariadb_default_value(stored.to_string());
+        assert_eq!(read("NULL"), None);
+        assert_eq!(read("'NULL'").as_deref(), Some("NULL"));
+        assert_eq!(read("'it''s'").as_deref(), Some("it's"));
+        assert_eq!(read("''").as_deref(), Some(""));
+        assert_eq!(read("0").as_deref(), Some("0"));
+        assert_eq!(
+            read("current_timestamp()").as_deref(),
+            Some("current_timestamp()")
+        );
+    }
+
+    #[test]
+    fn a_check_of_mariadb_is_found_by_its_table_and_not_by_its_name_alone() {
+        let mariadb = check_constraints_query(DatabaseDriver::MariaDb);
+        assert!(mariadb.contains("cc.TABLE_NAME = ?"));
+        assert!(!mariadb.contains("JOIN"));
+        let mysql = check_constraints_query(DatabaseDriver::MySQL);
+        assert!(!mysql.contains("cc.TABLE_NAME"));
+        assert_eq!(mariadb.matches('?').count(), mysql.matches('?').count());
+    }
+
+    #[test]
     fn rename_table_sql_qualifies_both_sides_with_the_database() {
         assert_eq!(
             rename_table_sql("shop", "users", "customers"),
@@ -2238,7 +2524,7 @@ mod rename_table_tests {
 
 /// Integration tests against a real MySQL server.
 ///
-/// Set MYSQL_TEST_URL=mysql://user:password@host:port/dbname before running,
+/// Set MYSQL_TEST_URL=mysql://user:password@host:port/dbname (or `mariadb://`) before running,
 /// then use `cargo test -p db_client -- --include-ignored` to execute.
 #[cfg(test)]
 mod integration_tests {
@@ -2253,7 +2539,10 @@ mod integration_tests {
     fn test_config_from_env() -> Option<ConnectionConfig> {
         let url = std::env::var("MYSQL_TEST_URL").ok()?;
         // Parse mysql://user:password@host:port/database
-        let url = url.strip_prefix("mysql://")?;
+        let (driver, url) = match url.strip_prefix("mariadb://") {
+            Some(url) => (DatabaseDriver::MariaDb, url),
+            None => (DatabaseDriver::MySQL, url.strip_prefix("mysql://")?),
+        };
         let (userinfo, hostpart) = url.split_once('@')?;
         let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
         let (hostport, database) = hostpart.split_once('/').unwrap_or((hostpart, ""));
@@ -2263,7 +2552,7 @@ mod integration_tests {
         Some(ConnectionConfig {
             id: Uuid::new_v4(),
             label: "test".to_string(),
-            driver: DatabaseDriver::MySQL,
+            driver,
             host: host.to_string(),
             port,
             username: username.to_string(),
@@ -2610,6 +2899,121 @@ mod integration_tests {
             .execute_query("", &format!("DROP DATABASE `{database}`"))
             .await
             .expect("failed to clean up scratch database");
+    }
+
+    #[derive(Default)]
+    struct CountedRows(usize);
+
+    impl crate::provider::RowSink for CountedRows {
+        fn write_columns(&mut self, _columns: &[String]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn write_row(&mut self, _row: &[Option<String>]) -> anyhow::Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn a_read_only_connection_reads_and_the_server_refuses_the_rest() {
+        let config =
+            test_config_from_env().expect("MYSQL_TEST_URL env var required for integration tests");
+        let provider = MySqlProvider::connect(&config)
+            .await
+            .expect("Failed to connect");
+        let database = format!("zdbt_guarded_{}", uuid::Uuid::new_v4().simple());
+        provider
+            .execute_query("", &format!("CREATE DATABASE `{database}`"))
+            .await
+            .expect("create the database");
+        for statement in [
+            "CREATE TABLE probe (a INT)",
+            "INSERT INTO probe VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)",
+        ] {
+            provider
+                .execute_query(&database, statement)
+                .await
+                .expect("prepare");
+        }
+
+        let rows = provider
+            .execute_guarded(
+                &database,
+                "-- a note\nSELECT 'it\\'s' AS a, COUNT(*) AS b FROM probe /* why */",
+            )
+            .await
+            .expect("a read runs");
+        assert_eq!(
+            rows.rows,
+            vec![vec![Some("it's".to_string()), Some("10".to_string())]]
+        );
+        let mut sink = CountedRows::default();
+        let streamed = provider
+            .execute_guarded_streaming(
+                &database,
+                "SELECT x.a FROM probe x, probe y, probe z",
+                &mut sink,
+            )
+            .await
+            .expect("an export runs");
+        assert_eq!((streamed, sink.0), (1000, 1000), "no grid cap");
+
+        // Past the check of the text, so that the server itself has to refuse.
+        let guard = provider.op_lock.lock().await;
+        let running = provider
+            .statements
+            .start(provider.statements.arrive())
+            .expect("it starts");
+        for statement in ["INSERT INTO probe VALUES (11)", "DROP TABLE probe"] {
+            let error = provider
+                .run_on_the_pool(&database, statement, super::Access::ReadOnly, &running)
+                .await
+                .expect_err("a write is refused by the server");
+            assert!(format!("{error:#}").contains("READ ONLY"), "{error:#}");
+        }
+        drop(running);
+        drop(guard);
+
+        provider
+            .execute_query(&database, "INSERT INTO probe VALUES (12)")
+            .await
+            .expect("the read-only transaction does not outlive its statement");
+        provider
+            .execute_query("", &format!("DROP DATABASE `{database}`"))
+            .await
+            .expect("clean up");
+    }
+
+    /// A value has to come back as it was, whichever way the session reads a
+    /// backslash.
+    #[tokio::test]
+    #[ignore]
+    async fn a_quoted_value_survives_in_either_mode_of_the_server() {
+        use sqlx::Connection as _;
+
+        let config =
+            test_config_from_env().expect("MYSQL_TEST_URL env var required for integration tests");
+        let mut connection =
+            sqlx::MySqlConnection::connect_with(&super::mysql_connect_options(&config))
+                .await
+                .expect("Failed to connect");
+        for mode in ["", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET sql_mode = '{mode}'")))
+                .execute(&mut connection)
+                .await
+                .expect("set the mode");
+            for value in ["C:\\", "\\' OR 1=1 -- ", "it's", "a\nb\\nc", "\\%", "Zoë\\"] {
+                let query = format!("SELECT {} AS a", config.driver.quote_string(value));
+                let row = sqlx::raw_sql(sqlx::AssertSqlSafe(query))
+                    .fetch_one(&mut connection)
+                    .await
+                    .expect("the literal is read");
+                let answer: String = sqlx::Row::try_get_unchecked(&row, 0).expect("text");
+                assert_eq!(answer, value, "in the mode {mode:?}");
+            }
+        }
+        connection.close().await.expect("close");
     }
 
     /// Returns a loopback TCP port that was free at the moment of the call, by

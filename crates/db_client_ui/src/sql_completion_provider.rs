@@ -3,7 +3,7 @@ use crate::sql_ast::dialect_for_driver;
 use crate::sql_binder::{self, ScopeBinding};
 use crate::store::DatabaseStore;
 use db_client::schema::TableKind;
-use db_client::{ConnectionId, DatabaseDriver};
+use db_client::{ConnectionId, DatabaseDriver, QueryLanguage};
 use editor::{CompletionContext, CompletionProvider, Editor};
 use gpui::{App, Context, Entity, Hsla, Task, WeakEntity, Window};
 use language::{Anchor, Buffer, CodeLabel, ToOffset};
@@ -214,6 +214,411 @@ const CASSANDRA_KEYWORDS: &[&str] = &[
 ];
 const CASSANDRA_FUNCTIONS: &[&str] = &["TOKEN", "TTL", "WRITETIME", "UUID", "NOW", "TOJSON"];
 
+const MARIADB_KEYWORDS: &[&str] = &[
+    "AUTO_INCREMENT",
+    "ENGINE",
+    "UNSIGNED",
+    "ZEROFILL",
+    "DUPLICATE",
+    "IGNORE",
+    "REGEXP",
+    "STRAIGHT_JOIN",
+    "RETURNING",
+    "RECURSIVE",
+    "SEQUENCE",
+    "PERSISTENT",
+    "VERSIONING",
+];
+const MARIADB_FUNCTIONS: &[&str] = &[
+    "IFNULL",
+    "IF",
+    "GROUP_CONCAT",
+    "DATE_FORMAT",
+    "UNIX_TIMESTAMP",
+    "JSON_EXTRACT",
+    "JSON_VALUE",
+    "JSON_QUERY",
+    "CURDATE",
+    "NEXTVAL",
+    "LASTVAL",
+];
+
+const COCKROACH_KEYWORDS: &[&str] = &[
+    "RETURNING",
+    "ILIKE",
+    "SIMILAR",
+    "LATERAL",
+    "ARRAY",
+    "SERIAL",
+    "JSONB",
+    "USING",
+    "CONFLICT",
+    "DO",
+    "RECURSIVE",
+    "UPSERT",
+    "STRING",
+    "STORING",
+    "CANCEL",
+    "JOBS",
+    "SYSTEM",
+    "LOCALITY",
+];
+const COCKROACH_FUNCTIONS: &[&str] = &[
+    "GREATEST",
+    "LEAST",
+    "JSONB_BUILD_OBJECT",
+    "JSON_AGG",
+    "ARRAY_AGG",
+    "TO_CHAR",
+    "GENERATE_SERIES",
+    "STRING_AGG",
+    "GEN_RANDOM_UUID",
+    "UNIQUE_ROWID",
+    "CLUSTER_LOGICAL_TIMESTAMP",
+];
+
+const SQL_SERVER_KEYWORDS: &[&str] = &[
+    "TOP",
+    "OUTPUT",
+    "INSERTED",
+    "DELETED",
+    "IDENTITY",
+    "NVARCHAR",
+    "MERGE",
+    "APPLY",
+    "PIVOT",
+    "UNPIVOT",
+    "OVER",
+    "PARTITION",
+    "OFFSET",
+    "ROWS",
+    "FETCH",
+    "NEXT",
+    "ONLY",
+    "EXEC",
+    "DECLARE",
+    "NOLOCK",
+];
+const SQL_SERVER_FUNCTIONS: &[&str] = &[
+    "ISNULL",
+    "IIF",
+    "LEN",
+    "GETDATE",
+    "SYSUTCDATETIME",
+    "DATEADD",
+    "DATEDIFF",
+    "DATEPART",
+    "EOMONTH",
+    "CONVERT",
+    "TRY_CONVERT",
+    "TRY_CAST",
+    "CHARINDEX",
+    "PATINDEX",
+    "STUFF",
+    "STRING_AGG",
+    "FORMAT",
+    "NEWID",
+    "SCOPE_IDENTITY",
+    "OBJECT_ID",
+    "ROW_NUMBER",
+    "JSON_VALUE",
+];
+
+const TRINO_KEYWORDS: &[&str] = &[
+    "UNNEST",
+    "ORDINALITY",
+    "OFFSET",
+    "FETCH",
+    "RECURSIVE",
+    "TABLESAMPLE",
+    "ROLLUP",
+    "CUBE",
+    "MATCH_RECOGNIZE",
+    "ARRAY",
+    "MAP",
+    "ROW",
+    "CATALOGS",
+    "SCHEMAS",
+    "SESSION",
+];
+const TRINO_FUNCTIONS: &[&str] = &[
+    "TRY",
+    "TRY_CAST",
+    "IF",
+    "DATE_TRUNC",
+    "DATE_ADD",
+    "DATE_DIFF",
+    "DATE_FORMAT",
+    "FROM_UNIXTIME",
+    "APPROX_DISTINCT",
+    "APPROX_PERCENTILE",
+    "ARBITRARY",
+    "MAX_BY",
+    "MIN_BY",
+    "ARRAY_AGG",
+    "MAP_AGG",
+    "CARDINALITY",
+    "ELEMENT_AT",
+    "JSON_EXTRACT",
+    "JSON_EXTRACT_SCALAR",
+    "REGEXP_LIKE",
+    "SPLIT_PART",
+    "ROW_NUMBER",
+];
+
+const SNOWFLAKE_KEYWORDS: &[&str] = &[
+    "QUALIFY",
+    "ILIKE",
+    "LATERAL",
+    "FLATTEN",
+    "PIVOT",
+    "UNPIVOT",
+    "SAMPLE",
+    "TOP",
+    "OFFSET",
+    "FETCH",
+    "ASOF",
+    "MATCH_CONDITION",
+    "MATCH_RECOGNIZE",
+    "CLONE",
+    "TRANSIENT",
+    "VARIANT",
+    "WAREHOUSE",
+    "WAREHOUSES",
+    "SCHEMAS",
+    "OBJECTS",
+];
+const SNOWFLAKE_FUNCTIONS: &[&str] = &[
+    "IFF",
+    "NVL",
+    "ZEROIFNULL",
+    "TRY_CAST",
+    "TRY_TO_NUMBER",
+    "TO_VARCHAR",
+    "TO_DATE",
+    "TO_TIMESTAMP",
+    "CONVERT_TIMEZONE",
+    "DATEADD",
+    "DATEDIFF",
+    "DATE_TRUNC",
+    "PARSE_JSON",
+    "GET_PATH",
+    "OBJECT_CONSTRUCT",
+    "ARRAY_AGG",
+    "LISTAGG",
+    "APPROX_COUNT_DISTINCT",
+    "REGEXP_SUBSTR",
+    "SPLIT_PART",
+    "ROW_NUMBER",
+    "GET_DDL",
+    "RESULT_SCAN",
+];
+
+const BIGQUERY_KEYWORDS: &[&str] = &[
+    "QUALIFY",
+    "UNNEST",
+    "STRUCT",
+    "ARRAY",
+    "EXCEPT DISTINCT",
+    "INTERSECT DISTINCT",
+    "TABLESAMPLE",
+    "SYSTEM_TIME",
+    "OFFSET",
+    "WINDOW",
+    "PIVOT",
+    "UNPIVOT",
+    "RECURSIVE",
+    "PARTITION",
+    "CLUSTER",
+    "OPTIONS",
+    "INT64",
+    "FLOAT64",
+    "STRING",
+    "BYTES",
+];
+const BIGQUERY_FUNCTIONS: &[&str] = &[
+    "IF",
+    "IFNULL",
+    "SAFE_CAST",
+    "SAFE_DIVIDE",
+    "SAFE_OFFSET",
+    "DATE_TRUNC",
+    "DATE_DIFF",
+    "DATE_ADD",
+    "TIMESTAMP_TRUNC",
+    "TIMESTAMP_DIFF",
+    "FORMAT_DATE",
+    "PARSE_DATE",
+    "GENERATE_ARRAY",
+    "GENERATE_DATE_ARRAY",
+    "ARRAY_AGG",
+    "ARRAY_LENGTH",
+    "ARRAY_TO_STRING",
+    "STRING_AGG",
+    "APPROX_COUNT_DISTINCT",
+    "APPROX_QUANTILES",
+    "COUNTIF",
+    "ANY_VALUE",
+    "JSON_VALUE",
+    "JSON_QUERY",
+    "TO_JSON_STRING",
+    "REGEXP_CONTAINS",
+    "REGEXP_EXTRACT",
+    "ROW_NUMBER",
+];
+
+/// PartiQL as DynamoDB takes it is a few statements on one table.
+const PARTIQL_KEYWORDS: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "BETWEEN",
+    "IS",
+    "NULL",
+    "MISSING",
+    "ORDER",
+    "BY",
+    "ASC",
+    "DESC",
+    "LIMIT",
+    "INSERT",
+    "INTO",
+    "VALUE",
+    "UPDATE",
+    "SET",
+    "REMOVE",
+    "DELETE",
+    "RETURNING",
+];
+const PARTIQL_FUNCTIONS: &[&str] = &["attribute_type", "begins_with", "contains", "size"];
+
+const INFLUXDB_KEYWORDS: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "GROUP",
+    "BY",
+    "FILL",
+    "ORDER",
+    "ASC",
+    "DESC",
+    "LIMIT",
+    "OFFSET",
+    "SHOW",
+    "DATABASES",
+    "MEASUREMENTS",
+    "TAG",
+    "FIELD",
+    "KEYS",
+    "VALUES",
+    "SERIES",
+    "TABLES",
+    "COLUMNS",
+    "EXPLAIN",
+];
+const INFLUXDB_FUNCTIONS: &[&str] = &[
+    "COUNT",
+    "SUM",
+    "MEAN",
+    "AVG",
+    "MIN",
+    "MAX",
+    "FIRST",
+    "LAST",
+    "MEDIAN",
+    "PERCENTILE",
+    "STDDEV",
+    "DERIVATIVE",
+    "DIFFERENCE",
+    "DATE_BIN",
+    "NOW",
+];
+
+const CYPHER_KEYWORDS: &[&str] = &[
+    "MATCH",
+    "OPTIONAL",
+    "WHERE",
+    "RETURN",
+    "WITH",
+    "UNWIND",
+    "ORDER",
+    "BY",
+    "ASC",
+    "DESC",
+    "SKIP",
+    "LIMIT",
+    "DISTINCT",
+    "AS",
+    "AND",
+    "OR",
+    "XOR",
+    "NOT",
+    "IN",
+    "IS",
+    "NULL",
+    "STARTS",
+    "ENDS",
+    "CONTAINS",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "UNION",
+    "CALL",
+    "YIELD",
+    "CREATE",
+    "MERGE",
+    "ON",
+    "SET",
+    "REMOVE",
+    "DELETE",
+    "DETACH",
+    "FOREACH",
+    "SHOW",
+    "INDEX",
+    "CONSTRAINT",
+    "EXPLAIN",
+    "PROFILE",
+];
+const CYPHER_FUNCTIONS: &[&str] = &[
+    "count",
+    "collect",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "labels",
+    "type",
+    "properties",
+    "keys",
+    "elementId",
+    "startNode",
+    "endNode",
+    "nodes",
+    "relationships",
+    "length",
+    "size",
+    "coalesce",
+    "shortestPath",
+    "date",
+    "datetime",
+    "duration",
+    "toInteger",
+    "toFloat",
+    "toString",
+    "toLower",
+    "toUpper",
+    "split",
+    "range",
+];
+
 fn keywords_for(driver: DatabaseDriver) -> Vec<&'static str> {
     let extra = match driver {
         DatabaseDriver::MySQL => MYSQL_KEYWORDS,
@@ -224,6 +629,17 @@ fn keywords_for(driver: DatabaseDriver) -> Vec<&'static str> {
         DatabaseDriver::Redis => &[],
         DatabaseDriver::MongoDB => &[],
         DatabaseDriver::Aerospike => &[],
+        DatabaseDriver::SqlServer => SQL_SERVER_KEYWORDS,
+        DatabaseDriver::MariaDb => MARIADB_KEYWORDS,
+        DatabaseDriver::CockroachDb => COCKROACH_KEYWORDS,
+        DatabaseDriver::Trino => TRINO_KEYWORDS,
+        DatabaseDriver::Snowflake => SNOWFLAKE_KEYWORDS,
+        DatabaseDriver::BigQuery => BIGQUERY_KEYWORDS,
+        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => &[],
+        // None of these has all the words that the dialects of SQL have in common.
+        DatabaseDriver::Neo4j => return CYPHER_KEYWORDS.to_vec(),
+        DatabaseDriver::DynamoDb => return PARTIQL_KEYWORDS.to_vec(),
+        DatabaseDriver::InfluxDb => return INFLUXDB_KEYWORDS.to_vec(),
     };
     CORE_KEYWORDS.iter().chain(extra.iter()).copied().collect()
 }
@@ -238,6 +654,16 @@ fn functions_for(driver: DatabaseDriver) -> Vec<&'static str> {
         DatabaseDriver::Redis => &[],
         DatabaseDriver::MongoDB => &[],
         DatabaseDriver::Aerospike => &[],
+        DatabaseDriver::SqlServer => SQL_SERVER_FUNCTIONS,
+        DatabaseDriver::MariaDb => MARIADB_FUNCTIONS,
+        DatabaseDriver::CockroachDb => COCKROACH_FUNCTIONS,
+        DatabaseDriver::Trino => TRINO_FUNCTIONS,
+        DatabaseDriver::Snowflake => SNOWFLAKE_FUNCTIONS,
+        DatabaseDriver::BigQuery => BIGQUERY_FUNCTIONS,
+        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => &[],
+        DatabaseDriver::Neo4j => return CYPHER_FUNCTIONS.to_vec(),
+        DatabaseDriver::DynamoDb => return PARTIQL_FUNCTIONS.to_vec(),
+        DatabaseDriver::InfluxDb => return INFLUXDB_FUNCTIONS.to_vec(),
     };
     CORE_FUNCTIONS.iter().chain(extra.iter()).copied().collect()
 }
@@ -744,6 +1170,102 @@ fn redis_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<Candidat
     }
 }
 
+const SEARCH_REQUEST_METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "HEAD"];
+const SEARCH_REQUEST_ENDPOINTS: &[&str] = &[
+    "_search",
+    "_count",
+    "_mapping",
+    "_settings",
+    "_doc",
+    "_bulk",
+    "_cat/indices",
+    "_cluster/health",
+];
+
+/// The request line of a search engine's console: a method, then a path made of
+/// index names and endpoints. The JSON under it is left alone.
+fn search_request_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<CandidateItem> {
+    let line = text_before.lines().next_back().unwrap_or_default();
+    let line = if text_before.ends_with('\n') {
+        ""
+    } else {
+        line
+    };
+    let Some((method, path)) = line.trim_start().split_once(char::is_whitespace) else {
+        return SEARCH_REQUEST_METHODS
+            .iter()
+            .map(|method| CandidateItem {
+                text: (*method).to_string(),
+                kind: ItemKind::Keyword,
+                detail: None,
+            })
+            .collect();
+    };
+    let is_a_path = SEARCH_REQUEST_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
+        && !path.trim_start().contains(char::is_whitespace);
+    if !is_a_path {
+        return Vec::new();
+    }
+    let indexes = schema.tables.iter().map(|(name, _)| CandidateItem {
+        text: name.clone(),
+        kind: ItemKind::Table,
+        detail: None,
+    });
+    let endpoints = SEARCH_REQUEST_ENDPOINTS
+        .iter()
+        .map(|endpoint| CandidateItem {
+            text: (*endpoint).to_string(),
+            kind: ItemKind::Function,
+            detail: None,
+        });
+    indexes.chain(endpoints).collect()
+}
+
+/// Labels right after `(:` or `(n:`, relationship types right after `[:` or
+/// `[r:`, and the words of the language everywhere else. The tree lists both kinds
+/// with their brackets on, which are left out of what is typed in.
+fn cypher_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<CandidateItem> {
+    let before_word = text_before
+        .trim_end_matches(|character: char| character.is_alphanumeric() || character == '_');
+    if let Some(before_colon) = before_word.strip_suffix(':') {
+        let bracket = before_colon
+            .trim_end_matches(|character: char| {
+                character.is_alphanumeric() || matches!(character, '_' | ':' | '|' | '&')
+            })
+            .chars()
+            .next_back();
+        let (opening, closing) = if bracket == Some('[') {
+            ("[:", ']')
+        } else {
+            ("(:", ')')
+        };
+        return schema
+            .tables
+            .iter()
+            .filter_map(|(name, _)| name.strip_prefix(opening)?.strip_suffix(closing))
+            .map(|name| CandidateItem {
+                text: name.to_string(),
+                kind: ItemKind::Table,
+                detail: None,
+            })
+            .collect();
+    }
+    let keywords = CYPHER_KEYWORDS.iter().map(|word| (word, ItemKind::Keyword));
+    let functions = CYPHER_FUNCTIONS
+        .iter()
+        .map(|word| (word, ItemKind::Function));
+    keywords
+        .chain(functions)
+        .map(|(word, kind)| CandidateItem {
+            text: (*word).to_string(),
+            kind,
+            detail: None,
+        })
+        .collect()
+}
+
 /// MongoDB shell queries (`db.<collection>.<method>(...)`) are JS
 /// method-chaining, not SQL, so the SQL-shaped `ParsedContext`/keyword tables
 /// above don't apply. This offers collection names right after `db.` and
@@ -788,6 +1310,12 @@ fn build_candidates(
     }
     if driver == DatabaseDriver::Redis {
         return redis_completions(text_before, schema);
+    }
+    if driver.query_language() == QueryLanguage::SearchRequests {
+        return search_request_completions(text_before, schema);
+    }
+    if driver.query_language() == QueryLanguage::Cypher {
+        return cypher_completions(text_before, schema);
     }
 
     let mut items: Vec<CandidateItem> = Vec::new();
@@ -998,8 +1526,7 @@ fn resolve_connection(
         .or_else(|| store.active_connection())?;
     let database = conn
         .config
-        .database
-        .clone()
+        .starting_database()
         .filter(|d| !d.is_empty())
         .or_else(|| {
             conn.databases
@@ -1355,6 +1882,10 @@ mod tests {
         assert!(keywords_for(DatabaseDriver::PostgreSQL).contains(&"RETURNING"));
         assert!(!keywords_for(DatabaseDriver::MySQL).contains(&"RETURNING"));
         assert!(keywords_for(DatabaseDriver::MySQL).contains(&"AUTO_INCREMENT"));
+        assert!(keywords_for(DatabaseDriver::MariaDb).contains(&"RETURNING"));
+        assert!(keywords_for(DatabaseDriver::CockroachDb).contains(&"UPSERT"));
+        assert!(keywords_for(DatabaseDriver::SqlServer).contains(&"TOP"));
+        assert!(functions_for(DatabaseDriver::SqlServer).contains(&"GETDATE"));
         assert!(keywords_for(DatabaseDriver::SQLite).contains(&"AUTOINCREMENT"));
         assert!(functions_for(DatabaseDriver::ClickHouse).contains(&"arrayJoin"));
     }
@@ -1472,6 +2003,59 @@ mod tests {
             build_candidates(&context, &schema, DatabaseDriver::Redis, "GET users ").is_empty(),
             "there is nothing sensible to suggest past a command's first argument"
         );
+    }
+
+    #[test]
+    fn a_search_request_is_completed_on_its_first_line_only() {
+        let schema = sample_schema();
+        let context = ctx("");
+        let texts = |before: &str| -> Vec<String> {
+            build_candidates(&context, &schema, DatabaseDriver::Elasticsearch, before)
+                .into_iter()
+                .map(|item| item.text)
+                .collect()
+        };
+        assert!(texts("").contains(&"GET".to_string()));
+        assert!(!texts("").contains(&"SELECT".to_string()));
+        let path = texts("GET /");
+        assert!(path.contains(&"users".to_string()));
+        assert!(path.contains(&"_search".to_string()));
+        assert!(texts("GET /users/_search\n{ \"size\": ").is_empty());
+        assert!(texts("GET /users/_search\n{}\n").contains(&"GET".to_string()));
+    }
+
+    #[test]
+    fn a_cypher_pattern_is_completed_with_labels_or_types() {
+        let mut schema = sample_schema();
+        schema.tables = vec![
+            ("(:Person)".to_string(), false),
+            ("[:KNOWS]".to_string(), false),
+        ];
+        let context = ctx("");
+        let texts = |before: &str| -> Vec<String> {
+            build_candidates(&context, &schema, DatabaseDriver::Neo4j, before)
+                .into_iter()
+                .map(|item| item.text)
+                .collect()
+        };
+        assert_eq!(texts("MATCH (n:Pe"), ["Person"]);
+        assert_eq!(texts("MATCH (:"), ["Person"]);
+        assert_eq!(texts("MATCH (n)-[r:"), ["KNOWS"]);
+        assert_eq!(texts("MATCH (n)-[:LIKES|:KN"), ["KNOWS"]);
+        let words = texts("MA");
+        assert!(words.contains(&"MATCH".to_string()));
+        assert!(!words.contains(&"SELECT".to_string()));
+    }
+
+    #[test]
+    fn partiql_is_offered_no_joins() {
+        assert!(keywords_for(DatabaseDriver::DynamoDb).contains(&"MISSING"));
+        assert!(!keywords_for(DatabaseDriver::DynamoDb).contains(&"JOIN"));
+        assert!(functions_for(DatabaseDriver::DynamoDb).contains(&"begins_with"));
+        assert!(keywords_for(DatabaseDriver::Trino).contains(&"UNNEST"));
+        assert!(keywords_for(DatabaseDriver::Trino).contains(&"SELECT"));
+        assert!(keywords_for(DatabaseDriver::Snowflake).contains(&"QUALIFY"));
+        assert!(functions_for(DatabaseDriver::BigQuery).contains(&"SAFE_CAST"));
     }
 
     fn sample_schema() -> SchemaSnapshot {

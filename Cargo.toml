@@ -306,6 +306,7 @@ exclude = [
     "vendor/gpui",
     "vendor/servo-layout",
     "vendor/servo-script",
+    "vendor/tiberius",
     "vendor/tree-sitter-sequel",
 ]
 
@@ -651,6 +652,11 @@ aws-sdk-bedrockruntime = { version = "1.156.0", default-features = false, featur
     "behavior-version-latest",
     "rt-tokio",
 ] }
+# The last one made for the versions of the other AWS crates in Cargo.lock.
+aws-sdk-dynamodb = { version = "=1.105.0", default-features = false, features = [
+    "behavior-version-latest",
+    "rt-tokio",
+] }
 aws-sdk-kinesis = { version = "1.51", default-features = false }
 aws-sdk-s3 = { version = "1.15", default-features = false }
 aws-sigv4 = { version = "1.6.6", features = ["http1"] }
@@ -930,6 +936,11 @@ time = { version = "0.3", features = [
     "formatting",
     "local-offset",
 ] }
+# Without the default features, which bring in the system's own TLS library.
+tiberius = { version = "=0.13.0", default-features = false, features = [
+    "rustls",
+    "tds80",
+] }
 tiny_http = "0.12"
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false }
@@ -1084,6 +1095,9 @@ servo-script = { path = "vendor/servo-script" }
 # `counter-increment`, `counter()` and `counters()` in `content`, and the numbers of an ordered list, which
 # the engine writes as 0 for every item.
 servo-layout = { path = "vendor/servo-layout" }
+# `vendor/tiberius` is tiberius 0.13.0 with one change: a cancelled query on SQL Server closes its answer
+# in one message and is acknowledged in the next, which the client gave up on before, losing the session.
+tiberius = { path = "vendor/tiberius" }
 # `vendor/rusqlite` is rusqlite 0.38.0 as published, except that its requirement on `libsqlite3-sys`
 # is widened from `^0.36.0` to `>=0.36.0, <0.38.0`. Servo asks for rusqlite 0.38, and the SQLite bundled
 # with `libsqlite3-sys` 0.36 (3.51.1) has a deadlock in its POSIX-lock detection (it hangs

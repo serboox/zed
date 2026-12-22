@@ -17,7 +17,7 @@ use std::io::{self, BufRead, Write};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sql_semantic_tokens_lsp::{
-    SemanticTokenKind, connection_driver_for_document, encode_relative, tokenize,
+    ConsoleLanguage, SemanticTokenKind, connection_driver_for_document, encode_relative, tokenize,
 };
 
 fn main() -> Result<()> {
@@ -66,12 +66,9 @@ fn main() -> Result<()> {
                     .and_then(|uri| documents.get(uri))
                     .map(String::as_str)
                     .unwrap_or("");
-                let is_cql = uri
-                    .as_deref()
-                    .and_then(connection_driver_for_document)
-                    .as_deref()
-                    == Some("Cassandra");
-                let raw_tokens = tokenize(text, is_cql);
+                let driver = uri.as_deref().and_then(connection_driver_for_document);
+                let language = ConsoleLanguage::for_driver(driver.as_deref());
+                let raw_tokens = tokenize(text, language);
                 let data = encode_relative(&raw_tokens);
                 write_response(&mut writer, id, json!({ "data": data }))?;
             }

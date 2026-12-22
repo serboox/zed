@@ -229,6 +229,11 @@ pub struct ConnectionView {
     ssl_ca_path_editor: Entity<Editor>,
     ssl_client_cert_path_editor: Entity<Editor>,
     ssl_client_key_path_editor: Entity<Editor>,
+    warehouse_editor: Entity<Editor>,
+    role_editor: Entity<Editor>,
+    credentials_path_editor: Entity<Editor>,
+    billing_project_editor: Entity<Editor>,
+    billing_cap_editor: Entity<Editor>,
     use_kubernetes_tunnel: bool,
     k8s_context_editor: Entity<Editor>,
     k8s_namespace_editor: Entity<Editor>,
@@ -299,6 +304,18 @@ impl ConnectionView {
         let ssl_client_cert_path_editor =
             make_editor("Client Certificate Path (optional)", "", window, cx);
         let ssl_client_key_path_editor = make_editor("Client Key Path (optional)", "", window, cx);
+        let warehouse_editor = make_editor(WAREHOUSE_PLACEHOLDER, "", window, cx);
+        let role_editor = make_editor(ROLE_PLACEHOLDER, "", window, cx);
+        let credentials_path_editor = make_editor(CREDENTIALS_PLACEHOLDER, "", window, cx);
+        let billing_project_editor = make_editor(BILLING_PROJECT_PLACEHOLDER, "", window, cx);
+        let billing_cap_editor = make_editor(
+            "GiB",
+            &db_client::ConnectionConfig::default()
+                .billing_cap_gibibytes
+                .to_string(),
+            window,
+            cx,
+        );
         let k8s_context_editor = make_editor("Kubeconfig Context", "", window, cx);
         let k8s_namespace_editor = make_editor("Namespace", "default", window, cx);
         let k8s_kubeconfig_path_editor = make_editor(
@@ -339,6 +356,11 @@ impl ConnectionView {
             ssl_ca_path_editor,
             ssl_client_cert_path_editor,
             ssl_client_key_path_editor,
+            warehouse_editor,
+            role_editor,
+            credentials_path_editor,
+            billing_project_editor,
+            billing_cap_editor,
             use_kubernetes_tunnel: false,
             k8s_context_editor,
             k8s_namespace_editor,
@@ -448,6 +470,33 @@ impl ConnectionView {
             cx,
         );
 
+        let warehouse_editor = make_editor(
+            WAREHOUSE_PLACEHOLDER,
+            config.warehouse.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let role_editor = make_editor(
+            ROLE_PLACEHOLDER,
+            config.role.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let credentials_path_editor = make_editor(
+            CREDENTIALS_PLACEHOLDER,
+            config.credentials_path.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let billing_project_editor = make_editor(
+            BILLING_PROJECT_PLACEHOLDER,
+            config.billing_project.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let billing_cap_editor =
+            make_editor("GiB", &config.billing_cap_gibibytes.to_string(), window, cx);
+
         let use_kubernetes_tunnel = config.uses_kubernetes_tunnel();
         let k8s_context_editor = make_editor(
             "Kubeconfig Context",
@@ -494,6 +543,11 @@ impl ConnectionView {
             ssl_ca_path_editor,
             ssl_client_cert_path_editor,
             ssl_client_key_path_editor,
+            warehouse_editor,
+            role_editor,
+            credentials_path_editor,
+            billing_project_editor,
+            billing_cap_editor,
             use_kubernetes_tunnel,
             k8s_context_editor,
             k8s_namespace_editor,
@@ -636,6 +690,12 @@ impl ConnectionView {
         if !self.ssl_mode_chosen {
             self.ssl_mode = driver.default_ssl_mode();
         }
+        // Nor does an address the reader typed.
+        if Self::read_text(&self.host_editor, cx) == self.selected_driver.default_host() {
+            self.host_editor.update(cx, |editor, cx| {
+                editor.set_text(driver.default_host(), window, cx);
+            });
+        }
         self.selected_driver = driver;
         let default_port = driver.default_port().to_string();
         self.port_editor.update(cx, |ed, cx| {
@@ -653,6 +713,15 @@ impl ConnectionView {
             .trim()
             .parse()
             .unwrap_or_else(|_| db_client::ConnectionConfig::default().row_stall_seconds)
+    }
+
+    /// The most a query may be billed for. A typo falls back to the default, not to
+    /// no limit at all.
+    fn billing_cap_gibibytes(&self, cx: &App) -> u64 {
+        Self::read_text(&self.billing_cap_editor, cx)
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| db_client::ConnectionConfig::default().billing_cap_gibibytes)
     }
 
     fn read_text(editor: &Entity<Editor>, cx: &App) -> String {
@@ -720,6 +789,21 @@ impl ConnectionView {
         let ssl_client_cert_path =
             non_empty(Self::read_text(&self.ssl_client_cert_path_editor, cx));
         let ssl_client_key_path = non_empty(Self::read_text(&self.ssl_client_key_path_editor, cx));
+
+        // A field that this kind of server does not have is not saved with it.
+        let is_snowflake = driver == DatabaseDriver::Snowflake;
+        let is_bigquery = driver == DatabaseDriver::BigQuery;
+        let own_setting = |belongs: bool, editor: &Entity<Editor>| {
+            belongs
+                .then(|| Self::read_text(editor, cx).trim().to_string())
+                .filter(|text| !text.is_empty())
+        };
+        let warehouse = own_setting(is_snowflake, &self.warehouse_editor);
+        let role = own_setting(is_snowflake, &self.role_editor);
+        let credentials_path =
+            own_setting(is_snowflake || is_bigquery, &self.credentials_path_editor);
+        let billing_project = own_setting(is_bigquery, &self.billing_project_editor);
+        let billing_cap_gibibytes = self.billing_cap_gibibytes(cx);
 
         let k8s_context = if self.use_kubernetes_tunnel {
             let c = Self::read_text(&self.k8s_context_editor, cx);
@@ -790,12 +874,20 @@ impl ConnectionView {
                 deprecated: self.deprecated,
                 transaction_idle_minutes: self.transaction_idle_minutes,
                 row_stall_seconds: self.row_stall_seconds(cx),
+                warehouse,
+                role,
+                credentials_path,
+                billing_project,
+                billing_cap_gibibytes,
             });
         }
 
         let host = Self::read_text(&self.host_editor, cx);
         let port_str = Self::read_text(&self.port_editor, cx);
-        let username = Self::read_text(&self.username_editor, cx);
+        let username = match FieldLabels::of(driver).username {
+            Some(_) => Self::read_text(&self.username_editor, cx),
+            None => String::new(),
+        };
         let password = Self::read_text(&self.password_editor, cx);
         let database_raw = Self::read_text(&self.database_editor, cx);
 
@@ -855,6 +947,11 @@ impl ConnectionView {
             deprecated: self.deprecated,
             transaction_idle_minutes: self.transaction_idle_minutes,
             row_stall_seconds: self.row_stall_seconds(cx),
+            warehouse,
+            role,
+            credentials_path,
+            billing_project,
+            billing_cap_gibibytes,
         })
     }
 
@@ -1208,6 +1305,7 @@ impl ConnectionView {
 impl Render for ConnectionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_file_based = self.selected_driver.is_file_based();
+        let labels = FieldLabels::of(self.selected_driver);
         let selected_driver = self.selected_driver;
         let use_ssh = self.use_ssh;
         let use_kubernetes_tunnel = self.use_kubernetes_tunnel;
@@ -1279,6 +1377,72 @@ impl Render for ConnectionView {
             .child(Self::render_driver_row(
                 "ClickHouse",
                 DatabaseDriver::ClickHouse,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "MariaDB",
+                DatabaseDriver::MariaDb,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "SQL Server",
+                DatabaseDriver::SqlServer,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "CockroachDB",
+                DatabaseDriver::CockroachDb,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "Elasticsearch",
+                DatabaseDriver::Elasticsearch,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "OpenSearch",
+                DatabaseDriver::OpenSearch,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "Neo4j",
+                DatabaseDriver::Neo4j,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "Trino",
+                DatabaseDriver::Trino,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "DynamoDB",
+                DatabaseDriver::DynamoDb,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "InfluxDB",
+                DatabaseDriver::InfluxDb,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "Snowflake",
+                DatabaseDriver::Snowflake,
+                selected_driver,
+                cx,
+            ))
+            .child(Self::render_driver_row(
+                "BigQuery",
+                DatabaseDriver::BigQuery,
                 selected_driver,
                 cx,
             ));
@@ -1407,7 +1571,7 @@ impl Render for ConnectionView {
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(Self::render_field(
-                        "Host",
+                        labels.host,
                         self.host_editor.clone(),
                         field_border,
                         field_bg,
@@ -1423,31 +1587,72 @@ impl Render for ConnectionView {
                 el.child(
                     h_flex()
                         .gap_2()
+                        .when_some(labels.username, |el, label| {
+                            el.child(div().flex_1().child(Self::render_field(
+                                label,
+                                self.username_editor.clone(),
+                                field_border,
+                                field_bg,
+                            )))
+                        })
                         .child(div().flex_1().child(Self::render_field(
-                            "Username",
-                            self.username_editor.clone(),
-                            field_border,
-                            field_bg,
-                        )))
-                        .child(div().flex_1().child(Self::render_field(
-                            "Password",
+                            labels.password,
                             self.password_editor.clone(),
                             field_border,
                             field_bg,
                         ))),
                 )
                 .child(Self::render_field(
-                    "Database",
+                    labels.database,
                     self.database_editor.clone(),
                     field_border,
                     field_bg,
                 ))
-                .when(
-                    matches!(
-                        selected_driver,
-                        DatabaseDriver::MySQL | DatabaseDriver::PostgreSQL
-                    ),
-                    |el| {
+                .when_some(labels.credentials_path, |el, label| {
+                    el.child(Self::render_field(
+                        label,
+                        self.credentials_path_editor.clone(),
+                        field_border,
+                        field_bg,
+                    ))
+                })
+                .when(selected_driver == DatabaseDriver::Snowflake, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Self::render_field(
+                                "Warehouse",
+                                self.warehouse_editor.clone(),
+                                field_border,
+                                field_bg,
+                            )))
+                            .child(div().flex_1().child(Self::render_field(
+                                "Role",
+                                self.role_editor.clone(),
+                                field_border,
+                                field_bg,
+                            ))),
+                    )
+                })
+                .when(selected_driver == DatabaseDriver::BigQuery, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Self::render_field(
+                                "Billing Project",
+                                self.billing_project_editor.clone(),
+                                field_border,
+                                field_bg,
+                            )))
+                            .child(div().flex_1().child(Self::render_field(
+                                "Billing Cap per Query, GiB (0 for none)",
+                                self.billing_cap_editor.clone(),
+                                field_border,
+                                field_bg,
+                            ))),
+                    )
+                })
+                .when(selected_driver.supports_ssl_mode(), |el| {
                         el.child(
                             v_flex()
                                 .gap_2()
@@ -1856,6 +2061,72 @@ impl Render for ConnectionView {
             cx,
         )
         .into_any_element()
+    }
+}
+
+const WAREHOUSE_PLACEHOLDER: &str = "The user's default";
+const ROLE_PLACEHOLDER: &str = "The user's default";
+const CREDENTIALS_PLACEHOLDER: &str = "Path (optional)";
+const BILLING_PROJECT_PLACEHOLDER: &str = "The same project";
+
+/// What the fields that every server has are called for one kind of it, and `None`
+/// for one that it has no use for.
+struct FieldLabels {
+    host: &'static str,
+    username: Option<&'static str>,
+    password: &'static str,
+    database: &'static str,
+    credentials_path: Option<&'static str>,
+}
+
+impl Default for FieldLabels {
+    fn default() -> Self {
+        Self {
+            host: "Host",
+            username: Some("Username"),
+            password: "Password",
+            database: "Database",
+            credentials_path: None,
+        }
+    }
+}
+
+impl FieldLabels {
+    fn of(driver: DatabaseDriver) -> Self {
+        match driver {
+            DatabaseDriver::DynamoDb => Self {
+                username: Some("Access Key ID"),
+                password: "Secret Access Key",
+                database: "Region",
+                ..Self::default()
+            },
+            DatabaseDriver::InfluxDb => Self {
+                username: Some("Username (empty with a token)"),
+                password: "Password or Token",
+                ..Self::default()
+            },
+            DatabaseDriver::Trino => Self {
+                database: "Catalog or Catalog.Schema",
+                ..Self::default()
+            },
+            DatabaseDriver::Snowflake => Self {
+                host: "Account (organization-account)",
+                password: "Access Token, or Passphrase of the Key",
+                database: "Database or Database.Schema",
+                credentials_path: Some("Private Key File"),
+                ..Self::default()
+            },
+            DatabaseDriver::BigQuery => Self {
+                username: None,
+                password: "Service Account Key (JSON), if not in a file",
+                database: "Project or Project.Dataset",
+                credentials_path: Some(
+                    "Service Account Key or Application Default Credentials File",
+                ),
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
     }
 }
 
@@ -2793,6 +3064,148 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_fields_are_called_what_the_service_calls_them() {
+        let labels = FieldLabels::of(DatabaseDriver::DynamoDb);
+        assert_eq!(labels.username, Some("Access Key ID"));
+        assert_eq!(labels.database, "Region");
+        assert_eq!(FieldLabels::of(DatabaseDriver::MySQL).database, "Database");
+        assert_eq!(FieldLabels::of(DatabaseDriver::BigQuery).username, None);
+    }
+
+    #[gpui::test]
+    async fn the_settings_of_a_cloud_warehouse_are_kept_only_for_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let window = cx.add_window(|window, cx| ConnectionView::new(window, cx));
+        let build = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |view, cx| view.build_config(cx))
+                .unwrap()
+        };
+
+        window
+            .update(cx, |view, window, cx| {
+                view.set_driver(DatabaseDriver::Snowflake, window, cx);
+            })
+            .unwrap();
+        assert!(build(cx).is_none(), "an account has no default address");
+        window
+            .update(cx, |view, window, cx| {
+                for (editor, text) in [
+                    (&view.host_editor, "myorg-myaccount"),
+                    (&view.warehouse_editor, "LOAD_WH"),
+                    (&view.role_editor, " READER "),
+                    (&view.credentials_path_editor, "~/keys/snowflake.p8"),
+                    (&view.billing_cap_editor, "3"),
+                ] {
+                    editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+                }
+            })
+            .unwrap();
+        let config = build(cx).expect("an account is enough");
+        assert_eq!(config.port, 443);
+        assert_eq!(config.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(config.warehouse.as_deref(), Some("LOAD_WH"));
+        assert_eq!(config.role.as_deref(), Some("READER"));
+        assert_eq!(
+            config.credentials_path.as_deref(),
+            Some("~/keys/snowflake.p8")
+        );
+
+        let edited =
+            cx.add_window(|window, cx| ConnectionView::new_with_config(&config, window, cx));
+        let again = edited
+            .read_with(cx, |view, cx| view.build_config(cx))
+            .unwrap()
+            .expect("it builds again");
+        assert_eq!(again.warehouse, config.warehouse);
+        assert_eq!(again.role, config.role);
+        assert_eq!(again.credentials_path, config.credentials_path);
+
+        window
+            .update(cx, |view, window, cx| {
+                view.host_editor
+                    .update(cx, |editor, cx| editor.set_text("", window, cx));
+                view.set_driver(DatabaseDriver::BigQuery, window, cx);
+                view.billing_project_editor
+                    .update(cx, |editor, cx| editor.set_text("payer", window, cx));
+            })
+            .unwrap();
+        let config = build(cx).expect("the service has one address");
+        assert_eq!(config.host, "bigquery.googleapis.com");
+        assert!(config.username.is_empty(), "there is no field for it");
+        assert_eq!(config.billing_project.as_deref(), Some("payer"));
+        assert_eq!(config.billing_cap_gibibytes, 3);
+        assert_eq!(config.warehouse, None);
+
+        window
+            .update(cx, |view, window, cx| {
+                view.set_driver(DatabaseDriver::MySQL, window, cx);
+                view.billing_cap_editor
+                    .update(cx, |editor, cx| editor.set_text("lots", window, cx));
+            })
+            .unwrap();
+        let config = build(cx).expect("this machine again");
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.billing_project, None);
+        assert_eq!(config.credentials_path, None);
+        assert_eq!(config.billing_cap_gibibytes, 10);
+    }
+
+    #[gpui::test]
+    async fn the_fields_of_a_cloud_warehouse_are_painted_when_it_is_chosen(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, _editor_window, mut editor_cx) = an_editor_window(cx).await;
+        let opened = open_the_form(&workspace, None, &mut editor_cx);
+        let mut window_cx = gpui::VisualTestContext::from_window(opened.into(), &editor_cx.cx);
+        window_cx.simulate_resize(gpui::size(px(1200.), px(1300.)));
+        window_cx.run_until_parked();
+
+        for (row, shown, hidden) in [
+            (
+                "driver-row-Snowflake",
+                [
+                    "field-Account (organization-account)",
+                    "field-Username",
+                    "field-Private Key File",
+                    "field-Warehouse",
+                    "field-Role",
+                ]
+                .as_slice(),
+                ["field-Billing Project", "field-Host"],
+            ),
+            (
+                "driver-row-BigQuery",
+                [
+                    "field-Host",
+                    "field-Project or Project.Dataset",
+                    "field-Service Account Key or Application Default Credentials File",
+                    "field-Billing Project",
+                    "field-Billing Cap per Query, GiB (0 for none)",
+                ]
+                .as_slice(),
+                ["field-Warehouse", "field-Username"],
+            ),
+        ] {
+            let bounds = window_cx.debug_bounds(row).expect("the row is painted");
+            window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            window_cx.run_until_parked();
+            for selector in shown.iter().copied() {
+                assert!(
+                    window_cx.debug_bounds(selector).is_some(),
+                    "{selector} is painted after a click on {row}"
+                );
+            }
+            for selector in hidden {
+                assert!(
+                    window_cx.debug_bounds(selector).is_none(),
+                    "{selector} has no place after a click on {row}"
+                );
+            }
+        }
+    }
+
     #[gpui::test]
     async fn every_control_the_pane_had_is_painted_in_the_window(cx: &mut TestAppContext) {
         let (workspace, _editor_window, mut editor_cx) = an_editor_window(cx).await;
@@ -2813,6 +3226,17 @@ mod tests {
             "driver-row-Aerospike",
             "driver-row-Redis",
             "driver-row-ClickHouse",
+            "driver-row-MariaDB",
+            "driver-row-SQL Server",
+            "driver-row-CockroachDB",
+            "driver-row-Elasticsearch",
+            "driver-row-OpenSearch",
+            "driver-row-Neo4j",
+            "driver-row-Trino",
+            "driver-row-DynamoDB",
+            "driver-row-InfluxDB",
+            "driver-row-Snowflake",
+            "driver-row-BigQuery",
             "field-Name",
             "field-Folder",
             "field-Environment Color",

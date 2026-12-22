@@ -2,6 +2,7 @@ use crate::store::{CliQueryOutput, DatabaseStore};
 use agent::{AgentTool, ToolCallEventStream, ToolInput, ToolPermissionContext};
 use agent_client_protocol::v2::schema as acp;
 use db_client::DatabaseDriver;
+use db_client::read_only::{Language, check_sql};
 use gpui::{App, SharedString, Task};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,10 +39,38 @@ const WRITE_KEYWORDS: [&str; 19] = [
     "RENAME", "GRANT", "REVOKE", "SET", "CALL", "LOAD", "IMPORT", "COPY", "OUTFILE", "DUMPFILE",
 ];
 
+/// Transact-SQL needs no `;` between statements, so one of these can follow a
+/// `SELECT`, and `SELECT ... INTO` creates a table.
+const TRANSACT_SQL_WRITE_KEYWORDS: [&str; 14] = [
+    "INTO",
+    "EXEC",
+    "EXECUTE",
+    "BULK",
+    "BACKUP",
+    "RESTORE",
+    "DBCC",
+    "DENY",
+    "KILL",
+    "SHUTDOWN",
+    "RECONFIGURE",
+    "OPENROWSET",
+    "OPENQUERY",
+    "OPENDATASOURCE",
+];
+
 /// Splits SQL into uppercased word tokens, skipping line/block comments and the
 /// contents of quoted strings and identifiers, so a keyword is only reported
 /// when it is a real SQL keyword and not text inside a literal or an identifier.
-fn sql_word_tokens(sql: &str) -> Vec<String> {
+///
+/// Transact-SQL quotes names in brackets and gives a backslash no meaning in a
+/// string, and neither do Trino and DynamoDB. Read by the other rules, `[it's]`
+/// and `'C:\'` would each open a string that hides whatever is written after them.
+fn sql_word_tokens(sql: &str, driver: DatabaseDriver) -> Vec<String> {
+    let is_transact_sql = driver == DatabaseDriver::SqlServer;
+    let backslash_escapes = !matches!(
+        driver,
+        DatabaseDriver::SqlServer | DatabaseDriver::Trino | DatabaseDriver::DynamoDb
+    );
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -62,14 +91,20 @@ fn sql_word_tokens(sql: &str) -> Vec<String> {
             index += 2;
             continue;
         }
-        if byte == b'\'' || byte == b'"' || byte == b'`' {
+        let opens_a_quote = match byte {
+            b'\'' | b'"' => true,
+            b'`' => !is_transact_sql,
+            b'[' => is_transact_sql,
+            _ => false,
+        };
+        if opens_a_quote {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current).to_ascii_uppercase());
             }
-            let quote = byte;
+            let quote = if byte == b'[' { b']' } else { byte };
             index += 1;
             while index < bytes.len() {
-                if bytes[index] == b'\\' && (quote == b'\'' || quote == b'"') {
+                if bytes[index] == b'\\' && (quote == b'\'' || quote == b'"') && backslash_escapes {
                     index += 2;
                     continue;
                 }
@@ -105,23 +140,50 @@ fn sql_word_tokens(sql: &str) -> Vec<String> {
 /// `WITH ... DELETE` data-modifying CTE or a chained write is rejected. Keywords
 /// inside quotes or comments are ignored. Anything unrecognized is rejected too,
 /// which is the safe default for a read-only agent.
-pub(crate) fn is_read_only_sql(sql: &str) -> bool {
-    let tokens = sql_word_tokens(sql);
+pub(crate) fn is_read_only_sql(sql: &str, driver: DatabaseDriver) -> bool {
+    let tokens = sql_word_tokens(sql, driver);
+    let tokens = match tokens.as_slice() {
+        // MariaDB's spelling of `EXPLAIN ANALYZE`.
+        [analyze, format, json, query @ ..]
+            if driver == DatabaseDriver::MariaDb
+                && analyze == "ANALYZE"
+                && format == "FORMAT"
+                && json == "JSON" =>
+        {
+            query
+        }
+        tokens => tokens,
+    };
     let Some(first) = tokens.first() else {
         return false;
     };
     if !READ_ONLY_STARTERS.contains(&first.as_str()) {
         return false;
     }
-    !tokens
-        .iter()
-        .any(|token| WRITE_KEYWORDS.contains(&token.as_str()))
+    !tokens.iter().any(|token| {
+        WRITE_KEYWORDS.contains(&token.as_str())
+            || (driver == DatabaseDriver::SqlServer
+                && TRANSACT_SQL_WRITE_KEYWORDS.contains(&token.as_str()))
+    })
 }
 
 /// A statement that is not read-only changes data or schema, so the agent must
 /// ask the user to confirm before running it.
-pub(crate) fn requires_confirmation(sql: &str) -> bool {
-    !is_read_only_sql(sql)
+pub(crate) fn requires_confirmation(sql: &str, driver: DatabaseDriver) -> bool {
+    if driver == DatabaseDriver::Neo4j {
+        return db_client::neo4j::check_read_only(sql).is_err();
+    }
+    // Each has strings or comments that the reader of words below does not know.
+    let language = match driver {
+        DatabaseDriver::InfluxDb => Some(Language::InfluxDb),
+        DatabaseDriver::Snowflake => Some(Language::Snowflake),
+        DatabaseDriver::BigQuery => Some(Language::BigQuery),
+        _ => None,
+    };
+    if let Some(language) = language {
+        return check_sql(sql, language).is_err();
+    }
+    !is_read_only_sql(sql, driver)
 }
 
 fn format_connections(summaries: &[(String, String, String)]) -> String {
@@ -263,7 +325,9 @@ impl AgentTool for DbRunQueryTool {
         };
         cx.spawn(async move |cx| {
             let input = input.recv().await.map_err(|error| error.to_string())?;
-            if requires_confirmation(&input.sql) {
+            let (_, driver, _) =
+                store.read_with(cx, |store, _| resolve_connection(store, &input.connection))?;
+            if requires_confirmation(&input.sql, driver) {
                 let title = format!("Run write query on {}", input.connection);
                 let context = ToolPermissionContext::new(Self::NAME, vec![input.sql.clone()]);
                 let authorize = cx.update(|cx| event_stream.authorize(title, context, cx));
@@ -295,7 +359,7 @@ fn resolve_connection(
     Ok((
         id,
         connection.config.driver,
-        connection.config.database.clone(),
+        connection.config.starting_database(),
     ))
 }
 
@@ -785,6 +849,38 @@ mod tests {
         });
         let output = task.await.expect("listing connections succeeds");
         assert!(output.contains("primary"));
+    }
+
+    fn is_read_only_sql(sql: &str) -> bool {
+        super::is_read_only_sql(sql, DatabaseDriver::MySQL)
+    }
+
+    fn requires_confirmation(sql: &str) -> bool {
+        super::requires_confirmation(sql, DatabaseDriver::MySQL)
+    }
+
+    #[test]
+    fn transact_sql_writes_are_found_behind_its_own_quotes() {
+        let reads = |sql: &str| super::is_read_only_sql(sql, DatabaseDriver::SqlServer);
+        assert!(reads("SELECT TOP (5) [update], [it's] FROM [dbo].[drop]"));
+        assert!(reads("SELECT 'C:\\' AS path, 'DELETE' AS word"));
+        for sql in [
+            "SELECT [it's] FROM t; DELETE FROM t WHERE a = 'x'",
+            "SELECT 'C:\\'; DELETE FROM t WHERE a = 'x'",
+            "SELECT * INTO copy FROM t",
+            "SELECT 1 EXEC sp_configure",
+            "SELECT * FROM OPENQUERY(other, 'x')",
+        ] {
+            assert!(!reads(sql), "let through: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_mariadb_analyze_reads_when_its_query_does() {
+        let reads = |sql: &str| super::is_read_only_sql(sql, DatabaseDriver::MariaDb);
+        assert!(reads("ANALYZE FORMAT=JSON SELECT 1"));
+        assert!(!reads("ANALYZE FORMAT=JSON DELETE FROM t"));
+        assert!(!reads("ANALYZE TABLE t"));
     }
 
     #[test]

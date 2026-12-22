@@ -1,17 +1,16 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
+use db_client::TableName;
 use db_client::connection::DatabaseDriver;
 use db_client::provider::{DbProvider, RowSink};
 use db_client::schema::ColumnInfo;
+use futures::future::BoxFuture;
 use gpui::{App, AppContext as _, Task};
 
 const COPY_BATCH_SIZE: usize = 500;
-
-fn quote_value(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
 
 /// A coarse type category a source column's native type is bucketed into
 /// before being re-expressed in the target driver's own syntax. Cross-driver
@@ -54,34 +53,86 @@ fn categorize(source_type: &str) -> TypeCategory {
 }
 
 fn type_for_category(target: DatabaseDriver, category: TypeCategory) -> &'static str {
-    match (target, category) {
-        (DatabaseDriver::PostgreSQL, TypeCategory::Integer) => "integer",
-        (DatabaseDriver::PostgreSQL, TypeCategory::BigInteger) => "bigint",
-        (DatabaseDriver::PostgreSQL, TypeCategory::Float) => "double precision",
-        (DatabaseDriver::PostgreSQL, TypeCategory::Decimal) => "numeric",
-        (DatabaseDriver::PostgreSQL, TypeCategory::Boolean) => "boolean",
-        (DatabaseDriver::PostgreSQL, TypeCategory::Date) => "date",
-        (DatabaseDriver::PostgreSQL, TypeCategory::DateTime) => "timestamp",
-        (DatabaseDriver::PostgreSQL, TypeCategory::Text) => "text",
-
-        (DatabaseDriver::MySQL, TypeCategory::Integer) => "int",
-        (DatabaseDriver::MySQL, TypeCategory::BigInteger) => "bigint",
-        (DatabaseDriver::MySQL, TypeCategory::Float) => "double",
-        (DatabaseDriver::MySQL, TypeCategory::Decimal) => "decimal(18,4)",
-        (DatabaseDriver::MySQL, TypeCategory::Boolean) => "tinyint(1)",
-        (DatabaseDriver::MySQL, TypeCategory::Date) => "date",
-        (DatabaseDriver::MySQL, TypeCategory::DateTime) => "datetime",
-        (DatabaseDriver::MySQL, TypeCategory::Text) => "text",
-
-        (DatabaseDriver::SQLite, TypeCategory::Integer | TypeCategory::BigInteger) => "integer",
-        (DatabaseDriver::SQLite, TypeCategory::Float | TypeCategory::Decimal) => "real",
-        (DatabaseDriver::SQLite, TypeCategory::Boolean) => "integer",
-        (DatabaseDriver::SQLite, TypeCategory::Date | TypeCategory::DateTime) => "text",
-        (DatabaseDriver::SQLite, TypeCategory::Text) => "text",
-
-        // ClickHouse, Redis, MongoDB, and any unmapped combination fall back
-        // to a generic string type, flagged as inexact by the caller.
-        _ => "text",
+    match target {
+        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => match category {
+            TypeCategory::Integer => "integer",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "double precision",
+            TypeCategory::Decimal => "numeric",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp",
+            TypeCategory::Text | TypeCategory::Unknown => "text",
+        },
+        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => match category {
+            TypeCategory::Integer => "int",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "double",
+            TypeCategory::Decimal => "decimal(18,4)",
+            TypeCategory::Boolean => "tinyint(1)",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "datetime",
+            TypeCategory::Text | TypeCategory::Unknown => "text",
+        },
+        DatabaseDriver::SQLite => match category {
+            TypeCategory::Integer | TypeCategory::BigInteger | TypeCategory::Boolean => "integer",
+            TypeCategory::Float | TypeCategory::Decimal => "real",
+            TypeCategory::Date
+            | TypeCategory::DateTime
+            | TypeCategory::Text
+            | TypeCategory::Unknown => "text",
+        },
+        // `text` keeps only what the database's code page has, and `real` only
+        // seven digits.
+        DatabaseDriver::SqlServer => match category {
+            TypeCategory::Integer => "int",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "float",
+            TypeCategory::Decimal => "decimal(18,4)",
+            TypeCategory::Boolean => "bit",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "datetime2",
+            TypeCategory::Text | TypeCategory::Unknown => "nvarchar(max)",
+        },
+        DatabaseDriver::Trino => match category {
+            TypeCategory::Integer => "integer",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "double",
+            TypeCategory::Decimal => "decimal(18,4)",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp",
+            TypeCategory::Text | TypeCategory::Unknown => "varchar",
+        },
+        DatabaseDriver::Snowflake => match category {
+            TypeCategory::Integer => "integer",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "float",
+            TypeCategory::Decimal => "decimal(18,4)",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp_ntz",
+            TypeCategory::Text | TypeCategory::Unknown => "varchar",
+        },
+        DatabaseDriver::BigQuery => match category {
+            TypeCategory::Integer | TypeCategory::BigInteger => "INT64",
+            TypeCategory::Float => "FLOAT64",
+            TypeCategory::Decimal => "NUMERIC",
+            TypeCategory::Boolean => "BOOL",
+            TypeCategory::Date => "DATE",
+            TypeCategory::DateTime => "DATETIME",
+            TypeCategory::Text | TypeCategory::Unknown => "STRING",
+        },
+        DatabaseDriver::ClickHouse
+        | DatabaseDriver::Redis
+        | DatabaseDriver::MongoDB
+        | DatabaseDriver::Cassandra
+        | DatabaseDriver::Aerospike
+        | DatabaseDriver::Elasticsearch
+        | DatabaseDriver::OpenSearch
+        | DatabaseDriver::Neo4j
+        | DatabaseDriver::DynamoDb
+        | DatabaseDriver::InfluxDb => "text",
     }
 }
 
@@ -100,7 +151,11 @@ pub fn map_column_type(
     if source == target {
         return (source_type.to_string(), true);
     }
-    let category = categorize(source_type);
+    let category = match source_type.to_ascii_lowercase().as_str() {
+        "bit" if source == DatabaseDriver::SqlServer => TypeCategory::Boolean,
+        "money" | "smallmoney" if source == DatabaseDriver::SqlServer => TypeCategory::Decimal,
+        _ => categorize(source_type),
+    };
     let mapped = type_for_category(target, category);
     (mapped.to_string(), category != TypeCategory::Unknown)
 }
@@ -108,10 +163,10 @@ pub fn map_column_type(
 /// Generates a `CREATE TABLE` statement for `target` from `columns`, mapping
 /// each column's type from `source`. Returns the statement plus one warning
 /// string per column whose type fell back to a generic mapping.
-pub fn generate_create_table_sql(
+pub fn generate_create_table_sql<'a>(
     source: DatabaseDriver,
     target: DatabaseDriver,
-    table: &str,
+    table: impl Into<TableName<'a>>,
     columns: &[ColumnInfo],
 ) -> (String, Vec<String>) {
     let mut warnings = Vec::new();
@@ -133,10 +188,7 @@ pub fn generate_create_table_sql(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!(
-        "CREATE TABLE {} ({column_defs})",
-        target.quote_identifier(table)
-    );
+    let sql = format!("CREATE TABLE {} ({column_defs})", target.quote_table(table));
     (sql, warnings)
 }
 
@@ -155,9 +207,9 @@ pub fn columns_look_compatible(source: &[ColumnInfo], existing: &[ColumnInfo]) -
 /// Builds one multi-row `INSERT` statement covering every row in `rows`
 /// (callers are expected to pass one already-sized batch, not the whole
 /// table, so a single statement never grows unbounded).
-pub fn build_copy_insert_statement(
+pub fn build_copy_insert_statement<'a>(
     target: DatabaseDriver,
-    table: &str,
+    table: impl Into<TableName<'a>>,
     columns: &[String],
     rows: &[Vec<Option<String>>],
 ) -> Option<String> {
@@ -175,7 +227,7 @@ pub fn build_copy_insert_statement(
             let cells = row
                 .iter()
                 .map(|cell| match cell {
-                    Some(value) => quote_value(value),
+                    Some(value) => target.quote_string(value),
                     None => "NULL".to_string(),
                 })
                 .collect::<Vec<_>>()
@@ -186,19 +238,40 @@ pub fn build_copy_insert_statement(
         .join(", ");
     Some(format!(
         "INSERT INTO {} ({columns_sql}) VALUES {value_groups}",
-        target.quote_identifier(table)
+        target.quote_table(table)
     ))
 }
 
-/// Buffers streamed source rows into fixed-size batches and hands each full
-/// batch to the target connection over a channel, so the (synchronous)
-/// `RowSink` callback never has to await an insert itself -- the streaming
-/// query and the target inserts run as two independent, concurrently
-/// progressing tasks (see `spawn_table_copy`).
+/// Collects streamed source rows into fixed-size batches and hands them to the
+/// target connection over a channel. The streaming query and the target inserts
+/// progress together inside one task (see `spawn_table_copy`), so a full channel
+/// is waited for in `ready_for_more` and never in `write_row`: blocking the
+/// thread there would also stop the inserts that empty the channel.
 struct TableCopySink {
     buffer: Vec<Vec<Option<String>>>,
+    full_batches: VecDeque<Vec<Vec<Option<String>>>>,
     sender: smol::channel::Sender<Vec<Vec<Option<String>>>>,
     cancelled: Arc<AtomicBool>,
+}
+
+impl TableCopySink {
+    async fn send_full_batches(&mut self) -> Result<()> {
+        while let Some(batch) = self.full_batches.pop_front() {
+            self.sender
+                .send(batch)
+                .await
+                .map_err(|_| anyhow::anyhow!("target insert task is no longer receiving"))?;
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<()> {
+        if !self.buffer.is_empty() {
+            self.full_batches
+                .push_back(std::mem::take(&mut self.buffer));
+        }
+        self.send_full_batches().await
+    }
 }
 
 impl RowSink for TableCopySink {
@@ -212,12 +285,14 @@ impl RowSink for TableCopySink {
         }
         self.buffer.push(row.to_vec());
         if self.buffer.len() >= COPY_BATCH_SIZE {
-            let batch = std::mem::take(&mut self.buffer);
-            self.sender
-                .send_blocking(batch)
-                .map_err(|_| anyhow::anyhow!("target insert task is no longer receiving"))?;
+            self.full_batches
+                .push_back(std::mem::take(&mut self.buffer));
         }
         Ok(())
+    }
+
+    fn ready_for_more(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.send_full_batches())
     }
 }
 
@@ -260,7 +335,7 @@ pub fn spawn_table_copy(
             let (create_sql, _warnings) = generate_create_table_sql(
                 source_driver,
                 target_driver,
-                &target_table,
+                TableName::new(&target_database, &target_table),
                 &source_columns,
             );
             target_provider
@@ -273,31 +348,28 @@ pub fn spawn_table_copy(
         let (sender, receiver) = smol::channel::bounded(4);
         let mut sink = TableCopySink {
             buffer: Vec::new(),
+            full_batches: VecDeque::new(),
             sender,
             cancelled: cancelled.clone(),
         };
 
         let select_sql = format!(
             "SELECT * FROM {}",
-            source_driver.quote_identifier(&source_table)
+            source_driver.quote_table(TableName::new(&source_database, &source_table))
         );
         let producer = async move {
-            let result = source_provider
+            source_provider
                 .execute_query_streaming(&source_database, &select_sql, &mut sink)
-                .await;
-            let leftover = std::mem::take(&mut sink.buffer);
-            if !leftover.is_empty() && result.is_ok() {
-                sink.sender.send(leftover).await.ok();
-            }
-            drop(sink);
-            result.map_err(|error| error.to_string())
+                .await
+                .map_err(|error| error.to_string())?;
+            sink.finish().await.map_err(|error| error.to_string())
         };
         let consumer = async move {
             let mut total = 0u64;
             while let Ok(batch) = receiver.recv().await {
                 let Some(statement) = build_copy_insert_statement(
                     target_driver,
-                    &target_table,
+                    TableName::new(&target_database, &target_table),
                     &column_names,
                     &batch,
                 ) else {
@@ -313,8 +385,11 @@ pub fn spawn_table_copy(
         };
 
         let (produced, consumed) = futures::join!(producer, consumer);
+        // A failed insert also ends the producer, whose error then only says that
+        // nobody was receiving, so the insert's own error goes first.
+        let total = consumed?;
         produced?;
-        consumed
+        Ok(total)
     })
 }
 
@@ -331,6 +406,61 @@ mod tests {
             column_key: None,
             default_value: None,
             extra: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_table_copied_to_sql_server_keeps_its_text_and_its_precision() {
+        let types = |source: &str| {
+            map_column_type(
+                DatabaseDriver::PostgreSQL,
+                DatabaseDriver::SqlServer,
+                source,
+            )
+            .0
+        };
+        assert_eq!(types("text"), "nvarchar(max)");
+        assert_eq!(types("jsonb"), "nvarchar(max)");
+        assert_eq!(types("boolean"), "bit");
+        assert_eq!(types("timestamp without time zone"), "datetime2");
+        assert_eq!(types("double precision"), "float");
+        assert_eq!(
+            build_copy_insert_statement(
+                DatabaseDriver::SqlServer,
+                "people",
+                &["name".to_string()],
+                &[vec![Some("Zoë".to_string())], vec![Some("Ann".to_string())]],
+            )
+            .as_deref(),
+            Some("INSERT INTO [people] ([name]) VALUES (N'Zoë'), ('Ann')")
+        );
+    }
+
+    #[test]
+    fn a_table_copied_from_sql_server_keeps_its_flags_and_money() {
+        for (source, expected) in [("bit", "boolean"), ("money", "numeric")] {
+            assert_eq!(
+                map_column_type(
+                    DatabaseDriver::SqlServer,
+                    DatabaseDriver::PostgreSQL,
+                    source
+                ),
+                (expected.to_string(), true)
+            );
+        }
+    }
+
+    #[test]
+    fn a_compatible_database_takes_the_types_of_the_one_it_follows() {
+        for source in ["bigint", "varchar(20)", "timestamp", "numeric(10,2)"] {
+            assert_eq!(
+                map_column_type(DatabaseDriver::SQLite, DatabaseDriver::MariaDb, source),
+                map_column_type(DatabaseDriver::SQLite, DatabaseDriver::MySQL, source)
+            );
+            assert_eq!(
+                map_column_type(DatabaseDriver::SQLite, DatabaseDriver::CockroachDb, source),
+                map_column_type(DatabaseDriver::SQLite, DatabaseDriver::PostgreSQL, source)
+            );
         }
     }
 
@@ -464,6 +594,10 @@ mod tests {
             Ok(Vec::new())
         }
         async fn execute_query(&self, _database: &str, sql: &str) -> Result<QueryResult> {
+            anyhow::ensure!(
+                !sql.starts_with("INSERT INTO `full_table`"),
+                "the disk is full"
+            );
             self.inserted.lock().unwrap().push(sql.to_string());
             Ok(QueryResult {
                 columns: Vec::new(),
@@ -535,6 +669,97 @@ mod tests {
             "1200 rows at a 500-row batch size must produce 3 INSERTs (500, 500, 200)"
         );
         assert!(insert_statements[0].contains("VALUES"));
+    }
+
+    fn copy_many_rows(
+        rows: usize,
+        target_table: &str,
+        inserted: Arc<std::sync::Mutex<Vec<String>>>,
+        cx: &mut gpui::TestAppContext,
+    ) -> Task<Result<u64, String>> {
+        let source: Arc<dyn DbProvider> = Arc::new(RecordingProvider {
+            rows: (0..rows).map(|row| vec![Some(row.to_string())]).collect(),
+            inserted: Arc::default(),
+        });
+        let target: Arc<dyn DbProvider> = Arc::new(RecordingProvider {
+            rows: Vec::new(),
+            inserted,
+        });
+        cx.update(|cx| {
+            spawn_table_copy(
+                source,
+                "src_db".to_string(),
+                "people".to_string(),
+                DatabaseDriver::MySQL,
+                vec![column("id", "int", false)],
+                target,
+                "dst_db".to_string(),
+                target_table.to_string(),
+                DatabaseDriver::MySQL,
+                Some(vec![column("id", "int", false)]),
+                Arc::new(AtomicBool::new(false)),
+                cx,
+            )
+        })
+    }
+
+    #[gpui::test]
+    async fn a_copy_larger_than_the_channel_finishes_in_order(cx: &mut gpui::TestAppContext) {
+        let inserted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let total = copy_many_rows(5_100, "people", inserted.clone(), cx)
+            .await
+            .expect("copy must succeed");
+        assert_eq!(total, 5_100);
+        let statements = inserted.lock().unwrap().clone();
+        assert_eq!(statements.len(), 11);
+        for (batch, statement) in statements.iter().enumerate() {
+            let first = format!("VALUES ('{}')", batch * COPY_BATCH_SIZE);
+            assert!(statement.contains(&first), "batch {batch} is out of order");
+        }
+    }
+
+    #[gpui::test]
+    async fn nothing_is_copied_into_a_read_only_connection(cx: &mut gpui::TestAppContext) {
+        for existing_columns in [None, Some(vec![column("id", "int", false)])] {
+            let inserted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let source: Arc<dyn DbProvider> = Arc::new(RecordingProvider {
+                rows: vec![vec![Some("1".to_string())]],
+                inserted: Arc::default(),
+            });
+            let target: Arc<dyn DbProvider> = Arc::new(db_client::ReadOnlyProvider::new(Arc::new(
+                RecordingProvider {
+                    rows: Vec::new(),
+                    inserted: inserted.clone(),
+                },
+            )));
+            cx.update(|cx| {
+                spawn_table_copy(
+                    source,
+                    "src_db".to_string(),
+                    "people".to_string(),
+                    DatabaseDriver::MySQL,
+                    vec![column("id", "int", false)],
+                    target,
+                    "dst_db".to_string(),
+                    "people".to_string(),
+                    DatabaseDriver::MySQL,
+                    existing_columns,
+                    Arc::new(AtomicBool::new(false)),
+                    cx,
+                )
+            })
+            .await
+            .expect_err("the target does not write");
+            assert!(inserted.lock().unwrap().is_empty());
+        }
+    }
+
+    #[gpui::test]
+    async fn a_failed_insert_is_reported_in_the_words_of_the_target(cx: &mut gpui::TestAppContext) {
+        let error = copy_many_rows(5_100, "full_table", Arc::default(), cx)
+            .await
+            .expect_err("the target refuses the rows");
+        assert_eq!(error, "the disk is full");
     }
 
     #[gpui::test]

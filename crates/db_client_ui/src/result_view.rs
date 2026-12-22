@@ -1,6 +1,6 @@
 use crate::store::DatabaseStore;
 use db_client::{
-    ConnectionId, DatabaseDriver,
+    ConnectionId, DatabaseDriver, RowSelection, TableName,
     schema::{ColumnInfo, FkInfo, QueryResult, QueryTiming},
 };
 use editor::{CompletionContext, CompletionProvider, Editor, EditorEvent, MinimapVisibility};
@@ -1395,7 +1395,7 @@ fn statement_outcome(
 fn detect_special_result(sql: Option<&str>, columns: &[String]) -> SpecialResult {
     if let Some(sql) = sql {
         let upper = sql_effective_start(sql).to_ascii_uppercase();
-        if upper.starts_with("EXPLAIN") {
+        if upper.starts_with("EXPLAIN") || crate::explain_plan::is_mariadb_analyze(&upper) {
             // A tree-shaped plan (EXPLAIN FORMAT=TREE, EXPLAIN ANALYZE,
             // PostgreSQL's text plan, ...) comes back as a single column of
             // indented lines. A plain tabular EXPLAIN (MySQL's default) returns
@@ -3046,41 +3046,28 @@ impl ResultView {
             .unwrap_or_default();
         let filter_text = filter_text.trim().to_string();
 
-        let quote = match store.upgrade().and_then(|s| {
-            let store_ref = s.read(cx);
-            store_ref
-                .connections()
-                .iter()
-                .find(|c| c.config.id == conn_id)
-                .map(|c| c.config.driver)
-        }) {
-            Some(db_client::DatabaseDriver::MySQL) => '`',
-            _ => '"',
+        let order_by: Vec<(String, bool)> = self
+            .sort_columns
+            .iter()
+            .filter_map(|sort| {
+                let result = self.result.as_ref()?;
+                let column = result.columns.get(sort.col_idx)?;
+                Some((column.clone(), sort.ascending))
+            })
+            .collect();
+        let driver = self.driver(cx);
+        let Some(sql) = driver.select_rows(RowSelection {
+            table: TableName::new(&db, &table),
+            filter: (!filter_text.is_empty()).then_some(filter_text.as_str()),
+            order_by: &order_by,
+            limit: DEFAULT_LIMIT,
+        }) else {
+            self.status_message = Some(format!(
+                "{driver} cannot filter or order these rows by itself."
+            ));
+            cx.notify();
+            return;
         };
-
-        let mut sql = format!("SELECT * FROM {0}{1}{0}", quote, table);
-        if !filter_text.is_empty() {
-            sql.push_str(&format!(" WHERE {}", filter_text));
-        }
-        if !self.sort_columns.is_empty() {
-            let clauses: Vec<String> = self
-                .sort_columns
-                .iter()
-                .filter_map(|sc| {
-                    self.result
-                        .as_ref()
-                        .and_then(|r| r.columns.get(sc.col_idx))
-                        .map(|name| {
-                            let dir = if sc.ascending { "ASC" } else { "DESC" };
-                            format!("{0}{1}{0} {2}", quote, name, dir)
-                        })
-                })
-                .collect();
-            if !clauses.is_empty() {
-                sql.push_str(&format!(" ORDER BY {}", clauses.join(", ")));
-            }
-        }
-        sql.push_str(&format!(" LIMIT {}", DEFAULT_LIMIT));
 
         self.is_loading = true;
         cx.notify();
@@ -3246,22 +3233,15 @@ impl ResultView {
                     .as_ref()
                     .and_then(|store| store.upgrade())
                     .zip(self.connection_id)
-                    .map(|(store, connection_id)| {
-                        let driver = store
-                            .read(cx)
-                            .connections()
-                            .iter()
-                            .find(|c| c.config.id == connection_id)
-                            .map(|c| c.config.driver)
-                            .unwrap_or(DatabaseDriver::MySQL);
-                        crate::explain_plan::ExplainQueryContext {
+                    .map(
+                        |(store, connection_id)| crate::explain_plan::ExplainQueryContext {
                             store,
                             connection_id,
                             database: self.database.clone().unwrap_or_default(),
-                            driver,
+                            driver: self.driver(cx),
                             sql: self.base_sql.clone().unwrap_or_default(),
-                        }
-                    });
+                        },
+                    );
                 let view = cx.new(|cx| {
                     crate::explain_plan::ExplainPlanView::new(
                         roots,
@@ -3601,7 +3581,7 @@ impl ResultView {
         };
         let database = self.database.clone().unwrap_or_default();
         let target = self.fetch_target;
-        let pageable = db_client::is_pageable_query(&base_sql);
+        let driver = self.driver(cx);
 
         self.result = None;
         self.reset_special_view();
@@ -3617,11 +3597,9 @@ impl ResultView {
                 if cancel.load(Ordering::SeqCst) {
                     break;
                 }
-                let sql = if pageable {
-                    Self::wrap_paged(&base_sql, FETCH_BATCH, offset)
-                } else {
-                    base_sql.clone()
-                };
+                let page = driver.page_query(&base_sql, FETCH_BATCH, offset);
+                let pageable = page.is_some();
+                let sql = page.unwrap_or_else(|| base_sql.clone());
                 let Ok(task) = store.update(cx, |store, cx| {
                     store.execute_query(connection_id, database.clone(), sql, cx)
                 }) else {
@@ -5332,7 +5310,8 @@ impl ResultView {
             return Err("No table connection to write to.".to_string());
         };
         let key_columns = self.primary_key_columns.clone().unwrap_or_default();
-        let quote = self.identifier_quote(cx);
+        let driver = self.driver(cx);
+        let table = TableName::new(self.database.as_deref().unwrap_or_default(), table);
 
         // Deterministic order so the statements and any tests are stable.
         let mut edits: Vec<((usize, usize), CellValue)> = self
@@ -5345,7 +5324,7 @@ impl ResultView {
         deleted.sort_unstable();
 
         let updates = build_pending_updates(
-            quote,
+            driver,
             table,
             &result.columns,
             &key_columns,
@@ -5353,7 +5332,7 @@ impl ResultView {
             &edits,
         )?;
         let deletes = build_pending_deletes(
-            quote,
+            driver,
             table,
             &result.columns,
             &key_columns,
@@ -5363,7 +5342,7 @@ impl ResultView {
         let inserts: Vec<String> = self
             .added_rows
             .iter()
-            .map(|row| build_insert_sql(quote, table, &result.columns, row))
+            .map(|row| build_insert_sql(driver, table, &result.columns, row))
             .collect();
         Ok(combine_row_statements(deletes, updates, inserts))
     }
@@ -5538,7 +5517,7 @@ impl ResultView {
             cx.notify();
             return;
         };
-        let transaction = wrap_in_transaction(&self.staged_statements);
+        let transaction = wrap_in_transaction(&self.staged_statements, self.driver(cx));
         cx.spawn_in(window, async move |this, cx| {
             let Some(task) = store.upgrade().map(|s| {
                 s.update(cx, |store, cx| {
@@ -5691,33 +5670,22 @@ impl ResultView {
         cx.notify();
     }
 
-    // The identifier-quoting character for the active connection's driver.
-    fn identifier_quote(&self, cx: &App) -> char {
-        let driver = self
-            .store
+    /// The active connection's driver, or MySQL where there is no connection to
+    /// ask, so that what is copied out of the grid is still some SQL.
+    fn driver(&self, cx: &App) -> DatabaseDriver {
+        self.store
             .as_ref()
             .zip(self.connection_id)
-            .and_then(|(store, conn_id)| {
-                store.upgrade().and_then(|s| {
-                    s.read(cx)
-                        .connections()
-                        .iter()
-                        .find(|c| c.config.id == conn_id)
-                        .map(|c| c.config.driver)
-                })
-            });
-        match driver {
-            Some(DatabaseDriver::MySQL) => '`',
-            Some(_) => '"',
-            None => '`',
-        }
-    }
-
-    // Wraps a read-only statement so a page can be sliced from it without
-    // mutating the user's own ordering or clauses.
-    fn wrap_paged(base_sql: &str, limit: usize, offset: usize) -> String {
-        let trimmed = base_sql.trim().trim_end_matches(';').trim();
-        format!("SELECT * FROM (\n{trimmed}\n) AS db_client_page LIMIT {limit} OFFSET {offset}")
+            .and_then(|(store, connection_id)| {
+                let store = store.upgrade()?;
+                store
+                    .read(cx)
+                    .connections()
+                    .iter()
+                    .find(|connection| connection.config.id == connection_id)
+                    .map(|connection| connection.config.driver)
+            })
+            .unwrap_or(DatabaseDriver::MySQL)
     }
 
     fn export_tsv(result: &QueryResult) -> String {
@@ -5732,26 +5700,22 @@ impl ResultView {
         out
     }
 
-    fn export_sql_insert(result: &QueryResult, table: &str) -> String {
-        Self::export_sql_insert_with_quote(result, table, '`')
-    }
-
-    fn export_sql_insert_with_quote(result: &QueryResult, table: &str, quote: char) -> String {
+    fn export_sql_insert(result: &QueryResult, table: &str, driver: DatabaseDriver) -> String {
         if result.rows.is_empty() {
             return String::new();
         }
         let cols = result
             .columns
             .iter()
-            .map(|column| quote_identifier(quote, column))
+            .map(|column| driver.quote_identifier(column))
             .collect::<Vec<_>>()
             .join(", ");
         let mut out = String::new();
         for row in &result.rows {
-            let values = Self::row_sql_values(row);
+            let values = Self::row_sql_values(row, driver);
             out.push_str(&format!(
                 "INSERT INTO {} ({}) VALUES ({});\n",
-                quote_identifier(quote, table),
+                driver.quote_identifier(table),
                 cols,
                 values
             ));
@@ -5759,34 +5723,38 @@ impl ResultView {
         out
     }
 
-    fn export_sql_multi_insert(result: &QueryResult, table: &str, quote: char) -> String {
+    fn export_sql_multi_insert(
+        result: &QueryResult,
+        table: &str,
+        driver: DatabaseDriver,
+    ) -> String {
         if result.rows.is_empty() {
             return String::new();
         }
         let cols = result
             .columns
             .iter()
-            .map(|column| quote_identifier(quote, column))
+            .map(|column| driver.quote_identifier(column))
             .collect::<Vec<_>>()
             .join(", ");
         let values = result
             .rows
             .iter()
-            .map(|row| format!("({})", Self::row_sql_values(row)))
+            .map(|row| format!("({})", Self::row_sql_values(row, driver)))
             .collect::<Vec<_>>()
             .join(",\n  ");
 
         format!(
             "INSERT INTO {} ({}) VALUES\n  {};\n",
-            quote_identifier(quote, table),
+            driver.quote_identifier(table),
             cols,
             values
         )
     }
 
-    fn row_sql_values(row: &[Option<String>]) -> String {
+    fn row_sql_values(row: &[Option<String>], driver: DatabaseDriver) -> String {
         row.iter()
-            .map(|cell| sql_literal(cell.as_deref()))
+            .map(|cell| sql_literal(cell.as_deref(), driver))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -5861,9 +5829,10 @@ impl ResultView {
                     .columns
                     .iter()
                     .zip(row.iter())
-                    .map(|(col, cell)| match cell {
-                        Some(v) => format!("\"{}\":\"{}\"", col, v.replace('"', "\\\"")),
-                        None => format!("\"{}\":null", col),
+                    .map(|(column, cell)| {
+                        let column = serde_json::Value::from(column.as_str());
+                        let cell = serde_json::Value::from(cell.as_deref());
+                        format!("{column}:{cell}")
                     })
                     .collect();
                 format!("{{{}}}", pairs.join(","))
@@ -5934,6 +5903,7 @@ impl ResultView {
         transpose: bool,
         table: Option<&str>,
         ddl: Option<&str>,
+        driver: DatabaseDriver,
     ) -> String {
         let transposed;
         let source = if transpose {
@@ -5949,9 +5919,11 @@ impl ResultView {
             ExportChoice::Json => Self::export_json(source),
             ExportChoice::Markdown => Self::export_markdown(source),
             ExportChoice::Html => Self::export_html(source),
-            ExportChoice::SqlInsert => Self::export_sql_insert(source, table_name),
-            ExportChoice::SqlMultiInsert => Self::export_sql_multi_insert(source, table_name, '`'),
-            ExportChoice::SqlUpdate => Self::export_sql_update(source, table_name),
+            ExportChoice::SqlInsert => Self::export_sql_insert(source, table_name, driver),
+            ExportChoice::SqlMultiInsert => {
+                Self::export_sql_multi_insert(source, table_name, driver)
+            }
+            ExportChoice::SqlUpdate => Self::export_sql_update(source, table_name, driver),
         };
         if !include_headers && choice.honors_headers() {
             body = match choice {
@@ -6147,7 +6119,7 @@ impl ResultView {
             return;
         };
         let table_name = self.table_name.clone();
-        let quote = self.identifier_quote(cx);
+        let driver = self.driver(cx);
         let text = match self.copy_format {
             CopyFormat::Tsv => Self::export_tsv(&result),
             CopyFormat::Csv => Self::export_csv(&result),
@@ -6160,7 +6132,7 @@ impl ResultView {
                     cx.notify();
                     return;
                 };
-                Self::export_sql_insert_with_quote(&result, &table, quote)
+                Self::export_sql_insert(&result, &table, driver)
             }
             CopyFormat::MultiInsert => {
                 let Some(table) = table_name else {
@@ -6169,7 +6141,7 @@ impl ResultView {
                     cx.notify();
                     return;
                 };
-                Self::export_sql_multi_insert(&result, &table, quote)
+                Self::export_sql_multi_insert(&result, &table, driver)
             }
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -6202,7 +6174,7 @@ impl ResultView {
     }
 
     // Generates UPDATE statements treating the first column as the primary key.
-    fn export_sql_update(result: &QueryResult, table: &str) -> String {
+    fn export_sql_update(result: &QueryResult, table: &str, driver: DatabaseDriver) -> String {
         if result.columns.is_empty() {
             return String::new();
         }
@@ -6219,7 +6191,7 @@ impl ResultView {
                 .skip(1)
                 .map(|(col, cell)| {
                     let val = match cell {
-                        Some(v) => sql_literal(Some(v.as_str())),
+                        Some(v) => sql_literal(Some(v.as_str()), driver),
                         None => "NULL".to_string(),
                     };
                     format!("{} = {}", col, val)
@@ -6233,7 +6205,7 @@ impl ResultView {
                 table,
                 sets.join(", "),
                 pk_col,
-                sql_literal(Some(pk_val))
+                sql_literal(Some(pk_val), driver)
             ));
         }
         out
@@ -8072,6 +8044,7 @@ impl ResultView {
             })
             .unwrap_or(false);
         let result_for_export = self.result.clone();
+        let export_driver = self.driver(cx);
         let table_for_export = self.table_name.clone();
         let value_editor_open = self.value_editor_open;
         let record_view_open = self.record_view_open;
@@ -8478,14 +8451,14 @@ impl ResultView {
                                                 .entry("Copy as SQL INSERT", None, {
                                                     move |_, cx| {
                                                         if let Some(result) = r_ins.as_ref() {
-                                                            cx.write_to_clipboard(ClipboardItem::new_string(ResultView::export_sql_insert(result, &table)));
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(ResultView::export_sql_insert(result, &table, export_driver)));
                                                         }
                                                     }
                                                 })
                                                 .entry("Copy as SQL UPDATE", None, {
                                                     move |_, cx| {
                                                         if let Some(result) = r_upd.as_ref() {
-                                                            cx.write_to_clipboard(ClipboardItem::new_string(ResultView::export_sql_update(result, &tbl_upd)));
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(ResultView::export_sql_update(result, &tbl_upd, export_driver)));
                                                         }
                                                     }
                                                 })
@@ -9709,7 +9682,7 @@ impl ResultView {
     }
 
     // Assembles the export text honoring the current dialog options.
-    fn current_export_text(&self) -> Option<String> {
+    fn current_export_text(&self, cx: &App) -> Option<String> {
         let result = self.result.as_ref()?;
         let ddl = if self.export_add_ddl {
             self.export_ddl.as_deref()
@@ -9723,11 +9696,12 @@ impl ResultView {
             self.export_transpose,
             self.table_name.as_deref(),
             ddl,
+            self.driver(cx),
         ))
     }
 
     fn export_to_clipboard(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.current_export_text() {
+        if let Some(text) = self.current_export_text(cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.status_message = Some("Copied result to clipboard".to_string());
             self.export_dialog_open = false;
@@ -9736,7 +9710,7 @@ impl ResultView {
     }
 
     fn export_to_file(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = self.current_export_text() else {
+        let Some(text) = self.current_export_text(cx) else {
             return;
         };
         let default_name = format!("result.{}", self.export_format.extension());
@@ -10334,13 +10308,12 @@ impl ResultView {
         ) else {
             return;
         };
-        let quote = self.identifier_quote(cx);
-        let escaped = value.replace('\'', "''");
+        let driver = self.driver(cx);
         let sql = format!(
-            "SELECT * FROM {} WHERE {} = '{}'",
-            quote_identifier(quote, &fk.to_table),
-            quote_identifier(quote, &fk.to_column),
-            escaped
+            "SELECT * FROM {} WHERE {} = {}",
+            driver.quote_referenced_table(TableName::new(&db, &fk.to_table), &fk.to_table),
+            driver.quote_identifier(&fk.to_column),
+            driver.quote_string(value)
         );
         self.run_sql(store, conn_id, db, sql, cx);
     }
@@ -11773,13 +11746,6 @@ fn scroll_thumb(
     }
 }
 
-// Quotes an identifier (table/column) with the driver's quote char, doubling any
-// embedded quote char so a crafted name cannot break out of the identifier.
-fn quote_identifier(quote: char, name: &str) -> String {
-    let escaped = name.replace(quote, &format!("{quote}{quote}"));
-    format!("{quote}{escaped}{quote}")
-}
-
 // Appends `text` to `out` with HTML special-char escaping (<, >, &, ", ').
 fn html_escape_into(out: &mut String, text: &str) {
     for ch in text.chars() {
@@ -11797,14 +11763,14 @@ fn html_escape_into(out: &mut String, text: &str) {
 // Renders a cell value as a SQL literal. NULL stays unquoted; numeric-looking
 // values are emitted bare so numeric columns are not compared as strings;
 // everything else is a single-quoted string with quotes doubled.
-fn sql_literal(value: Option<&str>) -> String {
+fn sql_literal(value: Option<&str>, driver: DatabaseDriver) -> String {
     match value {
         None => "NULL".to_string(),
         Some(text) => {
             if is_sql_number(text) {
                 text.to_string()
             } else {
-                format!("'{}'", text.replace('\'', "''"))
+                driver.quote_string(text)
             }
         }
     }
@@ -11813,13 +11779,13 @@ fn sql_literal(value: Option<&str>) -> String {
 // Renders a buffered cell value as a SQL literal: `Null` -> NULL, `Default` ->
 // the bare DEFAULT keyword (never quoted, so the database applies the column
 // default), `Text` -> numeric-bare or quoted string exactly like `sql_literal`.
-fn sql_value_literal(value: &CellValue) -> String {
+fn sql_value_literal(value: &CellValue, driver: DatabaseDriver) -> String {
     match value {
         CellValue::Null => "NULL".to_string(),
         // `build_insert_sql` leaves an untouched column out of the statement
         // before it reaches here. This is the honest answer if it ever does.
         CellValue::Default | CellValue::Untouched => "DEFAULT".to_string(),
-        CellValue::Text(text) => sql_literal(Some(text)),
+        CellValue::Text(text) => sql_literal(Some(text), driver),
     }
 }
 
@@ -11846,9 +11812,9 @@ fn is_sql_number(text: &str) -> bool {
 // Builds an `UPDATE table SET col = value WHERE <key predicate>` statement. Pure
 // and side-effect free so it can be unit tested. The caller must ensure the key
 // predicate uniquely identifies the row.
-fn build_update_sql(
-    quote: char,
-    table: &str,
+fn build_update_sql<'a>(
+    driver: DatabaseDriver,
+    table: impl Into<TableName<'a>>,
     set_column: &str,
     new_value: &CellValue,
     key_columns: &[(String, Option<String>)],
@@ -11858,17 +11824,17 @@ fn build_update_sql(
         .map(|(col, value)| match value {
             Some(_) => format!(
                 "{} = {}",
-                quote_identifier(quote, col),
-                sql_literal(value.as_deref())
+                driver.quote_identifier(col),
+                sql_literal(value.as_deref(), driver)
             ),
-            None => format!("{} IS NULL", quote_identifier(quote, col)),
+            None => format!("{} IS NULL", driver.quote_identifier(col)),
         })
         .collect();
     format!(
         "-- name: UpdateResultCell :exec\nUPDATE {table} SET {col} = {value} WHERE {predicate}",
-        table = quote_identifier(quote, table),
-        col = quote_identifier(quote, set_column),
-        value = sql_value_literal(new_value),
+        table = driver.quote_table(table),
+        col = driver.quote_identifier(set_column),
+        value = sql_value_literal(new_value, driver),
         predicate = predicate.join(" AND "),
     )
 }
@@ -11900,9 +11866,9 @@ fn build_key_predicate(
 // safely targeted (no primary key or a missing key column), so the caller can
 // surface it and keep the buffer intact. `edits` are `((absolute row,
 // column), new value)` and should be pre-sorted for a stable statement order.
-fn build_pending_updates(
-    quote: char,
-    table: &str,
+fn build_pending_updates<'a>(
+    driver: DatabaseDriver,
+    table: impl Into<TableName<'a>>,
     columns: &[String],
     primary_key_columns: &[String],
     rows: &[Vec<Option<String>>],
@@ -11913,6 +11879,7 @@ fn build_pending_updates(
             "Edit kept in grid: this table has no primary key to target a single row.".to_string(),
         );
     }
+    let table = table.into();
     let mut statements = Vec::with_capacity(edits.len());
     for ((abs_idx, col_idx), new_value) in edits {
         let Some(set_column) = columns.get(*col_idx) else {
@@ -11923,7 +11890,7 @@ fn build_pending_updates(
         };
         let key_predicate = build_key_predicate(columns, primary_key_columns, row)?;
         statements.push(build_update_sql(
-            quote,
+            driver,
             table,
             set_column,
             new_value,
@@ -11936,21 +11903,25 @@ fn build_pending_updates(
 // Builds a `DELETE FROM table WHERE <key predicate>` statement. Pure and side
 // effect free. The caller must ensure the key predicate uniquely identifies the
 // row.
-fn build_delete_sql(quote: char, table: &str, key_columns: &[(String, Option<String>)]) -> String {
+fn build_delete_sql<'a>(
+    driver: DatabaseDriver,
+    table: impl Into<TableName<'a>>,
+    key_columns: &[(String, Option<String>)],
+) -> String {
     let predicate: Vec<String> = key_columns
         .iter()
         .map(|(col, value)| match value {
             Some(_) => format!(
                 "{} = {}",
-                quote_identifier(quote, col),
-                sql_literal(value.as_deref())
+                driver.quote_identifier(col),
+                sql_literal(value.as_deref(), driver)
             ),
-            None => format!("{} IS NULL", quote_identifier(quote, col)),
+            None => format!("{} IS NULL", driver.quote_identifier(col)),
         })
         .collect();
     format!(
         "-- name: DeleteResultRow :exec\nDELETE FROM {table} WHERE {predicate}",
-        table = quote_identifier(quote, table),
+        table = driver.quote_table(table),
         predicate = predicate.join(" AND "),
     )
 }
@@ -11959,9 +11930,9 @@ fn build_delete_sql(quote: char, table: &str, key_columns: &[(String, Option<Str
 // Err for the first row that cannot be safely targeted, mirroring
 // `build_pending_updates`. `deleted` are absolute row indices, pre-sorted for a
 // stable statement order.
-fn build_pending_deletes(
-    quote: char,
-    table: &str,
+fn build_pending_deletes<'a>(
+    driver: DatabaseDriver,
+    table: impl Into<TableName<'a>>,
     columns: &[String],
     primary_key_columns: &[String],
     rows: &[Vec<Option<String>>],
@@ -11975,20 +11946,26 @@ fn build_pending_deletes(
             "Edit kept in grid: this table has no primary key to target a single row.".to_string(),
         );
     }
+    let table = table.into();
     let mut statements = Vec::with_capacity(deleted.len());
     for abs_idx in deleted {
         let Some(row) = rows.get(*abs_idx) else {
             return Err("Edit kept in grid: row is no longer in the result.".to_string());
         };
         let key_predicate = build_key_predicate(columns, primary_key_columns, row)?;
-        statements.push(build_delete_sql(quote, table, &key_predicate));
+        statements.push(build_delete_sql(driver, table, &key_predicate));
     }
     Ok(statements)
 }
 
 // Builds an `INSERT INTO table (cols) VALUES (literals)` statement. Pure and
 // side effect free. INSERT needs no key, so any added row can be inserted.
-fn build_insert_sql(quote: char, table: &str, columns: &[String], values: &[CellValue]) -> String {
+fn build_insert_sql<'a>(
+    driver: DatabaseDriver,
+    table: impl Into<TableName<'a>>,
+    columns: &[String],
+    values: &[CellValue],
+) -> String {
     let mut column_list: Vec<String> = Vec::with_capacity(columns.len());
     let mut value_list: Vec<String> = Vec::with_capacity(columns.len());
     for (idx, column) in columns.iter().enumerate() {
@@ -11996,27 +11973,19 @@ fn build_insert_sql(quote: char, table: &str, columns: &[String], values: &[Cell
         if matches!(value, CellValue::Untouched) {
             continue;
         }
-        column_list.push(quote_identifier(quote, column));
-        value_list.push(sql_value_literal(value));
+        column_list.push(driver.quote_identifier(column));
+        value_list.push(sql_value_literal(value, driver));
     }
     if column_list.is_empty() {
-        // A row with nothing filled in still has to be legal SQL. MySQL spells
-        // "everything default" as `() VALUES ()`, the ANSI dialects as `DEFAULT
-        // VALUES`, and `quote` is the same dialect signal `refresh_table_data`
-        // already reads.
-        let body = if quote == '`' {
-            "() VALUES ()"
-        } else {
-            "DEFAULT VALUES"
-        };
+        let body = driver.default_row_values();
         return format!(
             "-- name: InsertResultRow :exec\nINSERT INTO {table} {body}",
-            table = quote_identifier(quote, table),
+            table = driver.quote_table(table),
         );
     }
     format!(
         "-- name: InsertResultRow :exec\nINSERT INTO {table} ({cols}) VALUES ({values})",
-        table = quote_identifier(quote, table),
+        table = driver.quote_table(table),
         cols = column_list.join(", "),
         values = value_list.join(", "),
     )
@@ -12039,8 +12008,8 @@ fn combine_row_statements(
 // Joins staged statements into one BEGIN/COMMIT block so Manual-mode Commit
 // applies them atomically. Each statement keeps its `-- name:` marker; a
 // trailing semicolon separates them.
-fn wrap_in_transaction(statements: &[String]) -> String {
-    let mut out = String::from("BEGIN;\n");
+fn wrap_in_transaction(statements: &[String], driver: DatabaseDriver) -> String {
+    let mut out = format!("{};\n", driver.begin_transaction_statement());
     for statement in statements {
         out.push_str(statement);
         out.push_str(";\n");
@@ -12470,6 +12439,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_statements_are_written_in_the_dialect_of_sql_server() {
+        let driver = DatabaseDriver::SqlServer;
+        let key = [("id".to_string(), Some("5".to_string()))];
+        assert_eq!(
+            build_update_sql(
+                driver,
+                "order]s",
+                "name",
+                &CellValue::Text("Zoë".to_string()),
+                &key
+            ),
+            "-- name: UpdateResultCell :exec\nUPDATE [order]]s] SET [name] = N'Zoë' WHERE [id] = 5"
+        );
+        assert_eq!(
+            build_delete_sql(driver, "orders", &key),
+            "-- name: DeleteResultRow :exec\nDELETE FROM [orders] WHERE [id] = 5"
+        );
+        assert_eq!(
+            build_insert_sql(
+                driver,
+                TableName::new("sales", "orders"),
+                &["id".to_string()],
+                &[]
+            ),
+            "-- name: InsertResultRow :exec\nINSERT INTO [sales].[orders] DEFAULT VALUES"
+        );
+        let statements = ["DELETE FROM [orders]".to_string()];
+        assert_eq!(
+            wrap_in_transaction(&statements, driver),
+            "BEGIN TRANSACTION;\nDELETE FROM [orders];\nCOMMIT;"
+        );
+        assert_eq!(
+            wrap_in_transaction(&statements, DatabaseDriver::MySQL),
+            "BEGIN;\nDELETE FROM [orders];\nCOMMIT;"
+        );
+    }
+
+    #[test]
+    fn mariadb_edits_rows_the_way_mysql_does() {
+        assert_eq!(
+            build_insert_sql(DatabaseDriver::MariaDb, "orders", &["id".to_string()], &[]),
+            "-- name: InsertResultRow :exec\nINSERT INTO `orders` () VALUES ()"
+        );
+    }
+
+    #[test]
+    fn a_copied_insert_uses_the_quotes_of_the_connection() {
+        let result = export_fixture();
+        for (driver, start) in [
+            (DatabaseDriver::MySQL, "INSERT INTO `t` (`id`, `name`)"),
+            (
+                DatabaseDriver::PostgreSQL,
+                "INSERT INTO \"t\" (\"id\", \"name\")",
+            ),
+            (DatabaseDriver::SqlServer, "INSERT INTO [t] ([id], [name])"),
+        ] {
+            for choice in [ExportChoice::SqlInsert, ExportChoice::SqlMultiInsert] {
+                let text = ResultView::build_export_text(
+                    &result,
+                    choice,
+                    true,
+                    false,
+                    Some("t"),
+                    None,
+                    driver,
+                );
+                assert!(text.starts_with(start), "{driver}: {text}");
+            }
+        }
+    }
+
+    #[test]
     fn format_query_error_preserves_the_driver_message_under_the_generic_context() {
         // Simulates a provider call like `.context("Query execution failed")?`
         // wrapping a driver-returned error (e.g. sqlx's or scylla's own error
@@ -12876,35 +12917,33 @@ mod tests {
     #[test]
     fn sql_literal_quotes_strings_and_passes_numbers_and_null() {
         // NULL is emitted bare, never quoted.
-        assert_eq!(sql_literal(None), "NULL");
+        assert_eq!(sql_literal(None, DatabaseDriver::MySQL), "NULL");
 
         // Plain integers and decimals are bare numeric literals.
-        assert_eq!(sql_literal(Some("42")), "42");
-        assert_eq!(sql_literal(Some("-3.14")), "-3.14");
+        assert_eq!(sql_literal(Some("42"), DatabaseDriver::MySQL), "42");
+        assert_eq!(sql_literal(Some("-3.14"), DatabaseDriver::MySQL), "-3.14");
 
         // Anything non-numeric is a single-quoted string with quotes doubled, so
         // a value containing a quote cannot break out of the literal.
-        assert_eq!(sql_literal(Some("hello")), "'hello'");
-        assert_eq!(sql_literal(Some("O'Brien")), "'O''Brien'");
-        assert_eq!(sql_literal(Some("a' OR '1'='1")), "'a'' OR ''1''=''1'");
+        assert_eq!(sql_literal(Some("hello"), DatabaseDriver::MySQL), "'hello'");
+        assert_eq!(
+            sql_literal(Some("O'Brien"), DatabaseDriver::MySQL),
+            "'O''Brien'"
+        );
+        assert_eq!(
+            sql_literal(Some("a' OR '1'='1"), DatabaseDriver::MySQL),
+            "'a'' OR ''1''=''1'"
+        );
 
         // Leading-zero or version-like values are treated as strings, not numbers.
-        assert_eq!(sql_literal(Some("1.2.3")), "'1.2.3'");
-        assert_eq!(sql_literal(Some("")), "''");
-    }
-
-    #[test]
-    fn quote_identifier_doubles_embedded_quote_char() {
-        assert_eq!(quote_identifier('`', "users"), "`users`");
-        assert_eq!(quote_identifier('"', "users"), "\"users\"");
-        // A backtick inside a MySQL identifier is doubled.
-        assert_eq!(quote_identifier('`', "we`ird"), "`we``ird`");
+        assert_eq!(sql_literal(Some("1.2.3"), DatabaseDriver::MySQL), "'1.2.3'");
+        assert_eq!(sql_literal(Some(""), DatabaseDriver::MySQL), "''");
     }
 
     #[test]
     fn build_update_sql_uses_key_predicate_and_handles_null() {
         let sql = build_update_sql(
-            '`',
+            DatabaseDriver::MySQL,
             "users",
             "name",
             &CellValue::Text("O'Brien".to_string()),
@@ -12917,7 +12956,7 @@ mod tests {
 
         // Setting a cell to NULL and a composite key, one part of which is NULL.
         let sql = build_update_sql(
-            '"',
+            DatabaseDriver::PostgreSQL,
             "t",
             "val",
             &CellValue::Null,
@@ -12947,22 +12986,28 @@ mod tests {
             ((1usize, 1usize), CellValue::Null),
         ];
 
-        let statements =
-            build_pending_updates('`', "users", &columns, &primary_key_columns, &rows, &edits)
-                .expect("statements build for a keyed table");
+        let statements = build_pending_updates(
+            DatabaseDriver::MySQL,
+            "users",
+            &columns,
+            &primary_key_columns,
+            &rows,
+            &edits,
+        )
+        .expect("statements build for a keyed table");
 
         assert_eq!(
             statements,
             vec![
                 build_update_sql(
-                    '`',
+                    DatabaseDriver::MySQL,
                     "users",
                     "name",
                     &CellValue::Text("alice".to_string()),
                     &[("id".to_string(), Some("1".to_string()))]
                 ),
                 build_update_sql(
-                    '`',
+                    DatabaseDriver::MySQL,
                     "users",
                     "name",
                     &CellValue::Null,
@@ -12978,8 +13023,9 @@ mod tests {
         let rows = vec![vec![Some("1".to_string()), Some("a".to_string())]];
         let edits = vec![((0usize, 1usize), CellValue::Text("x".to_string()))];
 
-        let err = build_pending_updates('`', "users", &columns, &[], &rows, &edits)
-            .expect_err("no primary key must be rejected");
+        let err =
+            build_pending_updates(DatabaseDriver::MySQL, "users", &columns, &[], &rows, &edits)
+                .expect_err("no primary key must be rejected");
         assert!(err.contains("no primary key"));
     }
 
@@ -12990,9 +13036,15 @@ mod tests {
         let primary_key_columns = vec!["id".to_string()];
         let edits = vec![((0usize, 0usize), CellValue::Text("x".to_string()))];
 
-        let err =
-            build_pending_updates('`', "users", &columns, &primary_key_columns, &rows, &edits)
-                .expect_err("a key column missing from the result must be rejected");
+        let err = build_pending_updates(
+            DatabaseDriver::MySQL,
+            "users",
+            &columns,
+            &primary_key_columns,
+            &rows,
+            &edits,
+        )
+        .expect_err("a key column missing from the result must be rejected");
         assert!(err.contains("key column is not in the result"));
     }
 
@@ -13000,7 +13052,7 @@ mod tests {
     fn build_insert_sql_quotes_columns_and_emits_value_literals() {
         let columns = vec!["id".to_string(), "name".to_string()];
         let sql = build_insert_sql(
-            '`',
+            DatabaseDriver::MySQL,
             "users",
             &columns,
             &[
@@ -13015,7 +13067,7 @@ mod tests {
 
         // A NULL value is emitted bare; quoting uses the double-quote driver char.
         let sql = build_insert_sql(
-            '"',
+            DatabaseDriver::PostgreSQL,
             "t",
             &["a".to_string(), "b".to_string()],
             &[CellValue::Text("42".to_string()), CellValue::Null],
@@ -13028,21 +13080,33 @@ mod tests {
 
     #[test]
     fn sql_value_literal_handles_null_default_and_text() {
-        assert_eq!(sql_value_literal(&CellValue::Null), "NULL");
-        assert_eq!(sql_value_literal(&CellValue::Default), "DEFAULT");
-        assert_eq!(sql_value_literal(&CellValue::Text("42".to_string())), "42");
         assert_eq!(
-            sql_value_literal(&CellValue::Text("O'Brien".to_string())),
+            sql_value_literal(&CellValue::Null, DatabaseDriver::MySQL),
+            "NULL"
+        );
+        assert_eq!(
+            sql_value_literal(&CellValue::Default, DatabaseDriver::MySQL),
+            "DEFAULT"
+        );
+        assert_eq!(
+            sql_value_literal(&CellValue::Text("42".to_string()), DatabaseDriver::MySQL),
+            "42"
+        );
+        assert_eq!(
+            sql_value_literal(
+                &CellValue::Text("O'Brien".to_string()),
+                DatabaseDriver::MySQL
+            ),
             "'O''Brien'"
         );
         // DEFAULT is the bare keyword, never a quoted string.
-        assert!(!sql_value_literal(&CellValue::Default).contains('\''));
+        assert!(!sql_value_literal(&CellValue::Default, DatabaseDriver::MySQL).contains('\''));
     }
 
     #[test]
     fn build_update_sql_emits_default_keyword_unquoted() {
         let sql = build_update_sql(
-            '`',
+            DatabaseDriver::MySQL,
             "users",
             "status",
             &CellValue::Default,
@@ -13059,7 +13123,7 @@ mod tests {
     #[test]
     fn build_insert_sql_emits_default_keyword() {
         let sql = build_insert_sql(
-            '`',
+            DatabaseDriver::MySQL,
             "users",
             &["id".to_string(), "status".to_string()],
             &[CellValue::Default, CellValue::Text("active".to_string())],
@@ -13073,7 +13137,11 @@ mod tests {
 
     #[test]
     fn build_delete_sql_uses_key_predicate_and_handles_null() {
-        let sql = build_delete_sql('`', "users", &[("id".to_string(), Some("5".to_string()))]);
+        let sql = build_delete_sql(
+            DatabaseDriver::MySQL,
+            "users",
+            &[("id".to_string(), Some("5".to_string()))],
+        );
         assert_eq!(
             sql,
             "-- name: DeleteResultRow :exec\nDELETE FROM `users` WHERE `id` = 5"
@@ -13081,7 +13149,7 @@ mod tests {
 
         // Composite key, one part of which is NULL.
         let sql = build_delete_sql(
-            '`',
+            DatabaseDriver::MySQL,
             "users",
             &[
                 ("a".to_string(), Some("1".to_string())),
@@ -13122,7 +13190,7 @@ mod tests {
         let deleted = vec![0usize, 2usize];
 
         let statements = build_pending_deletes(
-            '`',
+            DatabaseDriver::MySQL,
             "users",
             &columns,
             &primary_key_columns,
@@ -13133,21 +13201,36 @@ mod tests {
         assert_eq!(
             statements,
             vec![
-                build_delete_sql('`', "users", &[("id".to_string(), Some("1".to_string()))]),
-                build_delete_sql('`', "users", &[("id".to_string(), Some("3".to_string()))]),
+                build_delete_sql(
+                    DatabaseDriver::MySQL,
+                    "users",
+                    &[("id".to_string(), Some("1".to_string()))]
+                ),
+                build_delete_sql(
+                    DatabaseDriver::MySQL,
+                    "users",
+                    &[("id".to_string(), Some("3".to_string()))]
+                ),
             ]
         );
 
         // No deletions yields no statements, even without a primary key.
         assert!(
-            build_pending_deletes('`', "users", &columns, &[], &rows, &[])
+            build_pending_deletes(DatabaseDriver::MySQL, "users", &columns, &[], &rows, &[])
                 .expect("empty deletions need no key")
                 .is_empty()
         );
 
         // A deletion with no primary key is rejected.
-        let err = build_pending_deletes('`', "users", &columns, &[], &rows, &deleted)
-            .expect_err("no primary key must be rejected");
+        let err = build_pending_deletes(
+            DatabaseDriver::MySQL,
+            "users",
+            &columns,
+            &[],
+            &rows,
+            &deleted,
+        )
+        .expect_err("no primary key must be rejected");
         assert!(err.contains("no primary key"));
     }
 
@@ -13593,7 +13676,7 @@ mod tests {
             timing: None,
             raw_documents: None,
         };
-        let sql = ResultView::export_sql_update(&result, "users");
+        let sql = ResultView::export_sql_update(&result, "users", DatabaseDriver::MySQL);
         assert!(sql.contains("UPDATE users SET name = 'alice', val = NULL WHERE id = 1;"));
         assert!(sql.contains("UPDATE users SET name = 'bob', val = 42 WHERE id = 2;"));
     }
@@ -13611,7 +13694,7 @@ mod tests {
             timing: None,
             raw_documents: None,
         };
-        let sql = ResultView::export_sql_multi_insert(&result, "users", '`');
+        let sql = ResultView::export_sql_multi_insert(&result, "users", DatabaseDriver::MySQL);
         assert_eq!(
             sql,
             "INSERT INTO `users` (`id`, `name`) VALUES\n  (1, 'Alice'),\n  (2, NULL);\n"
@@ -13690,26 +13773,48 @@ mod tests {
             false,
             Some("t"),
             Some("CREATE TABLE t (id INT);"),
+            DatabaseDriver::MySQL,
         );
         assert!(text.starts_with("CREATE TABLE t (id INT);"));
         assert!(text.contains("id,name"));
         assert!(text.contains("1,Alice"));
 
         // No DDL prefix when not requested.
-        let plain =
-            ResultView::build_export_text(&result, ExportChoice::Csv, true, false, Some("t"), None);
+        let plain = ResultView::build_export_text(
+            &result,
+            ExportChoice::Csv,
+            true,
+            false,
+            Some("t"),
+            None,
+            DatabaseDriver::MySQL,
+        );
         assert!(!plain.contains("CREATE TABLE"));
     }
 
     #[test]
     fn build_export_text_drops_header_when_headers_disabled() {
         let result = export_fixture();
-        let with_headers =
-            ResultView::build_export_text(&result, ExportChoice::Csv, true, false, None, None);
+        let with_headers = ResultView::build_export_text(
+            &result,
+            ExportChoice::Csv,
+            true,
+            false,
+            None,
+            None,
+            DatabaseDriver::MySQL,
+        );
         assert!(with_headers.starts_with("id,name"));
 
-        let without_headers =
-            ResultView::build_export_text(&result, ExportChoice::Csv, false, false, None, None);
+        let without_headers = ResultView::build_export_text(
+            &result,
+            ExportChoice::Csv,
+            false,
+            false,
+            None,
+            None,
+            DatabaseDriver::MySQL,
+        );
         assert!(!without_headers.starts_with("id,name"));
         assert!(without_headers.starts_with("1,Alice"));
     }
@@ -14390,7 +14495,7 @@ mod tests {
         let columns = vec!["id".to_string(), "name".to_string()];
         assert_eq!(
             build_insert_sql(
-                '`',
+                DatabaseDriver::MySQL,
                 "users",
                 &columns,
                 &[CellValue::Untouched, CellValue::Text("Zed".to_string())],
@@ -14402,7 +14507,7 @@ mod tests {
         // still writes NULL.
         assert_eq!(
             build_insert_sql(
-                '`',
+                DatabaseDriver::MySQL,
                 "users",
                 &columns,
                 &[CellValue::Null, CellValue::Text("Zed".to_string())],
@@ -14413,7 +14518,7 @@ mod tests {
         // Nothing filled in at all still has to be legal SQL, in either dialect.
         assert_eq!(
             build_insert_sql(
-                '`',
+                DatabaseDriver::MySQL,
                 "users",
                 &columns,
                 &[CellValue::Untouched, CellValue::Untouched]
@@ -14422,7 +14527,7 @@ mod tests {
         );
         assert_eq!(
             build_insert_sql(
-                '"',
+                DatabaseDriver::PostgreSQL,
                 "users",
                 &columns,
                 &[CellValue::Untouched, CellValue::Untouched]
@@ -14948,6 +15053,14 @@ mod tests {
         assert_eq!(
             detect_special_result(Some("EXPLAIN SELECT * FROM t"), &mysql_explain_columns),
             SpecialResult::None
+        );
+
+        assert_eq!(
+            detect_special_result(
+                Some("ANALYZE FORMAT=JSON SELECT * FROM t"),
+                &["ANALYZE".to_string()],
+            ),
+            SpecialResult::ExplainPlan
         );
 
         // A tree-shaped EXPLAIN still comes back as a single plan column.

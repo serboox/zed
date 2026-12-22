@@ -1,30 +1,44 @@
 pub mod aerospike_provider;
+pub mod bigquery;
 pub mod cassandra_provider;
 pub mod clickhouse;
 pub mod connection;
+pub mod dialect;
+mod document_rows;
+pub mod dynamodb;
+pub mod elasticsearch;
+mod epoch_time;
+mod http_api;
+pub mod influxdb;
 pub mod interrupt;
 pub mod kubernetes_tunnel;
 pub mod mongo_provider;
+pub mod mssql;
 pub mod mysql;
+pub mod neo4j;
 pub mod postgres;
 pub mod provider;
 pub mod read_only;
 pub mod redis_provider;
+mod rsa_token;
 pub mod runtime;
 pub mod schema;
+pub mod snowflake;
 pub mod sqlite;
 pub mod ssh_tunnel;
+pub mod trino;
 
 pub use connection::{
     ConnectionConfig, ConnectionId, DatabaseDriver, Folder, FolderId, KubernetesRelayCommandKind,
     KubernetesTargetKind, KubernetesTunnelModeKind, MAX_FOLDER_DEPTH, SshAuthMethod, SslMode,
 };
+pub use dialect::{QueryLanguage, RowSelection, TableName};
 pub use kubernetes_tunnel::{
     KubernetesRelayCommand, KubernetesTarget, KubernetesTunnel, KubernetesTunnelMode,
     kubernetes_tunnel_caveat,
 };
 pub use provider::DbProvider;
-pub use runtime::{RuntimeProvider, on_runtime};
+pub use runtime::{ReadOnlyProvider, RuntimeProvider, on_runtime};
 pub use schema::{
     CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, IndexInfo, ProcedureInfo, ProcedureKind,
     QueryResult, TableInfo, TableKind, TriggerInfo, UserInfo,

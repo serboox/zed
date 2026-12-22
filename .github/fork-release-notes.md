@@ -46,9 +46,11 @@ and grammar in prose.
 ### 2. It carries a database client
 
 Connections, a console, a result grid you can edit, schema inspection, entity
-diagrams, schema comparison and data comparison — for MySQL, PostgreSQL,
-SQLite, MongoDB, Cassandra, Redis, Aerospike and ClickHouse, reachable directly
-or through an SSH or Kubernetes tunnel.
+diagrams, schema comparison and data comparison — for MySQL, MariaDB,
+PostgreSQL, CockroachDB, SQL Server, SQLite, ClickHouse, MongoDB, Cassandra,
+Redis, Aerospike, Elasticsearch, OpenSearch, Neo4j, Trino, DynamoDB, InfluxDB,
+Snowflake and BigQuery, reachable directly or through an SSH or Kubernetes
+tunnel.
 
 ```
   upstream                          this build
@@ -60,8 +62,12 @@ or through an SSH or Kubernetes tunnel.
                                                        ├─ SSH tunnel ─────┤
                                                        └─ Kubernetes ─────┤
                                                                           ▼
-                                    MySQL · PostgreSQL · SQLite · MongoDB
-                                    Cassandra · Redis · Aerospike · ClickHouse
+                                    MySQL · MariaDB · PostgreSQL · CockroachDB
+                                    SQL Server · SQLite · ClickHouse · MongoDB
+                                    Cassandra · Redis · Aerospike
+                                    Elasticsearch · OpenSearch · Neo4j
+                                    Trino · DynamoDB · InfluxDB
+                                    Snowflake · BigQuery
 ```
 
 ### 3. It carries an API client
@@ -109,8 +115,10 @@ The git history is a full-page graph with lanes and branches, not a list.
 `zedcli` lists the windows and their projects, the runs of a window with their
 process trees, and the run configurations; starts, stops and restarts several
 at once; runs read-only queries through the Database Explorer's saved
-connections (SQL, MongoDB, Redis, CQL), where a write is refused by the editor
-and, for MySQL, PostgreSQL, SQLite and ClickHouse, by the database as well.
+connections (SQL, MongoDB, Redis, CQL, search requests, Cypher, PartiQL,
+InfluxQL), where a write is refused by the editor and, for MySQL, MariaDB,
+PostgreSQL, CockroachDB, SQLite, ClickHouse, Neo4j and Trino, by the database as
+well.
 It manages the API Client's collections, folders and requests, sends them with
 one-off changes, and prints them as code in the editor's colours. It comes with
 a skill that teaches an agent to use it.

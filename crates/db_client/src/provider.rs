@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 
 use crate::interrupt::{Interrupt, Interrupted};
 use crate::schema::{
@@ -16,6 +17,13 @@ use crate::schema::{
 pub trait RowSink: Send {
     fn write_columns(&mut self, columns: &[String]) -> Result<()>;
     fn write_row(&mut self, row: &[Option<String>]) -> Result<()>;
+
+    /// Waits until the sink can take more rows. A sink that hands its rows on
+    /// to something slower waits here, where it can yield, and not in
+    /// `write_row`, which would block the thread both sides may need.
+    fn ready_for_more(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 #[async_trait]
@@ -56,6 +64,36 @@ pub trait DbProvider: Send + Sync {
     /// query from writing must not run one on a promise that it will not.
     async fn execute_read_only(&self, _database: &str, _query: &str) -> Result<QueryResult> {
         anyhow::bail!("read-only queries are not offered for this kind of database")
+    }
+
+    /// Runs what the console of a connection marked read-only sends. The
+    /// provider refuses a write itself, and where the database has a read-only
+    /// mode, has it refuse one too.
+    ///
+    /// Unlike [`Self::execute_read_only`] it takes what people write, comments
+    /// and backslashes included, and the statement can be stopped with
+    /// [`Self::interrupt`]. A driver without one of its own falls back to that
+    /// method, which refuses by default.
+    async fn execute_guarded(&self, database: &str, sql: &str) -> Result<QueryResult> {
+        self.execute_read_only(database, sql).await
+    }
+
+    /// [`Self::execute_query_streaming`] for a connection marked read-only.
+    ///
+    /// A driver that streams has to say how it does that without writing. Here
+    /// it would get the rows [`Self::execute_guarded`] is capped at.
+    async fn execute_guarded_streaming(
+        &self,
+        database: &str,
+        sql: &str,
+        sink: &mut dyn RowSink,
+    ) -> Result<u64> {
+        let result = self.execute_guarded(database, sql).await?;
+        sink.write_columns(&result.columns)?;
+        for row in &result.rows {
+            sink.write_row(row)?;
+        }
+        Ok(result.rows.len() as u64)
     }
 
     /// Whether this driver can hold a transaction open across statements.
@@ -124,9 +162,8 @@ pub trait DbProvider: Send + Sync {
     /// large for the grid. Returns the number of rows streamed.
     ///
     /// The default falls back to the capped `execute_query`, so drivers
-    /// without a real streaming override (SQLite, ClickHouse, Redis) still
-    /// work correctly, just capped the same as the grid. MySQL and
-    /// PostgreSQL override this with a genuinely unbounded stream.
+    /// without a real streaming override still work, just capped the same as
+    /// the grid.
     async fn execute_query_streaming(
         &self,
         database: &str,

@@ -32,6 +32,12 @@ pub enum Language {
     Sqlite,
     ClickHouse,
     Cql,
+    Trino,
+    PartiQl,
+    /// InfluxQL and the SQL of version 3: which one a server takes is its own to say.
+    InfluxDb,
+    Snowflake,
+    BigQuery,
 }
 
 /// Words a read may start with, per language. Anything else is refused.
@@ -44,6 +50,15 @@ fn starters(language: Language) -> &'static [&'static str] {
             "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS",
         ],
         Language::Cql => &["SELECT", "DESCRIBE", "DESC"],
+        Language::Trino => &[
+            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES",
+        ],
+        Language::PartiQl => &["SELECT"],
+        Language::InfluxDb => &["SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE"],
+        Language::Snowflake => &[
+            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES",
+        ],
+        Language::BigQuery => &["SELECT", "WITH", "EXPLAIN"],
     }
 }
 
@@ -170,6 +185,156 @@ const CLICKHOUSE_REFUSED_WORDS: &[&str] = &[
     "HUDI",
 ];
 
+/// `TABLE(catalog.system.query(query => '...'))` hands its text to another
+/// database as it is, where it may do anything.
+const TRINO_REFUSED_WORDS: &[&str] = &["TABLE"];
+
+/// Functions that do more than read, by name and by how the name begins.
+struct RefusedFunctions {
+    names: &'static [&'static str],
+    prefixes: &'static [&'static str],
+}
+
+/// What a call may still do where the statement itself cannot write.
+///
+/// PostgreSQL, CockroachDB, MySQL, MariaDB, SQLite, ClickHouse and Trino refuse
+/// a write by themselves in the read-only mode the providers use, so for them
+/// this names only what that mode lets pass: signals, locks, files, other
+/// servers, and what a rollback does not undo. For the rest it is the guard.
+fn refused_functions(language: Language) -> RefusedFunctions {
+    let (names, prefixes): (&[&str], &[&str]) = match language {
+        Language::MySql => (
+            &[
+                "GET_LOCK",
+                "RELEASE_LOCK",
+                "RELEASE_ALL_LOCKS",
+                "LOAD_FILE",
+                "NEXTVAL",
+                "SETVAL",
+                "SYS_EXEC",
+                "SYS_EVAL",
+                "SYS_SET",
+            ],
+            &[
+                "ASYNCHRONOUS_CONNECTION_FAILOVER_",
+                "AUDIT_LOG_",
+                "GROUP_REPLICATION_",
+                "KEYRING_KEY_",
+                "SERVICE_GET_",
+                "SERVICE_RELEASE_",
+                "VERSION_TOKENS_",
+            ],
+        ),
+        Language::Postgres => (
+            &[
+                "NEXTVAL",
+                "SETVAL",
+                "SET_CONFIG",
+                "LO_CREAT",
+                "LO_CREATE",
+                "LO_EXPORT",
+                "LO_FROM_BYTEA",
+                "LO_IMPORT",
+                "LO_PUT",
+                "LO_TRUNCATE",
+                "LO_TRUNCATE64",
+                "LO_UNLINK",
+                "LOWRITE",
+                "GIN_CLEAN_PENDING_LIST",
+            ],
+            &[
+                "BRIN_DESUMMARIZE",
+                "BRIN_SUMMARIZE",
+                "DBLINK",
+                "HEAP_FORCE_",
+                "PG_ADVISORY",
+                "PG_BACKUP_",
+                "PG_CANCEL",
+                "PG_CLEAR_",
+                "PG_COPY_",
+                "PG_CREATE",
+                "PG_DROP",
+                "PG_FILE_",
+                "PG_IMPORT",
+                "PG_LOG_",
+                "PG_LOGICAL_EMIT",
+                "PG_LOGICAL_SLOT_GET",
+                "PG_PROMOTE",
+                "PG_RELOAD",
+                "PG_REPLICATION",
+                "PG_RESTORE_",
+                "PG_ROTATE",
+                "PG_START",
+                "PG_STAT_CLEAR",
+                "PG_STAT_RESET",
+                "PG_STAT_STATEMENTS_RESET",
+                "PG_STOP",
+                "PG_SWITCH",
+                "PG_SYNC_",
+                "PG_TERMINATE",
+                "PG_TRY_ADVISORY",
+                "PG_WAL_REPLAY",
+                "PG_WRITE",
+            ],
+        ),
+        Language::Sqlite => (
+            &[
+                "LOAD_EXTENSION",
+                "WRITEFILE",
+                "READFILE",
+                "EDIT",
+                "FTS3_TOKENIZER",
+            ],
+            &[],
+        ),
+        // `generateSerialID` moves a counter that lives in Keeper.
+        Language::ClickHouse => (
+            CLICKHOUSE_REFUSED_FUNCTIONS,
+            &[
+                "AZUREBLOBSTORAGE",
+                "DELTALAKE",
+                "GCS",
+                "HDFS",
+                "HUDI",
+                "ICEBERG",
+                "PAIMON",
+                "S3",
+            ],
+        ),
+        // Each hands its text to another database, whatever the text does there.
+        Language::Trino => (&["QUERY", "RAW_QUERY", "PROCEDURE"], &[]),
+        Language::Snowflake => (&["GETNEXTVAL", "EXECUTE_AI_EVALUATION"], &["SYSTEM$"]),
+        // The service does not promise that what it sends on only reads.
+        Language::BigQuery => (&["EXTERNAL_QUERY"], &[]),
+        Language::Cql | Language::PartiQl | Language::InfluxDb => (&[], &[]),
+    };
+    RefusedFunctions { names, prefixes }
+}
+
+const CLICKHOUSE_REFUSED_FUNCTIONS: &[&str] = &[
+    "ARROWFLIGHT",
+    "EXECUTABLE",
+    "FILE",
+    "FILECLUSTER",
+    "GENERATESERIALID",
+    "INPUT",
+    "JDBC",
+    "MONGODB",
+    "MYSQL",
+    "ODBC",
+    "POSTGRESQL",
+    "REDIS",
+    "REMOTE",
+    "REMOTESECURE",
+    "SQLITE",
+    "URL",
+    "URLCLUSTER",
+    "YTSAURUS",
+];
+
+/// Pipe syntax can end a query with one, as in `FROM t |> EXPORT DATA ...`.
+const BIGQUERY_REFUSED_WORDS: &[&str] = &["EXPORT", "UNDROP", "ASSERT"];
+
 /// Function-name prefixes that act on the server rather than read it.
 const REFUSED_PREFIXES: &[&str] = &[
     "PG_TERMINATE",
@@ -191,6 +356,8 @@ const REFUSED_PREFIXES: &[&str] = &[
     "PG_IMPORT",
     "PG_NOTIFY",
     "DBLINK",
+    // CockroachDB's own functions: some of them stop a node.
+    "CRDB_INTERNAL",
 ];
 
 /// Refuses `text` unless it is provably a single statement that only reads.
@@ -216,9 +383,17 @@ pub fn check_sql(text: &str, language: Language) -> Result<()> {
         refuse!("backslashes are refused in a read-only query");
     }
 
+    if language == Language::BigQuery
+        && ["'''", "\"\"\""]
+            .iter()
+            .any(|mark| statement.contains(mark))
+    {
+        refuse!("triple quotes are refused in a read-only query");
+    }
+
     let backtick_is_a_quote = matches!(
         language,
-        Language::MySql | Language::Sqlite | Language::ClickHouse
+        Language::MySql | Language::Sqlite | Language::ClickHouse | Language::BigQuery
     );
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -233,6 +408,15 @@ pub fn check_sql(text: &str, language: Language) -> Result<()> {
             '$' => refuse!("`$` is refused outside a string in a read-only query"),
             '-' if characters.peek() == Some(&'-') => {
                 refuse!("comments are refused in a read-only query")
+            }
+            // InfluxQL writes a regular expression between slashes, and a quote in
+            // one opens no string.
+            '/' if language == Language::InfluxDb => {
+                refuse!("`/` is refused outside a string in a read-only query")
+            }
+            // Snowflake's `->>` hands a result on to another statement.
+            '>' if language == Language::Snowflake && characters.peek() == Some(&'>') => {
+                refuse!("only one statement can be run at a time")
             }
             '/' if matches!(characters.peek(), Some('*') | Some('/')) => {
                 refuse!("comments are refused in a read-only query")
@@ -263,13 +447,385 @@ pub fn check_sql(text: &str, language: Language) -> Result<()> {
         REFUSED_WORDS.contains(&word.as_str())
             || (language == Language::ClickHouse
                 && CLICKHOUSE_REFUSED_WORDS.contains(&word.as_str()))
+            || (language == Language::Trino && TRINO_REFUSED_WORDS.contains(&word.as_str()))
+            || (language == Language::BigQuery && BIGQUERY_REFUSED_WORDS.contains(&word.as_str()))
             || REFUSED_PREFIXES
                 .iter()
                 .any(|prefix| word.starts_with(prefix))
     }) {
         refuse!("`{refused}` can change data or the server, so it is refused in a read-only query");
     }
+    // Comments and backslashes are gone by here, so every reading is the same.
+    let (tokens, _) = tokens_of(statement, language, Reading::default())?;
+    check_calls(&tokens, language)
+}
+
+/// Refuses `text` unless it is a single statement that starts as a read does
+/// and calls nothing that acts on more than the rows it returns.
+///
+/// For the console of a connection marked read-only, where [`check_sql`] would
+/// refuse too much of what people write: comments, backslashes and columns
+/// named like keywords are fine here. In exchange it leaves refusing a write to
+/// the database, so a provider may rely on it only where the server is in a
+/// read-only mode, or where no statement that starts as a read can write.
+pub fn check_statement(text: &str, language: Language) -> Result<()> {
+    let mut some_reading_is_whole = false;
+    for reading in readings(language) {
+        let (tokens, is_whole) = tokens_of(text, language, *reading)?;
+        check_tokens(&tokens, language)?;
+        some_reading_is_whole |= is_whole;
+    }
+    if !some_reading_is_whole {
+        refuse!("a quote or a comment is left open");
+    }
     Ok(())
+}
+
+/// Whether a backslash escapes the character after it. In MySQL and PostgreSQL
+/// that is a setting of the session (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`,
+/// `standard_conforming_strings`), so the text cannot say it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Reading {
+    escapes_in_strings: bool,
+    escapes_in_double_quotes: bool,
+}
+
+/// Every way the server may read a text. A statement passes only when all of
+/// them are harmless, so it does not matter which one the server takes.
+fn readings(language: Language) -> &'static [Reading] {
+    const PLAIN: Reading = Reading {
+        escapes_in_strings: false,
+        escapes_in_double_quotes: false,
+    };
+    const IN_STRINGS: Reading = Reading {
+        escapes_in_strings: true,
+        escapes_in_double_quotes: false,
+    };
+    const IN_BOTH: Reading = Reading {
+        escapes_in_strings: true,
+        escapes_in_double_quotes: true,
+    };
+    match language {
+        Language::MySql => &[IN_BOTH, IN_STRINGS, PLAIN],
+        Language::Postgres => &[PLAIN, IN_STRINGS],
+        Language::ClickHouse | Language::BigQuery => &[IN_BOTH],
+        Language::Snowflake | Language::InfluxDb => &[IN_STRINGS],
+        Language::Sqlite | Language::Cql | Language::Trino | Language::PartiQl => &[PLAIN],
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    /// A name in quotes. It is no keyword, but it may well be a function.
+    Quoted(String),
+    Text,
+    Symbol(char),
+}
+
+impl Token {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Token::Word(name) | Token::Quoted(name) => Some(name),
+            Token::Text | Token::Symbol(_) => None,
+        }
+    }
+
+    fn is_word(&self, expected: &str) -> bool {
+        matches!(self, Token::Word(word) if word == expected)
+    }
+}
+
+/// The statement in tokens, names in upper case, and whether it ended outside
+/// every quote and comment.
+fn tokens_of(text: &str, language: Language, reading: Reading) -> Result<(Vec<Token>, bool)> {
+    let characters: Vec<char> = text.chars().collect();
+    let at = |index: usize| characters.get(index).copied();
+    let is_in_a_word = |character: char| {
+        character.is_alphanumeric()
+            || character == '_'
+            || (character == '$'
+                && matches!(
+                    language,
+                    Language::MySql | Language::Postgres | Language::ClickHouse
+                ))
+    };
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while let Some(character) = at(index) {
+        if opens_a_line_comment(&characters, index, language) {
+            while let Some(skipped) = at(index).filter(|skipped| *skipped != '\n') {
+                // PostgreSQL ends the comment at such a character, and others do not.
+                if skipped == '\r' && at(index + 1) != Some('\n') {
+                    refuse!(
+                        "a comment with a bare carriage return is refused in a read-only query"
+                    );
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if character == '/' && at(index + 1) == Some('*') {
+            index += 2;
+            if language == Language::MySql
+                && (at(index) == Some('!')
+                    || (at(index) == Some('M') && at(index + 1) == Some('!')))
+            {
+                refuse!("the server runs what is in a `/*!` comment, so it is refused");
+            }
+            loop {
+                match (at(index), at(index + 1)) {
+                    (None, _) => return Ok((tokens, false)),
+                    (Some('*'), Some('/')) => break,
+                    (Some('/'), Some('*')) => {
+                        refuse!("a comment inside a comment is refused in a read-only query")
+                    }
+                    _ => index += 1,
+                }
+            }
+            index += 2;
+            continue;
+        }
+        if character == '$'
+            && let Some(tag) = dollar_quote(&characters, index, language)
+        {
+            let rest = characters.get(index + tag.len()..).unwrap_or_default();
+            let Some(length) = rest
+                .windows(tag.len())
+                .position(|window| window == tag.as_slice())
+            else {
+                return Ok((tokens, false));
+            };
+            index += length + 2 * tag.len();
+            tokens.push(Token::Text);
+            continue;
+        }
+        if is_in_a_word(character) {
+            let start = index;
+            while at(index).is_some_and(is_in_a_word) {
+                index += 1;
+            }
+            let word: String = characters
+                .get(start..index)
+                .unwrap_or_default()
+                .iter()
+                .collect();
+            let word = word.to_uppercase();
+            if at(index) == Some('\'') && word == "E" && language == Language::Postgres {
+                let Some((_, end)) = quoted(&characters, index, '\'', true) else {
+                    return Ok((tokens, false));
+                };
+                index = end;
+                tokens.push(Token::Text);
+                continue;
+            }
+            if word == "U"
+                && at(index) == Some('&')
+                && at(index + 1) == Some('"')
+                && language == Language::Postgres
+            {
+                refuse!(
+                    "a name written with escapes (`U&\"...\"`) is refused in a read-only query"
+                );
+            }
+            tokens.push(Token::Word(word));
+            continue;
+        }
+        let quote = match character {
+            '\'' => Some(('\'', reading.escapes_in_strings)),
+            '"' => Some(('"', reading.escapes_in_double_quotes)),
+            '`' => Some((
+                '`',
+                matches!(language, Language::ClickHouse | Language::BigQuery),
+            )),
+            '[' if language == Language::Sqlite => Some((']', false)),
+            _ => None,
+        };
+        if let Some((closing, backslash_escapes)) = quote {
+            let Some((name, end)) = quoted(&characters, index, closing, backslash_escapes) else {
+                return Ok((tokens, false));
+            };
+            index = end;
+            tokens.push(if character == '\'' {
+                Token::Text
+            } else {
+                Token::Quoted(name.to_uppercase())
+            });
+            continue;
+        }
+        if character.is_control() && !character.is_whitespace() {
+            refuse!("control characters are refused in a read-only query");
+        }
+        if !character.is_whitespace() {
+            tokens.push(Token::Symbol(character));
+        }
+        index += 1;
+    }
+    Ok((tokens, true))
+}
+
+fn opens_a_line_comment(characters: &[char], index: usize, language: Language) -> bool {
+    let next = characters.get(index + 1).copied();
+    match characters.get(index) {
+        // To MySQL `--` is a comment only before a space: `1--1` is two.
+        Some('-') if next == Some('-') => {
+            language != Language::MySql
+                || characters
+                    .get(index + 2)
+                    .is_none_or(|after| after.is_whitespace() || after.is_control())
+        }
+        Some('#') => match language {
+            Language::MySql => true,
+            Language::ClickHouse => matches!(next, Some('!' | ' ')),
+            _ => false,
+        },
+        Some('/') if next == Some('/') => {
+            matches!(language, Language::ClickHouse | Language::Cql)
+        }
+        _ => false,
+    }
+}
+
+/// The `$tag$` that opens a string at `index`, if one does.
+fn dollar_quote(characters: &[char], index: usize, language: Language) -> Option<Vec<char>> {
+    if !matches!(
+        language,
+        Language::Postgres | Language::ClickHouse | Language::Cql
+    ) {
+        return None;
+    }
+    let length = characters
+        .get(index + 1..)?
+        .iter()
+        .position(|character| *character == '$')?;
+    let tag = characters.get(index + 1..index + 1 + length)?;
+    let is_a_tag = tag
+        .iter()
+        .all(|character| character.is_alphanumeric() || *character == '_')
+        && (language != Language::Cql || tag.is_empty())
+        && (language != Language::Postgres
+            || !tag.first().is_some_and(|first| first.is_ascii_digit()));
+    is_a_tag.then(|| {
+        characters
+            .get(index..index + length + 2)
+            .map(<[char]>::to_vec)
+    })?
+}
+
+/// The text of the quote that opens at `start`, and the index after its end.
+fn quoted(
+    characters: &[char],
+    start: usize,
+    closing: char,
+    backslash_escapes: bool,
+) -> Option<(String, usize)> {
+    let mut text = String::new();
+    let mut index = start + 1;
+    loop {
+        let character = *characters.get(index)?;
+        if character == '\\' && backslash_escapes {
+            text.push(*characters.get(index + 1)?);
+            index += 2;
+        } else if character == closing {
+            if characters.get(index + 1) != Some(&closing) {
+                return Some((text, index + 1));
+            }
+            text.push(closing);
+            index += 2;
+        } else {
+            text.push(character);
+            index += 1;
+        }
+    }
+}
+
+fn check_tokens(tokens: &[Token], language: Language) -> Result<()> {
+    let length = tokens
+        .iter()
+        .rposition(|token| *token != Token::Symbol(';'))
+        .map_or(0, |last| last + 1);
+    let tokens = tokens.get(..length).unwrap_or_default();
+    if tokens.contains(&Token::Symbol(';')) {
+        refuse!("only one statement can be run at a time");
+    }
+    let mut start = tokens
+        .iter()
+        .skip_while(|token| **token == Token::Symbol('('));
+    let first = match start.next() {
+        Some(Token::Word(word)) => word.as_str(),
+        Some(_) => refuse!("only reads can be run here, and this does not start one"),
+        None => refuse!("there is no statement to run"),
+    };
+    // `ANALYZE FORMAT=JSON` is MariaDB's `EXPLAIN ANALYZE`; `ANALYZE TABLE` writes.
+    let describes_a_run = language == Language::MySql
+        && first == "ANALYZE"
+        && start.next().is_some_and(|token| token.is_word("FORMAT"));
+    let changes_the_current_database = first == "USE"
+        && matches!(
+            language,
+            Language::MySql | Language::Postgres | Language::Cql
+        );
+    if !starters(language).contains(&first) && !describes_a_run && !changes_the_current_database {
+        refuse!(
+            "only reads can be run here, and `{first}` does not start one (allowed: {})",
+            starters(language).join(", ")
+        );
+    }
+    // A read-only transaction does not keep the server from writing a file.
+    if language == Language::MySql
+        && let Some(target) = ["OUTFILE", "DUMPFILE"]
+            .iter()
+            .find(|target| tokens.iter().any(|token| token.is_word(target)))
+    {
+        refuse!("`{target}` writes a file on the server, so it is refused in a read-only query");
+    }
+    check_calls(tokens, language)
+}
+
+/// Refuses a call that does more than read, whether or not the function's name
+/// is in quotes, and the forms that move a sequence without a call.
+fn check_calls(tokens: &[Token], language: Language) -> Result<()> {
+    let refused = refused_functions(language);
+    for (index, token) in tokens.iter().enumerate() {
+        let before = |distance: usize| {
+            index
+                .checked_sub(distance)
+                .and_then(|position| tokens.get(position))
+        };
+        let Some(name) = token.name() else {
+            continue;
+        };
+        let belongs_to_something = before(1) == Some(&Token::Symbol('.'));
+        if language == Language::Snowflake && name == "NEXTVAL" && belongs_to_something {
+            refuse!("`{name}` moves a sequence, so it is refused in a read-only query");
+        }
+        if moves_a_sequence(tokens.get(index..).unwrap_or_default()) {
+            refuse!("`NEXT VALUE FOR` moves a sequence, so it is refused in a read-only query");
+        }
+        if tokens.get(index + 1) != Some(&Token::Symbol('(')) {
+            continue;
+        }
+        let is_internal_to_cockroach = language == Language::Postgres
+            && belongs_to_something
+            && before(2).and_then(Token::name) == Some("CRDB_INTERNAL");
+        if is_internal_to_cockroach
+            || refused.names.contains(&name)
+            || refused
+                .prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        {
+            refuse!("`{name}` does more than read, so it is refused in a read-only query");
+        }
+    }
+    Ok(())
+}
+
+fn moves_a_sequence(tokens: &[Token]) -> bool {
+    let mut tokens = tokens.iter();
+    ["NEXT", "VALUE", "FOR"]
+        .iter()
+        .all(|word| tokens.next().is_some_and(|token| token.is_word(word)))
 }
 
 fn end_word(word: &mut String, words: &mut Vec<String>) {
@@ -525,6 +1081,114 @@ mod tests {
     }
 
     #[test]
+    fn trino_reads_its_catalogs_and_hands_no_text_to_another_database() {
+        for text in [
+            "SELECT * FROM \"hive\".\"sales\".\"orders\"",
+            "SHOW SCHEMAS FROM tpch",
+            "VALUES 1, 2",
+            "WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+        ] {
+            assert!(reads(text, Language::Trino), "{text}");
+        }
+        for text in [
+            "SELECT * FROM TABLE(pg.\"system\".query(query => 'SELECT f()'))",
+            "SELECT * FROM TABLE(\"pg\".\"system\".\"query\"(query => 'x'))",
+            "CALL system.runtime.kill_query('q')",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "SET SESSION a = 1",
+            "EXECUTE mine",
+            "SELECT 1; DROP TABLE t",
+        ] {
+            assert!(!reads(text, Language::Trino), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_regular_expression_of_influxql_hides_no_statement() {
+        for text in [
+            "SELECT * FROM \"cpu\" WHERE time > now() - 1h LIMIT 5",
+            "SHOW TAG KEYS FROM \"cpu\"",
+        ] {
+            assert!(reads(text, Language::InfluxDb), "{text}");
+        }
+        for text in [
+            "SELECT * FROM a WHERE b =~ /'/; DROP MEASUREMENT a; SELECT * FROM a WHERE b = 'x'",
+            "SELECT * INTO copy FROM cpu",
+            "DELETE FROM cpu",
+            "DROP MEASUREMENT cpu",
+            "KILL QUERY 1",
+        ] {
+            assert!(!reads(text, Language::InfluxDb), "{text}");
+        }
+    }
+
+    #[test]
+    fn partiql_reads_with_select_only() {
+        assert!(reads(
+            "SELECT * FROM \"orders\".\"by_day\" WHERE id = 1",
+            Language::PartiQl
+        ));
+        for text in [
+            "INSERT INTO \"orders\" VALUE {'id': 1}",
+            "UPDATE \"orders\" SET a = 1 WHERE id = 1",
+            "DELETE FROM \"orders\" WHERE id = 1",
+            "EXISTS(SELECT * FROM \"orders\" WHERE id = 1)",
+            "SELECT * FROM `x`",
+        ] {
+            assert!(!reads(text, Language::PartiQl), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_warehouse_reads_one_statement_whose_strings_are_plain() {
+        for text in [
+            "SELECT \"SET\" FROM t WHERE a = 'DROP'",
+            "SHOW TABLES IN SCHEMA a.b",
+            "EXPLAIN USING TEXT SELECT 1",
+            "WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+        ] {
+            assert!(reads(text, Language::Snowflake), "{text}");
+        }
+        for text in [
+            "SELECT 1 ->> UNDROP TABLE t",
+            "SELECT $$'$$; DROP TABLE t; SELECT $$'$$",
+            "SELECT 'a\\'; DROP TABLE t -- '",
+            "SELECT 1 // it's\n; DROP TABLE t",
+            "SELECT SYSTEM$CANCEL_ALL_QUERIES(1)",
+            "SELECT s.NEXTVAL",
+            "CALL p()",
+            "PUT file:///etc/passwd @stage",
+        ] {
+            assert!(!reads(text, Language::Snowflake), "{text}");
+        }
+        for text in [
+            "SELECT `set` FROM `my-project`.`sales`.`orders`",
+            "EXPLAIN SELECT 1",
+            "SELECT \"it's\"",
+        ] {
+            assert!(reads(text, Language::BigQuery), "{text}");
+        }
+        for text in [
+            "SELECT '''a' '''; DROP TABLE t -- '",
+            "SELECT 1 # it's",
+            "SELECT 1 FROM t |> EXPORT DATA OPTIONS (uri = 'gs://b/*')",
+            "SELECT r'\\' , 1",
+            "CREATE TEMP TABLE t AS SELECT 1",
+            "SHOW TABLES",
+        ] {
+            assert!(!reads(text, Language::BigQuery), "{text}");
+        }
+    }
+
+    #[test]
+    fn cockroach_functions_that_act_on_a_node_are_refused() {
+        assert!(!reads(
+            "SELECT crdb_internal.force_panic('x')",
+            Language::Postgres
+        ));
+    }
+
+    #[test]
     fn writes_hidden_where_a_dialect_reads_code_are_refused() {
         for language in ALL {
             for text in [
@@ -582,6 +1246,146 @@ mod tests {
         ));
         assert!(!reads("", Language::MySql));
         assert!(!reads(" ; ", Language::MySql));
+    }
+
+    #[test]
+    fn a_function_with_side_effects_is_refused_however_its_name_is_written() {
+        for (text, language) in [
+            (
+                "SELECT * FROM TABLE(GETNEXTVAL(order_ids))",
+                Language::Snowflake,
+            ),
+            (
+                "SELECT * FROM TABLE(\"GETNEXTVAL\"(order_ids))",
+                Language::Snowflake,
+            ),
+            ("SELECT s.\"NEXTVAL\"", Language::Snowflake),
+            (
+                "SELECT \"SYSTEM$CANCEL_ALL_QUERIES\"(1)",
+                Language::Snowflake,
+            ),
+            ("SELECT \"pg_terminate_backend\"(1)", Language::Postgres),
+            (
+                "SELECT pg_catalog.\"nextval\" ('order_ids')",
+                Language::Postgres,
+            ),
+            ("SELECT `get_lock`('a', 1)", Language::MySql),
+            ("SELECT load_file('/etc/passwd')", Language::MySql),
+            ("SELECT * FROM `url`('https://a')", Language::ClickHouse),
+            ("SELECT generateSerialID('a')", Language::ClickHouse),
+            (
+                "SELECT * FROM EXTERNAL_QUERY('a', 'SELECT f()')",
+                Language::BigQuery,
+            ),
+        ] {
+            assert!(!reads(text, language), "{language:?} let through: {text}");
+        }
+        assert!(
+            reads("SELECT \"nextval\", nextvalue FROM t", Language::Postgres),
+            "a column of that name is no call"
+        );
+    }
+
+    fn console_reads(text: &str, language: Language) -> bool {
+        check_statement(text, language).is_ok()
+    }
+
+    #[test]
+    fn a_read_only_console_takes_what_people_write() {
+        for (text, language) in [
+            ("-- the orders\nSELECT 1; ", Language::MySql),
+            ("# the orders\nSELECT 1", Language::MySql),
+            (
+                "SELECT /*+ NO_MERGE(t) */ * FROM t /* why */",
+                Language::MySql,
+            ),
+            ("SELECT * FROM t WHERE a LIKE '%\\_b%'", Language::MySql),
+            ("SELECT 'it\\'s', \"a\\\"b\", 'C:\\\\'", Language::MySql),
+            (
+                "SELECT comment, start, `set` FROM t FOR UPDATE",
+                Language::MySql,
+            ),
+            ("(SELECT 1) UNION (SELECT 2)", Language::MySql),
+            ("SELECT 1--1", Language::MySql),
+            ("USE shop", Language::MySql),
+            ("ANALYZE FORMAT=JSON SELECT 1", Language::MySql),
+            ("SELECT SLEEP(1), url FROM t", Language::MySql),
+            ("SELECT '\\d+', E'it\\'s' FROM t", Language::Postgres),
+            ("SELECT $$it's; DROP$$, $a$ $$ $a$", Language::Postgres),
+            ("SELECT * FROM t WHERE id = $1", Language::Postgres),
+            ("SELECT a # 1, b[1] FROM t -- '", Language::Postgres),
+            ("EXPLAIN (ANALYZE) SELECT 1", Language::Postgres),
+            ("SELECT * FROM crdb_internal.ranges", Language::Postgres),
+            ("SELECT lo_get(1), pg_backend_pid()", Language::Postgres),
+            ("SELECT [it's] FROM t", Language::Sqlite),
+            ("SELECT file, url FROM t // why", Language::ClickHouse),
+            ("SELECT 'a\\'b' FROM t", Language::ClickHouse),
+            ("SELECT comment FROM t -- why", Language::Cql),
+            ("SELECT '\\' AS a -- why", Language::Trino),
+            ("SELECT * FROM TABLE(sequence(1, 3))", Language::Trino),
+            ("SELECT * FROM \"orders\" -- why", Language::PartiQl),
+        ] {
+            assert!(
+                console_reads(text, language),
+                "{language:?} refused: {text}: {:?}",
+                check_statement(text, language)
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_only_console_hides_no_second_statement_and_no_side_effect() {
+        for (text, language) in [
+            ("", Language::MySql),
+            ("INSERT INTO t VALUES (1)", Language::MySql),
+            ("BEGIN", Language::MySql),
+            ("START TRANSACTION READ WRITE", Language::MySql),
+            ("SET SESSION TRANSACTION READ WRITE", Language::MySql),
+            ("ANALYZE TABLE t", Language::MySql),
+            ("SELECT 1; COMMIT; DROP TABLE t", Language::MySql),
+            ("SELECT 1 /*! ; DROP TABLE t */", Language::MySql),
+            ("SELECT 1 /*M! ; DROP TABLE t */", Language::MySql),
+            // The string ends in a different place in either mode.
+            ("SELECT 'a\\'; DROP TABLE t; -- '", Language::MySql),
+            ("SELECT \"a\\\"; DROP TABLE t; -- \"", Language::MySql),
+            ("SELECT '\\''; DROP TABLE t; -- '", Language::MySql),
+            ("SELECT 1 INTO OUTFILE '/tmp/a'", Language::MySql),
+            ("SELECT NEXT VALUE FOR order_ids", Language::MySql),
+            ("SELECT `nextval`(order_ids)", Language::MySql),
+            ("SELECT GET_LOCK /* why */ ('a', 1)", Language::MySql),
+            ("SELECT 'open", Language::MySql),
+            ("SELECT 'a\\'; DROP TABLE t; -- '", Language::Postgres),
+            ("SELECT E'a\\''; DROP TABLE t; -- '", Language::Postgres),
+            ("SELECT $$'$$; DROP TABLE t; --'", Language::Postgres),
+            ("SELECT 1 --\r; DROP TABLE t", Language::Postgres),
+            ("SELECT /* /* */ 1", Language::Postgres),
+            (
+                "SELECT U&\"pg_terminate\\005fbackend\"(1)",
+                Language::Postgres,
+            ),
+            ("SELECT \"pg_terminate_backend\"(1)", Language::Postgres),
+            ("SELECT crdb_internal.force_panic('a')", Language::Postgres),
+            ("SELECT writefile('/tmp/a', 'b')", Language::Sqlite),
+            ("PRAGMA writable_schema = 1", Language::Sqlite),
+            ("ATTACH '/tmp/a' AS a", Language::Sqlite),
+            ("SELECT * FROM url('https://a')", Language::ClickHouse),
+            ("SELECT * FROM s3Cluster('a', 'b')", Language::ClickHouse),
+            ("DELETE FROM t WHERE a = 1", Language::Cql),
+            (
+                "SELECT * FROM TABLE(pg.system.query(query => 'SELECT f()'))",
+                Language::Trino,
+            ),
+            (
+                "SELECT * FROM TABLE(\"pg\".\"system\".\"query\"(query => 'x'))",
+                Language::Trino,
+            ),
+            ("DELETE FROM \"orders\" WHERE id = 1", Language::PartiQl),
+        ] {
+            assert!(
+                !console_reads(text, language),
+                "{language:?} let through: {text}"
+            );
+        }
     }
 
     #[test]

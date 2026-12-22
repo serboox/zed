@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::MAX_RESULT_ROWS;
-use crate::connection::{ConnectionConfig, SslMode};
+use crate::connection::{ConnectionConfig, DatabaseDriver, SslMode};
 use crate::interrupt::{
     BETWEEN_LOOKS, CONTROL_TIMEOUT, HOW_LONG_TO_LOOK_FOR_THE_STATEMENT, Interrupt, Interrupted,
     StatementTracker, tag_comment,
@@ -21,6 +21,9 @@ use crate::schema::{
 };
 
 pub struct PostgresProvider {
+    /// PostgreSQL itself, or CockroachDB, which speaks its protocol and has
+    /// most of its catalogue but not its process list or its DDL functions.
+    driver: DatabaseDriver,
     pool: PgPool,
     /// Kept so a held transaction can open a physical connection of its own
     /// rather than borrow the pool's -- see [`HeldTransaction`].
@@ -187,7 +190,9 @@ fn search_path_statement(schema: &str) -> String {
 /// when the connection is replaced, and a transaction is held on a connection
 /// that is not the pool's.
 async fn stop_the_statement(
+    driver: DatabaseDriver,
     options: &PgConnectOptions,
+    statements: &StatementTracker,
     tag: &str,
     how: Interrupt,
 ) -> Result<Interrupted> {
@@ -195,7 +200,11 @@ async fn stop_the_statement(
         .await
         .context("Timed out opening a connection to stop the statement")?
         .context("Failed to open a connection to stop the statement")?;
-    let answer = find_and_stop(&mut control, tag, how).await;
+    let answer = if driver == DatabaseDriver::CockroachDb {
+        find_and_stop_in_cockroach(&mut control, statements, tag, how).await
+    } else {
+        find_and_stop(&mut control, statements, tag, how).await
+    };
     match tokio::time::timeout(CONTROL_TIMEOUT, control.close()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -208,6 +217,7 @@ async fn stop_the_statement(
 
 async fn find_and_stop(
     control: &mut PgConnection,
+    statements: &StatementTracker,
     tag: &str,
     how: Interrupt,
 ) -> Result<Interrupted> {
@@ -233,13 +243,7 @@ async fn find_and_stop(
         if !processes.is_empty() {
             for process in processes {
                 let stop = format!("SELECT {function}({process})");
-                tokio::time::timeout(
-                    CONTROL_TIMEOUT,
-                    sqlx::query(AssertSqlSafe(stop.as_str())).execute(&mut *control),
-                )
-                .await
-                .context("Timed out asking the server to stop the statement")?
-                .context("The server refused to stop the statement")?;
+                ask_to_stop(control, statements, tag, how, &stop).await?;
             }
             return Ok(Interrupted::Requested);
         }
@@ -248,6 +252,108 @@ async fn find_and_stop(
         }
         tokio::time::sleep(BETWEEN_LOOKS).await;
     }
+}
+
+/// Asks CockroachDB to stop the statement that carries `tag`. It has no
+/// `pg_stat_activity` and no process numbers: a statement and its session have
+/// ids of their own, and any node can be asked about the whole cluster.
+async fn find_and_stop_in_cockroach(
+    control: &mut PgConnection,
+    statements: &StatementTracker,
+    tag: &str,
+    how: Interrupt,
+) -> Result<Interrupted> {
+    let pattern = format!("%{tag}%");
+    let deadline = Instant::now() + HOW_LONG_TO_LOOK_FOR_THE_STATEMENT;
+    loop {
+        // This search is a running statement too, and the server lists it with
+        // the tag filled in.
+        let running: Vec<(String, String)> = tokio::time::timeout(
+            CONTROL_TIMEOUT,
+            sqlx::query_as(
+                "-- name: FindRunningStatement :many
+             SELECT query_id, session_id
+             FROM [SHOW CLUSTER STATEMENTS]
+             WHERE query LIKE $1 AND session_id <> current_setting('session_id')",
+            )
+            .bind(&pattern)
+            .fetch_all(&mut *control),
+        )
+        .await
+        .context("Timed out listing the statements the server is running")?
+        .context("Failed to list the statements the server is running")?;
+        if !running.is_empty() {
+            for (query, session) in &running {
+                let stop = cockroach_stop_statement(query, session, how);
+                ask_to_stop(control, statements, tag, how, &stop).await?;
+            }
+            return Ok(Interrupted::Requested);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Interrupted::NothingRunning);
+        }
+        tokio::time::sleep(BETWEEN_LOOKS).await;
+    }
+}
+
+/// Sends the request to stop the statement that carries `tag`. CockroachDB ends
+/// a session by closing its socket and saying nothing on it, so only the note
+/// left here tells that from a connection that died.
+async fn ask_to_stop(
+    control: &mut PgConnection,
+    statements: &StatementTracker,
+    tag: &str,
+    how: Interrupt,
+    stop: &str,
+) -> Result<()> {
+    if how == Interrupt::Session {
+        statements.session_is_being_ended(tag);
+    }
+    let answer = tokio::time::timeout(
+        CONTROL_TIMEOUT,
+        sqlx::query(AssertSqlSafe(stop)).execute(&mut *control),
+    )
+    .await
+    .context("Timed out asking the server to stop the statement")?;
+    if answer.is_err() {
+        statements.session_was_kept(tag);
+    }
+    answer.context("The server refused to stop the statement")?;
+    Ok(())
+}
+
+/// `IF EXISTS`, because the statement may end by itself in between.
+fn cockroach_stop_statement(query: &str, session: &str, how: Interrupt) -> String {
+    match how {
+        Interrupt::Statement => format!("CANCEL QUERY IF EXISTS {}", quoted_literal(query)),
+        Interrupt::Session => format!("CANCEL SESSION IF EXISTS {}", quoted_literal(session)),
+    }
+}
+
+/// Puts the tag behind the first word of the statement. CockroachDB lists a
+/// running statement from its first word on and cuts it after a thousand
+/// characters, so a comment in front or at the end is not in the list.
+fn tagged_after_the_first_word(sql: &str, tag: &str) -> Option<String> {
+    let mut start = 0;
+    loop {
+        let rest = sql.get(start..)?;
+        let trimmed = rest.trim_start();
+        start += rest.len() - trimmed.len();
+        if let Some(comment) = trimmed.strip_prefix("/*") {
+            start += 2 + comment.find("*/")? + 2;
+        } else if trimmed.starts_with("--") {
+            start += trimmed.find('\n')? + 1;
+        } else if trimmed.starts_with('(') {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    let word = sql
+        .get(start..)?
+        .find(|character: char| !character.is_alphabetic())?;
+    let (before, after) = sql.split_at_checked(start + word)?;
+    (word > 0).then(|| format!("{before} {}{after}", tag_comment(Some(tag)).trim_end()))
 }
 
 fn prefixed_statement(sql: &str, tag: Option<&str>) -> String {
@@ -405,6 +511,29 @@ async fn stream_rows(
     Ok(row_count)
 }
 
+/// Opens the transaction a statement of a read-only connection runs in, where
+/// the server refuses whatever writes.
+///
+/// Dropped rather than ended by whoever asked for it: sqlx then rolls it back
+/// before the connection is used again, which costs the reader no round trip.
+async fn begin_read_only<'connection>(
+    connection: &'connection mut PgConnection,
+    schema: &str,
+) -> Result<sqlx::Transaction<'connection, sqlx::Postgres>> {
+    let mut transaction = connection
+        .begin_with("BEGIN READ ONLY")
+        .await
+        .context("Failed to open a read-only transaction")?;
+    if !schema.is_empty() {
+        let set_path = search_path_statement(schema).replacen("SET ", "SET LOCAL ", 1);
+        sqlx::raw_sql(AssertSqlSafe(set_path.as_str()))
+            .execute(&mut *transaction)
+            .await
+            .context("Failed to set search_path")?;
+    }
+    Ok(transaction)
+}
+
 async fn run_on_pool(
     pool: &PgPool,
     schema: &str,
@@ -450,6 +579,11 @@ pub(crate) fn postgres_connect_options(config: &ConnectionConfig) -> PgConnectOp
         .password(&config.password)
         .database(config.database.as_deref().unwrap_or("postgres"))
         .ssl_mode(postgres_ssl_mode(config.ssl_mode));
+    if config.driver == DatabaseDriver::CockroachDb {
+        // Said here because the comment that says it to PostgreSQL is dropped by
+        // CockroachDB, like everything in front of a statement.
+        opts = opts.application_name(crate::DEFAULT_APPLICATION_NAME);
+    }
     if let Some(ca_path) = &config.ssl_ca_path {
         opts = opts.ssl_root_cert(ca_path);
     }
@@ -537,6 +671,52 @@ fn render_table_ddl(
     ddl
 }
 
+/// Without `TABLE`, so that the same statement prints a view and a sequence.
+fn cockroach_ddl_query(schema: &str, table: &str) -> String {
+    format!(
+        "-- name: GetTableDDL :one
+             SELECT create_statement FROM [SHOW CREATE {}.{}]",
+        quoted(schema),
+        quoted(table)
+    )
+}
+
+/// Gathers `(index, column, non-unique)` rows, which come index by index and in
+/// the order of the columns.
+fn indexes_from_their_columns(rows: Vec<(String, String, String)>) -> Vec<IndexInfo> {
+    let mut indexes: Vec<IndexInfo> = Vec::new();
+    for (name, column, non_unique) in rows {
+        match indexes.last_mut() {
+            Some(index) if index.name == name => index.columns.push(column),
+            _ => indexes.push(IndexInfo {
+                name,
+                columns: vec![column],
+                unique: non_unique == "NO",
+                index_type: String::new(),
+            }),
+        }
+    }
+    indexes
+}
+
+/// Reads `BEFORE INSERT OR UPDATE` out of a `CREATE TRIGGER` statement.
+fn trigger_timing_and_event(definition: &str) -> (String, String) {
+    let upper = definition.to_ascii_uppercase();
+    let found = ["INSTEAD OF", "BEFORE", "AFTER"]
+        .into_iter()
+        .filter_map(|timing| Some((upper.find(&format!(" {timing} "))?, timing)))
+        .min();
+    let Some((position, timing)) = found else {
+        return (String::new(), String::new());
+    };
+    let event = upper
+        .get(position + timing.len() + 2..)
+        .and_then(|rest| rest.split_once(" ON "))
+        .map(|(event, _)| event.trim().to_string())
+        .unwrap_or_default();
+    (timing.to_string(), event)
+}
+
 impl PostgresProvider {
     /// The schema and table as the catalogue actually spells them, or nothing if
     /// it holds no such table.
@@ -585,6 +765,7 @@ impl PostgresProvider {
             .await
             .context("Failed to connect to PostgreSQL")?;
         Ok(Self {
+            driver: config.driver,
             pool,
             connect_options: opts,
             transaction_idle_limit: config.transaction_idle_limit(),
@@ -705,6 +886,109 @@ impl PostgresProvider {
         }
     }
 
+    /// Waits its turn for the console, and refuses to go around a transaction
+    /// that may write.
+    async fn nothing_held(&self) -> Result<smol::lock::MutexGuard<'_, Option<HeldTransaction>>> {
+        let held = self.held_transaction.lock().await;
+        anyhow::ensure!(
+            held.is_none(),
+            "a transaction is open on this connection, so it cannot be read from as read-only"
+        );
+        Ok(held)
+    }
+
+    fn is_cockroach(&self) -> bool {
+        self.driver == DatabaseDriver::CockroachDb
+    }
+
+    /// The statement as it is sent, with the tag where the server will show it.
+    fn tagged_statement(&self, sql: &str, tag: &str) -> String {
+        self.is_cockroach()
+            .then(|| tagged_after_the_first_word(sql, tag))
+            .flatten()
+            .unwrap_or_else(|| prefixed_statement(sql, Some(tag)))
+    }
+
+    /// The object as CockroachDB prints it. PostgreSQL's functions that print a
+    /// column or an index leave out what only CockroachDB has: column families,
+    /// hash-sharded indexes, locality.
+    async fn cockroach_ddl(&self, schema: &str, table: &str) -> Result<String> {
+        let sql = cockroach_ddl_query(schema, table);
+        let ddl: String = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+            .fetch_one(&self.pool)
+            .await
+            .context("Failed to read the definition of the table")?;
+        Ok(if ddl.trim_end().ends_with(';') {
+            ddl
+        } else {
+            format!("{ddl};\n")
+        })
+    }
+
+    async fn cockroach_indexes(&self, schema: &str, table: &str) -> Result<Vec<IndexInfo>> {
+        let rows = sqlx::query_as::<_, (String, String, String)>(
+            "-- name: ListIndexes :many
+             SELECT index_name, column_name, non_unique
+             FROM information_schema.statistics
+             WHERE table_schema = $1 AND table_name = $2
+               AND storing = 'NO' AND implicit = 'NO'
+             ORDER BY index_name, seq_in_index",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .context("Failed to list indexes")?;
+        Ok(indexes_from_their_columns(rows))
+    }
+
+    /// The triggers of a table, which CockroachDB has since 24.3 and leaves out
+    /// of `pg_trigger`.
+    async fn cockroach_triggers(&self, schema: &str, table: &str) -> Result<Vec<TriggerInfo>> {
+        const SYNTAX_ERROR: &str = "42601";
+        let name = format!("{}.{}", quoted(schema), quoted(table));
+        let list = format!(
+            "-- name: ListTriggers :many
+             SELECT trigger_name FROM [SHOW TRIGGERS FROM {name}] ORDER BY trigger_name"
+        );
+        let names: Vec<String> = match sqlx::query_scalar(AssertSqlSafe(list.as_str()))
+            .fetch_all(&self.pool)
+            .await
+        {
+            Ok(names) => names,
+            Err(error)
+                if error
+                    .as_database_error()
+                    .and_then(|error| error.code())
+                    .is_some_and(|code| code == SYNTAX_ERROR) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error).context("Failed to list triggers"),
+        };
+        let mut triggers = Vec::with_capacity(names.len());
+        for trigger in names {
+            let show = format!(
+                "-- name: GetTriggerDDL :one
+             SELECT create_statement FROM [SHOW CREATE TRIGGER {} ON {name}]",
+                quoted(&trigger)
+            );
+            let definition: String = sqlx::query_scalar(AssertSqlSafe(show.as_str()))
+                .fetch_one(&self.pool)
+                .await
+                .context("Failed to read the definition of a trigger")?;
+            let (timing, event) = trigger_timing_and_event(&definition);
+            triggers.push(TriggerInfo {
+                name: trigger,
+                event,
+                timing,
+                table_name: table.to_string(),
+                definition: Some(definition),
+            });
+        }
+        Ok(triggers)
+    }
+
     // A poisoned lock here means a panic happened while a timestamp was being
     // written; the timestamp itself cannot be left half-written, so the value
     // is taken back rather than propagated as an error nobody could act on.
@@ -763,8 +1047,12 @@ impl DbProvider for PostgresProvider {
         .fetch_all(&self.pool)
         .await
         .context("Failed to list schemas")?;
+        const COCKROACH_SYSTEM_SCHEMAS: &[&str] = &["crdb_internal", "pg_extension"];
         Ok(rows
             .into_iter()
+            .filter(|(name,)| {
+                !(self.is_cockroach() && COCKROACH_SYSTEM_SCHEMAS.contains(&name.as_str()))
+            })
             .map(|(name,)| DatabaseInfo { name })
             .collect())
     }
@@ -841,6 +1129,9 @@ impl DbProvider for PostgresProvider {
         let Some((schema, table)) = self.stored_table_name(schema, table).await? else {
             anyhow::bail!("there is no table \"{schema}\".\"{table}\" in this database");
         };
+        if self.is_cockroach() {
+            return self.cockroach_ddl(&schema, &table).await;
+        }
 
         let columns = sqlx::query_as::<_, (String, String, bool, Option<String>, Option<String>)>(
             "-- name: GetTableColumnsForDDL :many
@@ -938,15 +1229,23 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn get_database_ddl(&self, database: &str) -> Result<String> {
-        let owner = sqlx::query_as::<_, (Option<String>,)>(
+        // CockroachDB's `schemata` has no `schema_owner`.
+        let query = if self.is_cockroach() {
+            "-- name: GetSchemaOwner :one
+             SELECT owner.rolname
+             FROM pg_catalog.pg_namespace space
+             JOIN pg_catalog.pg_roles owner ON owner.oid = space.nspowner
+             WHERE space.nspname = $1"
+        } else {
             "-- name: GetSchemaOwner :one
              SELECT schema_owner FROM information_schema.schemata
-             WHERE schema_name = $1",
-        )
-        .bind(database)
-        .fetch_optional(&self.pool)
-        .await
-        .context("Failed to query schema metadata")?;
+             WHERE schema_name = $1"
+        };
+        let owner = sqlx::query_as::<_, (Option<String>,)>(query)
+            .bind(database)
+            .fetch_optional(&self.pool)
+            .await
+            .context("Failed to query schema metadata")?;
 
         let escaped = database.replace('"', "\"\"");
         match owner {
@@ -967,7 +1266,14 @@ impl DbProvider for PostgresProvider {
         let Some(running) = self.statements.cancel() else {
             return Ok(Interrupted::NothingRunning);
         };
-        stop_the_statement(&self.connect_options, &running.tag, how).await
+        stop_the_statement(
+            self.driver,
+            &self.connect_options,
+            &self.statements,
+            &running.tag,
+            how,
+        )
+        .await
     }
 
     fn holds_transactions(&self) -> bool {
@@ -1058,7 +1364,7 @@ impl DbProvider for PostgresProvider {
         let mut held = self.held_transaction.lock().await;
         let running = self.statements.start(arrival)?;
         let effect = transaction_effect(sql);
-        let prefixed = prefixed_statement(sql, Some(running.tag()));
+        let prefixed = self.tagged_statement(sql, running.tag());
 
         let Some(mut transaction) = held.take() else {
             if effect == TransactionEffect::Opens {
@@ -1069,7 +1375,9 @@ impl DbProvider for PostgresProvider {
                 *held = Some(transaction);
                 return Ok(affected_result(0, Instant::now()));
             }
-            return run_on_pool(&self.pool, schema, sql, prefixed.as_str()).await;
+            return run_on_pool(&self.pool, schema, sql, prefixed.as_str())
+                .await
+                .map_err(|error| running.explained(error));
         };
 
         let outcome = Self::run_held(&mut transaction, schema, sql, prefixed.as_str()).await;
@@ -1088,7 +1396,7 @@ impl DbProvider for PostgresProvider {
                     Some(transaction) => *held = Some(transaction),
                     None => self.record_transaction_opened_at(None),
                 }
-                Err(error)
+                Err(running.explained(error))
             }
         }
     }
@@ -1129,6 +1437,51 @@ impl DbProvider for PostgresProvider {
         answer
     }
 
+    async fn execute_guarded(&self, schema: &str, sql: &str) -> Result<QueryResult> {
+        crate::read_only::check_statement(sql, crate::read_only::Language::Postgres)?;
+        let arrival = self.statements.arrive();
+        let _held = self.nothing_held().await?;
+        let running = self.statements.start(arrival)?;
+        let prefixed = self.tagged_statement(sql, running.tag());
+        let answer = async {
+            let mut connection = self
+                .pool
+                .acquire()
+                .await
+                .context("Failed to take a connection for the query")?;
+            let mut transaction = begin_read_only(&mut connection, schema).await?;
+            let start = Instant::now();
+            let (columns, rows) = collect_rows(&mut transaction, prefixed.as_str()).await?;
+            anyhow::Ok(rows_result(columns, rows, start))
+        }
+        .await;
+        answer.map_err(|error| running.explained(error))
+    }
+
+    async fn execute_guarded_streaming(
+        &self,
+        schema: &str,
+        sql: &str,
+        sink: &mut dyn crate::provider::RowSink,
+    ) -> Result<u64> {
+        crate::read_only::check_statement(sql, crate::read_only::Language::Postgres)?;
+        let arrival = self.statements.arrive();
+        let _held = self.nothing_held().await?;
+        let running = self.statements.start(arrival)?;
+        let prefixed = self.tagged_statement(sql, running.tag());
+        let answer = async {
+            let mut connection = self
+                .pool
+                .acquire()
+                .await
+                .context("Failed to take a connection for the export")?;
+            let mut transaction = begin_read_only(&mut connection, schema).await?;
+            stream_rows(&mut transaction, prefixed.as_str(), sink).await
+        }
+        .await;
+        answer.map_err(|error| running.explained(error))
+    }
+
     async fn execute_query_streaming(
         &self,
         schema: &str,
@@ -1142,7 +1495,7 @@ impl DbProvider for PostgresProvider {
         let mut held = self.held_transaction.lock().await;
         let running = self.statements.start(arrival)?;
         let effect = transaction_effect(sql);
-        let prefixed = prefixed_statement(sql, Some(running.tag()));
+        let prefixed = self.tagged_statement(sql, running.tag());
 
         let Some(mut transaction) = held.take() else {
             if effect == TransactionEffect::Opens {
@@ -1170,7 +1523,9 @@ impl DbProvider for PostgresProvider {
                 .acquire()
                 .await
                 .context("Failed to take a connection for the export")?;
-            return stream_rows(&mut connection, prefixed.as_str(), sink).await;
+            return stream_rows(&mut connection, prefixed.as_str(), sink)
+                .await
+                .map_err(|error| running.explained(error));
         };
 
         let outcome = async {
@@ -1198,12 +1553,15 @@ impl DbProvider for PostgresProvider {
                     Some(transaction) => *held = Some(transaction),
                     None => self.record_transaction_opened_at(None),
                 }
-                Err(error)
+                Err(running.explained(error))
             }
         }
     }
 
     async fn list_indexes(&self, database: &str, table: &str) -> Result<Vec<IndexInfo>> {
+        if self.is_cockroach() {
+            return self.cockroach_indexes(database, table).await;
+        }
         let rows = sqlx::query_as::<_, (String, String, bool, String)>(
             "-- name: ListIndexes :many
              SELECT i.relname, ARRAY_TO_STRING(ARRAY_AGG(a.attname ORDER BY x.ord), ','), ix.indisunique, am.amname
@@ -1324,6 +1682,9 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn list_triggers(&self, database: &str, table: &str) -> Result<Vec<TriggerInfo>> {
+        if self.is_cockroach() {
+            return self.cockroach_triggers(database, table).await;
+        }
         let rows = sqlx::query_as::<_, (String, String, String, String, String)>(
             "-- name: ListTriggers :many
              SELECT t.tgname,
@@ -1442,6 +1803,91 @@ fn rename_table_sql(database: &str, old_name: &str, new_name: &str) -> String {
         old_name.replace('"', "\"\""),
         new_name.replace('"', "\"\""),
     )
+}
+
+#[cfg(test)]
+mod cockroach_tests {
+    use super::*;
+
+    #[test]
+    fn the_tag_goes_where_cockroach_shows_it() {
+        for (sql, expected) in [
+            ("SELECT 1", "SELECT /* t-1 */ 1"),
+            ("SELECT*FROM t", "SELECT /* t-1 */*FROM t"),
+            (
+                "-- note\n /* more */ (SELECT 1)",
+                "-- note\n /* more */ (SELECT /* t-1 */ 1)",
+            ),
+            (
+                "WITH x AS (SELECT 1) SELECT * FROM x",
+                "WITH /* t-1 */ x AS (SELECT 1) SELECT * FROM x",
+            ),
+        ] {
+            assert_eq!(
+                tagged_after_the_first_word(sql, "t-1").as_deref(),
+                Some(expected)
+            );
+        }
+        for sql in ["", "COMMIT", "/* open", "-- only a note", "\"x\""] {
+            assert_eq!(tagged_after_the_first_word(sql, "t-1"), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_statement_is_stopped_by_its_own_id_and_a_session_by_its_own() {
+        assert_eq!(
+            cockroach_stop_statement("17a", "18b", Interrupt::Statement),
+            "CANCEL QUERY IF EXISTS '17a'"
+        );
+        assert_eq!(
+            cockroach_stop_statement("17a", "18b", Interrupt::Session),
+            "CANCEL SESSION IF EXISTS '18b'"
+        );
+    }
+
+    #[test]
+    fn the_definition_is_asked_for_by_a_quoted_name() {
+        assert_eq!(
+            cockroach_ddl_query("public", "we\"ird"),
+            "-- name: GetTableDDL :one
+             SELECT create_statement FROM [SHOW CREATE \"public\".\"we\"\"ird\"]"
+        );
+    }
+
+    #[test]
+    fn index_columns_are_gathered_in_their_order() {
+        let row = |index: &str, column: &str, non_unique: &str| {
+            (
+                index.to_string(),
+                column.to_string(),
+                non_unique.to_string(),
+            )
+        };
+        let indexes = indexes_from_their_columns(vec![
+            row("by_name", "last", "YES"),
+            row("by_name", "first", "YES"),
+            row("users_pkey", "id", "NO"),
+        ]);
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0].columns, ["last", "first"]);
+        assert!(!indexes[0].unique);
+        assert_eq!(indexes[1].columns, ["id"]);
+        assert!(indexes[1].unique);
+    }
+
+    #[test]
+    fn a_trigger_says_when_it_fires() {
+        assert_eq!(
+            trigger_timing_and_event(
+                "CREATE TRIGGER log BEFORE INSERT OR UPDATE ON shop.public.users FOR EACH ROW EXECUTE FUNCTION f()"
+            ),
+            ("BEFORE".to_string(), "INSERT OR UPDATE".to_string())
+        );
+        assert_eq!(
+            trigger_timing_and_event("CREATE TRIGGER log"),
+            (String::new(), String::new())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1776,7 +2222,10 @@ mod integration_tests {
 
     fn test_config_from_env() -> Option<ConnectionConfig> {
         let url = std::env::var("POSTGRES_TEST_URL").ok()?;
-        let url = url.strip_prefix("postgres://")?;
+        let (driver, url) = match url.strip_prefix("cockroachdb://") {
+            Some(url) => (DatabaseDriver::CockroachDb, url),
+            None => (DatabaseDriver::PostgreSQL, url.strip_prefix("postgres://")?),
+        };
         let (userinfo, hostpart) = url.split_once('@')?;
         let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
         let (hostport, database) = hostpart.split_once('/').unwrap_or((hostpart, ""));
@@ -1786,7 +2235,7 @@ mod integration_tests {
         Some(ConnectionConfig {
             id: Uuid::new_v4(),
             label: "test".to_string(),
-            driver: DatabaseDriver::PostgreSQL,
+            driver,
             host: host.to_string(),
             port,
             username: username.to_string(),
@@ -1839,6 +2288,10 @@ mod integration_tests {
     async fn test_cells_read_the_way_the_psql_client_prints_them() {
         let config = test_config_from_env()
             .expect("POSTGRES_TEST_URL env var required for integration tests");
+        // It has neither `money` nor PostgreSQL's spelling of an interval.
+        if config.driver == DatabaseDriver::CockroachDb {
+            return;
+        }
         let provider = PostgresProvider::connect(&config)
             .await
             .expect("Failed to connect");
@@ -2028,6 +2481,11 @@ mod integration_tests {
                 .await
                 .expect("a table spelled in another case is still that table");
 
+            // CockroachDB writes the statement itself, in its own spelling.
+            if provider.is_cockroach() {
+                assert!(ddl.contains("amount DECIMAL(32,9)"), "{ddl}");
+                return;
+            }
             assert!(
                 ddl.contains("\"amount\" numeric(32,9)"),
                 "the type has to keep the precision it was declared with: {ddl}"
@@ -2688,6 +3146,86 @@ mod integration_tests {
         )
     }
 
+    #[derive(Default)]
+    struct CountedRows(usize);
+
+    impl crate::provider::RowSink for CountedRows {
+        fn write_columns(&mut self, _columns: &[String]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn write_row(&mut self, _row: &[Option<String>]) -> anyhow::Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn a_read_only_connection_reads_and_the_server_refuses_the_rest() {
+        let provider = connected().await;
+        for statement in [
+            "DROP TABLE IF EXISTS zed_guarded_probe",
+            "DROP FUNCTION IF EXISTS zed_guarded_write",
+            "CREATE TABLE zed_guarded_probe (a bigint)",
+            "CREATE FUNCTION zed_guarded_write() RETURNS bigint LANGUAGE SQL VOLATILE AS \
+             'INSERT INTO zed_guarded_probe VALUES (1) RETURNING a'",
+        ] {
+            provider
+                .execute_query("public", statement)
+                .await
+                .expect("prepare");
+        }
+
+        let rows = provider
+            .execute_guarded(
+                "public",
+                "-- a note\nSELECT 'a\\b' AS a, COUNT(*) FROM zed_guarded_probe",
+            )
+            .await
+            .expect("a read runs");
+        assert_eq!(
+            rows.rows,
+            vec![vec![Some("a\\b".to_string()), Some("0".to_string())]]
+        );
+        let mut sink = CountedRows::default();
+        let streamed = provider
+            .execute_guarded_streaming("public", "SELECT generate_series(1, 1200)", &mut sink)
+            .await
+            .expect("an export runs");
+        assert_eq!((streamed, sink.0), (1200, 1200), "no grid cap");
+
+        // The text of this one is a read, so only the server can refuse it.
+        provider
+            .execute_guarded("public", "SELECT zed_guarded_write()")
+            .await
+            .expect_err("a function that writes is refused by the server");
+        let mut sink = CountedRows::default();
+        provider
+            .execute_guarded_streaming("public", "SELECT zed_guarded_write()", &mut sink)
+            .await
+            .expect_err("in an export as well");
+
+        // The read-only transaction must not outlive the statement.
+        provider
+            .execute_query("public", "INSERT INTO zed_guarded_probe VALUES (2)")
+            .await
+            .expect("the connection itself still writes");
+        let rows = provider
+            .execute_query("public", "SELECT a FROM zed_guarded_probe")
+            .await
+            .expect("read");
+        assert_eq!(rows.rows, vec![vec![Some("2".to_string())]]);
+        for statement in [
+            "DROP FUNCTION zed_guarded_write",
+            "DROP TABLE zed_guarded_probe",
+        ] {
+            provider
+                .execute_query("public", statement)
+                .await
+                .expect("clean up");
+        }
+    }
+
     fn run_in_the_background(
         provider: &std::sync::Arc<PostgresProvider>,
         sql: &str,
@@ -2759,7 +3297,7 @@ mod integration_tests {
             .expect("staged");
         let running = run_in_the_background(
             &provider,
-            &format!("INSERT INTO zed_cancel_probe SELECT COUNT(*) FROM ({A_LONG_QUERY}) x"),
+            &format!("INSERT INTO zed_cancel_probe SELECT COUNT(x) FROM ({A_LONG_QUERY}) x"),
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
         provider
@@ -2857,7 +3395,7 @@ mod integration_tests {
         let running = run_in_the_background(
             &provider,
             &format!(
-                "INSERT INTO zed_cancel_session_probe SELECT COUNT(*) FROM ({A_LONG_QUERY}) x"
+                "INSERT INTO zed_cancel_session_probe SELECT COUNT(x) FROM ({A_LONG_QUERY}) x"
             ),
         );
         tokio::time::sleep(Duration::from_millis(500)).await;

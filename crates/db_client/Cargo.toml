@@ -15,9 +15,17 @@ doctest = false
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+aws-config.workspace = true
+aws-sdk-dynamodb.workspace = true
+aws_http_client.workspace = true
+base64.workspace = true
+flate2 = "1.1.8"
 futures.workspace = true
+getrandom = { version = "0.4", features = ["sys_rng"] }
 log.workspace = true
 reqwest.workspace = true
+reqwest_client.workspace = true
+rsa = { workspace = true, features = ["pkcs1v15"] }
 serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true
@@ -29,10 +37,14 @@ aerospike = { version = "3.0.0-alpha.1", default-features = false, features = [
 ] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring", "mysql", "postgres", "sqlite-bundled", "json", "time"] }
 mongodb = "3.7"
+# Only for its features: it is `rsa` that reads the keys, through this same crate.
+pkcs8 = { version = "0.11", default-features = false, features = ["3des", "encryption", "pem", "std"] }
 scylla = "1.7"
 tempfile.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tiberius.workspace = true
+tokio = { version = "1", features = ["net", "rt-multi-thread", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "test-util"] }
 libc.workspace = true

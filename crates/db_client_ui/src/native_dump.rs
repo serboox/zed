@@ -98,13 +98,6 @@ const DUMP_OPTIONS: &[DumpOption] = &[
     },
 ];
 
-fn default_executable(driver: DatabaseDriver) -> &'static str {
-    match driver {
-        DatabaseDriver::PostgreSQL => "pg_dump",
-        _ => "mysqldump",
-    }
-}
-
 /// A fully specified dump, built when the user presses Run. The output path may
 /// still contain `{timestamp}`/`{data_source}`/`{database}` patterns; the caller
 /// resolves them with `apply_substitutions` before spawning. The password is
@@ -424,7 +417,7 @@ impl NativeDumpDialog {
     ) -> Self {
         let executable_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_text(default_executable(driver), window, cx);
+            editor.set_text(driver.native_dump_tool().unwrap_or_default(), window, cx);
             editor
         });
         let output_editor = cx.new(|cx| {
@@ -528,7 +521,10 @@ impl Focusable for NativeDumpDialog {
 
 impl Render for NativeDumpDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = format!("Export with {}…", default_executable(self.driver));
+        let title = format!(
+            "Export with {}…",
+            self.driver.native_dump_tool().unwrap_or_default()
+        );
         let preview = self.command_preview(cx);
 
         let options = DUMP_OPTIONS

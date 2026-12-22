@@ -56,8 +56,32 @@ fn clean_node_text(line: &str) -> String {
 
 /// Builds a plan forest from EXPLAIN text by leading-indentation depth. A line
 /// indented more than the line above becomes its child; equal or less indent
-/// closes back up to the matching ancestor.
+/// closes back up to the matching ancestor. MariaDB's JSON, SQL Server's XML,
+/// CockroachDB's bullets, Trino's branches and Snowflake's numbers are not indented
+/// that way and are read by their own rules.
 pub fn parse_plan_tree(text: &str) -> Vec<PlanNode> {
+    if text.trim_start().starts_with('{')
+        && let Ok(serde_json::Value::Object(plan)) = serde_json::from_str(text)
+    {
+        return json_plan_nodes(&plan);
+    }
+    let indented;
+    let text = if text.trim_start().starts_with("<ShowPlanXML") {
+        indented = indent_showplan(text);
+        indented.as_str()
+    } else if text.lines().any(|line| bullet_position(line).is_some()) {
+        indented = join_bullet_details(text);
+        indented.as_str()
+    } else if text.lines().any(|line| branch_position(line).is_some()) {
+        indented = join_branch_details(text);
+        indented.as_str()
+    } else if text.lines().any(|line| numbered_operation(line).is_some()) {
+        indented = indent_numbered_operations(text);
+        indented.as_str()
+    } else {
+        text
+    };
+
     let mut arena: Vec<RawNode> = Vec::new();
     let mut roots: Vec<usize> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -98,6 +122,289 @@ pub fn parse_plan_tree(text: &str) -> Vec<PlanNode> {
         .collect()
 }
 
+/// One node per object of a JSON plan, with the object's plain values written
+/// after its name the way the text plans write them, `rows=10` included, so the
+/// cost colours and the flame graph read them too.
+fn json_plan_nodes(object: &serde_json::Map<String, serde_json::Value>) -> Vec<PlanNode> {
+    let mut nodes = Vec::new();
+    for (name, value) in object {
+        match value {
+            serde_json::Value::Object(inner) => nodes.push(json_plan_node(name, inner)),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    match item {
+                        serde_json::Value::Object(inner) => {
+                            // A list wraps each table in an object that only
+                            // names it, and that name says more than the list's.
+                            if inner.values().all(serde_json::Value::is_object) {
+                                nodes.extend(json_plan_nodes(inner));
+                            } else {
+                                nodes.push(json_plan_node(name, inner));
+                            }
+                        }
+                        _ => nodes.push(PlanNode {
+                            text: format!("{name}={}", json_plan_value(item)),
+                            children: Vec::new(),
+                        }),
+                    }
+                }
+            }
+            _ => nodes.push(PlanNode {
+                text: format!("{name}={}", json_plan_value(value)),
+                children: Vec::new(),
+            }),
+        }
+    }
+    nodes
+}
+
+fn json_plan_node(name: &str, object: &serde_json::Map<String, serde_json::Value>) -> PlanNode {
+    let is_detail = |value: &serde_json::Value| match value {
+        serde_json::Value::Object(_) => false,
+        serde_json::Value::Array(items) => {
+            !items.iter().any(|item| item.is_object() || item.is_array())
+        }
+        _ => true,
+    };
+    let mut text = name.to_string();
+    let mut nested = serde_json::Map::new();
+    for (key, value) in object {
+        if is_detail(value) {
+            text.push_str(&format!(" {key}={}", json_plan_value(value)));
+        } else {
+            nested.insert(key.clone(), value.clone());
+        }
+    }
+    PlanNode {
+        text,
+        children: json_plan_nodes(&nested),
+    }
+}
+
+fn json_plan_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(json_plan_value).collect();
+            format!("[{}]", items.join(", "))
+        }
+        _ => value.to_string(),
+    }
+}
+
+/// One indented line per operator of a SQL Server plan. Only the operators and
+/// the tables they read are taken out of the XML, which is why it is scanned
+/// for those two tags and not parsed.
+fn indent_showplan(xml: &str) -> String {
+    struct Operator {
+        depth: usize,
+        name: String,
+        object: Option<String>,
+        metrics: String,
+    }
+    let mut operators: Vec<Operator> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut rest = xml;
+    while let Some((_, after)) = rest.split_once('<') {
+        let Some(end) = xml_tag_end(after) else {
+            break;
+        };
+        let (tag, after) = after.split_at(end);
+        rest = after;
+        if tag == "/RelOp" {
+            open.pop();
+        } else if tag.starts_with("RelOp ") {
+            let mut name = xml_attribute(tag, "PhysicalOp").unwrap_or_default();
+            if let Some(logical) = xml_attribute(tag, "LogicalOp")
+                && logical != name
+            {
+                name.push_str(&format!(" ({logical})"));
+            }
+            let mut metrics = String::new();
+            for (label, attribute) in [
+                ("rows", "EstimateRows"),
+                ("cost", "EstimatedTotalSubtreeCost"),
+            ] {
+                // Large numbers come as `1.5e+006`, which is written out here.
+                if let Some(value) = xml_attribute(tag, attribute)
+                    && let Ok(value) = value.parse::<f64>()
+                {
+                    metrics.push_str(&format!(" {label}={value}"));
+                }
+            }
+            operators.push(Operator {
+                depth: open.len(),
+                name,
+                object: None,
+                metrics,
+            });
+            if !tag.ends_with('/') {
+                open.push(operators.len() - 1);
+            }
+        } else if tag.starts_with("Object ")
+            && let Some(operator) = open.last().and_then(|&index| operators.get_mut(index))
+            && operator.object.is_none()
+        {
+            let parts: Vec<String> = ["Schema", "Table", "Index"]
+                .into_iter()
+                .filter_map(|part| xml_attribute(tag, part))
+                .collect();
+            operator.object = Some(parts.join("."));
+        }
+    }
+    operators
+        .iter()
+        .map(|operator| {
+            let object = operator
+                .object
+                .as_ref()
+                .map(|object| format!(" {object}"))
+                .unwrap_or_default();
+            format!(
+                "{}{}{object}{}",
+                " ".repeat(operator.depth),
+                operator.name,
+                operator.metrics
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Where the tag at the start of `text` closes. A `>` inside an attribute, such
+/// as the text of a condition, does not close it.
+fn xml_tag_end(text: &str) -> Option<usize> {
+    let mut is_quoted = false;
+    text.char_indices()
+        .find(|&(_, character)| {
+            is_quoted ^= character == '"';
+            character == '>' && !is_quoted
+        })
+        .map(|(position, _)| position)
+}
+
+fn xml_attribute(tag: &str, name: &str) -> Option<String> {
+    let (_, value) = tag.split_once(&format!(" {name}=\""))?;
+    let (value, _) = value.split_once('"')?;
+    Some(
+        value
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// How far to the right the operation of a CockroachDB plan line starts, or
+/// `None` where the line describes the operation above it.
+fn bullet_position(line: &str) -> Option<usize> {
+    let drawn = line
+        .chars()
+        .take_while(|character| matches!(character, ' ' | '│' | '├' | '└' | '─'))
+        .count();
+    (line.chars().nth(drawn) == Some('•')).then_some(drawn)
+}
+
+/// Puts the details CockroachDB lists under an operation on the operation's own
+/// line. They are indented deeper than the operation, so by indentation alone
+/// the last detail would be taken for the parent of what follows.
+fn join_bullet_details(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen_an_operation = false;
+    for line in text.lines() {
+        let content = line
+            .trim_start_matches([' ', '│', '├', '└', '─', '•'])
+            .trim_end();
+        if content.is_empty() {
+            continue;
+        }
+        if let Some(position) = bullet_position(line) {
+            seen_an_operation = true;
+            lines.push(format!("{}{content}", " ".repeat(position)));
+        } else if let Some(operation) = lines.last_mut().filter(|_| seen_an_operation) {
+            operation.push_str(" · ");
+            operation.push_str(content);
+        } else {
+            lines.push(content.to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+/// Where the operation on a line of Trino's plan begins, after the `└─` or `├─`
+/// drawn in front of it.
+fn branch_position(line: &str) -> Option<usize> {
+    let drawn = line
+        .chars()
+        .take_while(|character| matches!(character, ' ' | '│' | '├' | '└' | '─'))
+        .count();
+    line.chars()
+        .take(drawn)
+        .any(|character| character == '─')
+        .then_some(drawn)
+}
+
+/// Puts the details that Trino writes under an operation on the operation's own
+/// line. They stand to the right of it: behind a `│` where a branch goes on below,
+/// or behind plain spaces under the last operation of a branch.
+fn join_branch_details(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut last_operation = None;
+    for line in text.lines() {
+        let content = line
+            .trim_start_matches([' ', '│', '├', '└', '─'])
+            .trim_end();
+        if content.is_empty() {
+            continue;
+        }
+        let position = line.chars().count()
+            - line
+                .trim_start_matches([' ', '│', '├', '└', '─'])
+                .chars()
+                .count();
+        let is_operation = branch_position(line).is_some()
+            || !(line.contains('│') || last_operation.is_some_and(|last| position > last));
+        match lines.last_mut() {
+            Some(operation) if !is_operation => {
+                operation.push_str(" · ");
+                operation.push_str(content);
+            }
+            _ => {
+                // A `Fragment` heads what follows it, and its lines are its own.
+                last_operation = (position > 0).then_some(position);
+                lines.push(format!("{}{content}", " ".repeat(position)));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// How deep an operation of Snowflake's plan is and what it is. The line begins
+/// with the numbers of the step and of the operation, and the depth is only in how
+/// far to the right the arrow stands, by fives: `1:4                    ->TableScan`.
+fn numbered_operation(line: &str) -> Option<(usize, &str)> {
+    const COLUMNS_PER_LEVEL: usize = 5;
+    let (number, operation) = line.split_once("->")?;
+    let (step, position) = number.trim_end().split_once(':')?;
+    let is_number =
+        |text: &str| !text.is_empty() && text.chars().all(|digit| digit.is_ascii_digit());
+    // Rounded, since a longer number may push the arrow aside.
+    (is_number(step) && is_number(position))
+        .then_some(((number.len() + 2) / COLUMNS_PER_LEVEL, operation))
+}
+
+fn indent_numbered_operations(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| match numbered_operation(line) {
+            Some((depth, operation)) => format!("{}{operation}", " ".repeat(depth)),
+            None => line.to_string(),
+        })
+        .collect();
+    lines.join("\n")
+}
+
 fn build_node(arena: &[RawNode], index: usize) -> PlanNode {
     PlanNode {
         text: arena[index].text.clone(),
@@ -109,51 +416,14 @@ fn build_node(arena: &[RawNode], index: usize) -> PlanNode {
     }
 }
 
-/// Returns the EXPLAIN statement that yields a tree-shaped plan for the driver.
-pub fn explain_sql_for_driver(driver: DatabaseDriver, sql: &str) -> String {
-    let sql = sql.trim().trim_end_matches(';');
-    match driver {
-        DatabaseDriver::MySQL => format!("EXPLAIN FORMAT=TREE {sql}"),
-        DatabaseDriver::SQLite => format!("EXPLAIN QUERY PLAN {sql}"),
-        DatabaseDriver::ClickHouse => format!("EXPLAIN {sql}"),
-        _ => format!("EXPLAIN {sql}"),
-    }
-}
-
-/// Whether `driver` has a real EXPLAIN/query-plan concept that
-/// `explain_sql_for_driver` can express as a runnable statement. CQL has no
-/// query planner at all, MongoDB's explain is a `.explain()` cursor call
-/// (nothing like `EXPLAIN <text>`), and Redis's command protocol has no
-/// query-plan concept — "Explain Query" is unavailable for all three rather
-/// than sending them a statement that can only fail.
+/// Whether "Explain Query" can be offered for `driver`.
 pub fn supports_explain_plan(driver: DatabaseDriver) -> bool {
-    matches!(
-        driver,
-        DatabaseDriver::MySQL
-            | DatabaseDriver::PostgreSQL
-            | DatabaseDriver::SQLite
-            | DatabaseDriver::ClickHouse
-    )
+    driver.explain_query("").is_some()
 }
 
-/// Returns the EXPLAIN ANALYZE statement for drivers that actually run the
-/// query and report real execution statistics, or `None` otherwise. Verified
-/// against each engine's docs: MySQL and PostgreSQL both support `EXPLAIN
-/// ANALYZE`. ClickHouse's EXPLAIN never executes the query (no ANALYZE
-/// variant exists), and SQLite's EXPLAIN QUERY PLAN is estimate-only.
-pub fn explain_analyze_sql_for_driver(driver: DatabaseDriver, sql: &str) -> Option<String> {
-    let sql = sql.trim().trim_end_matches(';');
-    match driver {
-        DatabaseDriver::MySQL | DatabaseDriver::PostgreSQL => {
-            Some(format!("EXPLAIN ANALYZE {sql}"))
-        }
-        _ => None,
-    }
-}
-
-/// Whether `driver` supports [`explain_analyze_sql_for_driver`].
+/// Whether `driver` can run a query and report how it really went.
 pub fn supports_explain_analyze(driver: DatabaseDriver) -> bool {
-    matches!(driver, DatabaseDriver::MySQL | DatabaseDriver::PostgreSQL)
+    driver.explain_analyze_query("").is_some()
 }
 
 /// Whether `sql` is itself an `EXPLAIN ANALYZE` statement a user typed
@@ -161,7 +431,14 @@ pub fn supports_explain_analyze(driver: DatabaseDriver) -> bool {
 /// the "Analyze" title even without a driver-level `ExplainQueryContext`.
 pub fn sql_requests_analyze(sql: &str) -> bool {
     let upper = sql.trim_start().to_uppercase();
-    upper.starts_with("EXPLAIN") && upper.contains("ANALYZE")
+    upper.starts_with("EXPLAIN") && upper.contains("ANALYZE") || is_mariadb_analyze(&upper)
+}
+
+/// Whether upper-cased `sql` is MariaDB's own form, `ANALYZE FORMAT=JSON <query>`.
+pub fn is_mariadb_analyze(sql: &str) -> bool {
+    sql.trim_start()
+        .strip_prefix("ANALYZE")
+        .is_some_and(|rest| rest.trim_start().starts_with("FORMAT"))
 }
 
 /// Flattens an EXPLAIN result into newline-joined text. Engines return the plan
@@ -175,35 +452,6 @@ pub fn plan_text_from_result(result: &QueryResult) -> String {
         }
     }
     lines.join("\n")
-}
-
-/// Returns the EXPLAIN statement that yields the engine's native machine-
-/// readable plan format, for "Copy Native Format" (feeding external plan
-/// analyzers). Falls back to the tree-shaped statement for drivers with no
-/// distinct native format (e.g. SQLite's EXPLAIN QUERY PLAN is already the
-/// only format it exposes).
-pub fn native_explain_sql_for_driver(driver: DatabaseDriver, sql: &str) -> String {
-    let trimmed = sql.trim().trim_end_matches(';');
-    match driver {
-        DatabaseDriver::MySQL => format!("EXPLAIN FORMAT=JSON {trimmed}"),
-        DatabaseDriver::PostgreSQL => format!("EXPLAIN (FORMAT JSON) {trimmed}"),
-        _ => explain_sql_for_driver(driver, sql),
-    }
-}
-
-/// The native-format counterpart of [`explain_analyze_sql_for_driver`], for
-/// "Copy Native Format" on an analyzed plan. PostgreSQL exposes a distinct
-/// `FORMAT JSON` that still runs the query (`ANALYZE, FORMAT JSON`). MySQL's
-/// `EXPLAIN ANALYZE` only supports the TREE format — there is no JSON
-/// variant to fall back to — so its native format is the same tree text the
-/// view already parsed.
-pub fn native_explain_analyze_sql_for_driver(driver: DatabaseDriver, sql: &str) -> Option<String> {
-    let trimmed = sql.trim().trim_end_matches(';');
-    match driver {
-        DatabaseDriver::PostgreSQL => Some(format!("EXPLAIN (ANALYZE, FORMAT JSON) {trimmed}")),
-        DatabaseDriver::MySQL => Some(format!("EXPLAIN ANALYZE {trimmed}")),
-        _ => None,
-    }
 }
 
 /// A positioned span in the flame-graph layout. `start`/`width` are fractions
@@ -396,11 +644,14 @@ impl ExplainPlanView {
         let Some(context) = self.query_context.as_ref() else {
             return;
         };
-        let native_sql = if self.is_analyze {
-            native_explain_analyze_sql_for_driver(context.driver, &context.sql)
-                .unwrap_or_else(|| native_explain_sql_for_driver(context.driver, &context.sql))
-        } else {
-            native_explain_sql_for_driver(context.driver, &context.sql)
+        let analyzed = self
+            .is_analyze
+            .then(|| context.driver.native_explain_analyze_query(&context.sql))
+            .flatten();
+        let Some(native_sql) =
+            analyzed.or_else(|| context.driver.native_explain_query(&context.sql))
+        else {
+            return;
         };
         let store = context.store.clone();
         let connection_id = context.connection_id;
@@ -721,23 +972,181 @@ mod tests {
     }
 
     #[test]
-    fn explain_sql_is_driver_specific() {
+    fn a_mariadb_plan_becomes_a_tree_of_its_objects() {
+        let text = r#"{
+          "query_block": {
+            "select_id": 1,
+            "cost": 0.0128,
+            "nested_loop": [
+              {
+                "table": {
+                  "table_name": "orders",
+                  "access_type": "ALL",
+                  "possible_keys": ["PRIMARY", "by_user"],
+                  "rows": 10,
+                  "attached_condition": "orders.paid = 1"
+                }
+              },
+              { "table": { "table_name": "users", "rows": 1 } }
+            ]
+          }
+        }"#;
+        let roots = parse_plan_tree(text);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].text, "query_block select_id=1 cost=0.0128");
+        assert_eq!(roots[0].children.len(), 2);
+        let orders = &roots[0].children[0];
         assert_eq!(
-            explain_sql_for_driver(DatabaseDriver::MySQL, "SELECT 1;"),
-            "EXPLAIN FORMAT=TREE SELECT 1"
+            orders.text,
+            "table table_name=orders access_type=ALL possible_keys=[PRIMARY, by_user] rows=10 attached_condition=orders.paid = 1"
+        );
+        assert_eq!(plan_node_weight(orders), 10.0);
+        assert_eq!(plan_node_heat(&roots[0].text), Some(0.0128));
+    }
+
+    #[test]
+    fn a_sql_server_plan_becomes_a_tree_of_its_operators() {
+        let text = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.5"><BatchSequence><Batch><Statements><StmtSimple StatementText="SELECT * FROM a WHERE id > 1"><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Nested Loops" LogicalOp="Inner Join" EstimateRows="1.5e+006" EstimatedTotalSubtreeCost="0.25">
+              <NestedLoops>
+                <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan" EstimateRows="10" EstimatedTotalSubtreeCost="0.0032">
+                  <IndexScan><Object Database="[shop]" Schema="[dbo]" Table="[a&amp;b]" Index="[PK_a]"/></IndexScan>
+                </RelOp>
+                <RelOp NodeId="2" PhysicalOp="Table Scan" LogicalOp="Table Scan" EstimateRows="2" EstimatedTotalSubtreeCost="0.0031">
+                  <TableScan><Object Database="[shop]" Schema="[dbo]" Table="[users]"/></TableScan>
+                </RelOp>
+              </NestedLoops>
+            </RelOp></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let roots = parse_plan_tree(text);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(
+            roots[0].text,
+            "Nested Loops (Inner Join) rows=1500000 cost=0.25"
+        );
+        let children: Vec<&str> = roots[0]
+            .children
+            .iter()
+            .map(|child| child.text.as_str())
+            .collect();
+        assert_eq!(
+            children,
+            [
+                "Clustered Index Scan [dbo].[a&b].[PK_a] rows=10 cost=0.0032",
+                "Table Scan [dbo].[users] rows=2 cost=0.0031"
+            ]
+        );
+        assert_eq!(plan_node_weight(&roots[0]), 1_500_000.0);
+    }
+
+    #[test]
+    fn a_cockroach_plan_nests_operations_and_not_their_details() {
+        let text = "distribution: full\nvectorized: true\n\n\
+             • hash join\n\
+             │ estimated row count: 12,385\n\
+             │ equality: (id) = (user_id)\n\
+             │\n\
+             ├── • filter\n\
+             │   │ filter: revenue > 90\n\
+             │   │\n\
+             │   └── • scan\n\
+             │         table: rides@rides_pkey\n\
+             │\n\
+             └── • scan\n      table: users@users_pkey";
+        let roots = parse_plan_tree(text);
+        assert_eq!(roots.len(), 3, "two notes about the plan, then the plan");
+        assert_eq!(roots[0].text, "distribution: full");
+        let join = &roots[2];
+        assert_eq!(
+            join.text,
+            "hash join · estimated row count: 12,385 · equality: (id) = (user_id)"
+        );
+        let children: Vec<&str> = join
+            .children
+            .iter()
+            .map(|child| child.text.as_str())
+            .collect();
+        assert_eq!(
+            children,
+            [
+                "filter · filter: revenue > 90",
+                "scan · table: users@users_pkey"
+            ]
         );
         assert_eq!(
-            explain_sql_for_driver(DatabaseDriver::SQLite, "SELECT 1"),
-            "EXPLAIN QUERY PLAN SELECT 1"
+            join.children[0].children[0].text,
+            "scan · table: rides@rides_pkey"
         );
+    }
+
+    #[test]
+    fn a_trino_plan_nests_operations_and_not_their_details() {
+        let text = "Trino version: 480
+Fragment 0 [SINGLE]
+    Output[columnNames = [x]]
+    │   Layout: [x:bigint]
+    │   Estimates: {rows: 5 (25B), cpu: 0}
+    └─ Aggregate[type = FINAL]
+       │   Layout: [x:bigint]
+       └─ TableScan[table = tpch:nation]
+              Layout: [nationkey:bigint]
+              Estimates: {rows: 25 (225B), cpu: 225}";
+        let roots = parse_plan_tree(text);
+        assert_eq!(roots.len(), 2);
+        let fragment = &roots[1];
+        assert_eq!(fragment.text, "Fragment 0 [SINGLE]");
+        let output = &fragment.children[0];
         assert_eq!(
-            explain_sql_for_driver(DatabaseDriver::PostgreSQL, "SELECT 1"),
-            "EXPLAIN SELECT 1"
+            output.text,
+            "Output[columnNames = [x]] · Layout: [x:bigint] · Estimates: {rows: 5 (25B), cpu: 0}"
         );
+        let scan = &output.children[0].children[0];
+        assert!(
+            scan.text
+                .starts_with("TableScan[table = tpch:nation] · Layout")
+        );
+        assert!(scan.children.is_empty());
+    }
+
+    #[test]
+    fn a_neo4j_plan_nests_by_its_indentation() {
+        let roots = parse_plan_tree(
+            "ProduceResults · n · rows=0.5\n  Filter · n.a > 1 · rows=0.5\n    NodeByLabelScan · n:Person · rows=10.0",
+        );
+        assert_eq!(roots.len(), 1);
         assert_eq!(
-            explain_sql_for_driver(DatabaseDriver::ClickHouse, "SELECT 1"),
-            "EXPLAIN SELECT 1"
+            roots[0].children[0].children[0].text,
+            "NodeByLabelScan · n:Person · rows=10.0"
         );
+    }
+
+    #[test]
+    fn a_snowflake_plan_nests_by_where_its_arrows_stand() {
+        let text = "GlobalStats:
+    partitionsTotal=2
+    bytesAssigned=1024
+Operations:
+1:0     ->Result  Z1.ID, Z2.ID
+1:1          ->InnerJoin  joinKey: (Z2.ID = Z1.ID)
+1:2               ->TableScan  DB.S.Z2  ID  {partitionsTotal=1}
+1:3               ->JoinFilter  joinKey: (Z2.ID = Z1.ID)
+1:10                    ->TableScan  DB.S.Z1  ID";
+        let roots = parse_plan_tree(text);
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].children.len(), 2);
+        let result = &roots[1].children[0];
+        assert_eq!(result.text, "Result  Z1.ID, Z2.ID");
+        let join = &result.children[0];
+        assert_eq!(join.children.len(), 2);
+        assert_eq!(join.children[1].children[0].text, "TableScan  DB.S.Z1  ID");
+    }
+
+    #[test]
+    fn a_dry_run_of_bigquery_is_one_operation_with_its_cost_under_it() {
+        let roots = parse_plan_tree(
+            "SELECT (dry run, nothing was executed)\n  would process 1.00 MiB (1048576 bytes)\n  reads p.d.t",
+        );
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].children.len(), 2);
     }
 
     // Cassandra/MongoDB/Redis have no EXPLAIN/query-plan concept expressible
@@ -751,6 +1160,14 @@ mod tests {
             DatabaseDriver::PostgreSQL,
             DatabaseDriver::SQLite,
             DatabaseDriver::ClickHouse,
+            DatabaseDriver::MariaDb,
+            DatabaseDriver::CockroachDb,
+            DatabaseDriver::SqlServer,
+            DatabaseDriver::Neo4j,
+            DatabaseDriver::Trino,
+            DatabaseDriver::InfluxDb,
+            DatabaseDriver::Snowflake,
+            DatabaseDriver::BigQuery,
         ] {
             assert!(
                 supports_explain_plan(driver),
@@ -762,6 +1179,9 @@ mod tests {
             DatabaseDriver::MongoDB,
             DatabaseDriver::Redis,
             DatabaseDriver::Aerospike,
+            DatabaseDriver::Elasticsearch,
+            DatabaseDriver::OpenSearch,
+            DatabaseDriver::DynamoDb,
         ] {
             assert!(
                 !supports_explain_plan(driver),
@@ -771,66 +1191,16 @@ mod tests {
     }
 
     #[test]
-    fn native_explain_sql_uses_json_format_where_supported() {
-        assert_eq!(
-            native_explain_sql_for_driver(DatabaseDriver::MySQL, "SELECT 1;"),
-            "EXPLAIN FORMAT=JSON SELECT 1"
-        );
-        assert_eq!(
-            native_explain_sql_for_driver(DatabaseDriver::PostgreSQL, "SELECT 1"),
-            "EXPLAIN (FORMAT JSON) SELECT 1"
-        );
-        // SQLite exposes no distinct machine-readable format, so it falls back
-        // to the same statement the tree view already uses.
-        assert_eq!(
-            native_explain_sql_for_driver(DatabaseDriver::SQLite, "SELECT 1"),
-            "EXPLAIN QUERY PLAN SELECT 1"
-        );
-    }
-
-    #[test]
-    fn explain_analyze_sql_is_only_offered_for_engines_that_actually_run_the_query() {
-        assert_eq!(
-            explain_analyze_sql_for_driver(DatabaseDriver::MySQL, "SELECT 1;"),
-            Some("EXPLAIN ANALYZE SELECT 1".to_string())
-        );
-        assert_eq!(
-            explain_analyze_sql_for_driver(DatabaseDriver::PostgreSQL, "SELECT 1"),
-            Some("EXPLAIN ANALYZE SELECT 1".to_string())
-        );
-        // ClickHouse's EXPLAIN never executes the query (no ANALYZE variant),
-        // and SQLite's EXPLAIN QUERY PLAN is estimate-only.
-        assert_eq!(
-            explain_analyze_sql_for_driver(DatabaseDriver::ClickHouse, "SELECT 1"),
-            None
-        );
-        assert_eq!(
-            explain_analyze_sql_for_driver(DatabaseDriver::SQLite, "SELECT 1"),
-            None
-        );
-
+    fn analyze_is_only_offered_for_engines_that_actually_run_the_query() {
         assert!(supports_explain_analyze(DatabaseDriver::MySQL));
+        assert!(supports_explain_analyze(DatabaseDriver::MariaDb));
         assert!(supports_explain_analyze(DatabaseDriver::PostgreSQL));
+        assert!(supports_explain_analyze(DatabaseDriver::CockroachDb));
         assert!(!supports_explain_analyze(DatabaseDriver::ClickHouse));
         assert!(!supports_explain_analyze(DatabaseDriver::SQLite));
-    }
-
-    #[test]
-    fn native_explain_analyze_sql_falls_back_to_tree_text_where_no_json_variant_exists() {
-        // PostgreSQL has a distinct FORMAT JSON that still runs the query.
-        assert_eq!(
-            native_explain_analyze_sql_for_driver(DatabaseDriver::PostgreSQL, "SELECT 1;"),
-            Some("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1".to_string())
-        );
-        // MySQL's EXPLAIN ANALYZE only supports the TREE format.
-        assert_eq!(
-            native_explain_analyze_sql_for_driver(DatabaseDriver::MySQL, "SELECT 1"),
-            Some("EXPLAIN ANALYZE SELECT 1".to_string())
-        );
-        assert_eq!(
-            native_explain_analyze_sql_for_driver(DatabaseDriver::ClickHouse, "SELECT 1"),
-            None
-        );
+        assert!(!supports_explain_analyze(DatabaseDriver::Snowflake));
+        assert!(!supports_explain_analyze(DatabaseDriver::BigQuery));
+        assert!(!supports_explain_analyze(DatabaseDriver::SqlServer));
     }
 
     #[test]
@@ -838,6 +1208,8 @@ mod tests {
         assert!(sql_requests_analyze("EXPLAIN ANALYZE SELECT 1"));
         assert!(sql_requests_analyze("  explain analyze select 1"));
         assert!(sql_requests_analyze("EXPLAIN FORMAT=TREE ANALYZE SELECT 1"));
+        assert!(sql_requests_analyze("ANALYZE FORMAT=JSON SELECT 1"));
+        assert!(!sql_requests_analyze("ANALYZE TABLE t"));
         assert!(!sql_requests_analyze("EXPLAIN SELECT 1"));
         assert!(!sql_requests_analyze("SELECT 1"));
     }

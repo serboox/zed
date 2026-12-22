@@ -34,14 +34,14 @@ const STATEMENT_KEYWORDS: &[&str] = &[
 /// reads separators reads these the same way. An implied one is always a line
 /// break, which is ASCII and so never inside a multi-byte character.
 /// `dialect` is `None` for a language with no SQL grammar, where only what is
-/// written counts.
+/// written counts, and the request lines of a search engine's console.
 pub(crate) fn separators_with_implied(
     text: &str,
     semicolons: &[usize],
     dialect: Option<&dyn Dialect>,
 ) -> Vec<usize> {
     let Some(dialect) = dialect else {
-        return semicolons.to_vec();
+        return separators_with_requests(text, semicolons);
     };
     let mut separators = Vec::with_capacity(semicolons.len());
     let mut begin = 0;
@@ -57,6 +57,40 @@ pub(crate) fn separators_with_implied(
         begin = end + 1;
     }
     separators
+}
+
+/// The separators of `text` with a break before every request after the first.
+/// Nobody ends `GET /index/_search {...}` with a `;`, and without a break the
+/// whole console would run with the request under the cursor, a `DELETE` in it
+/// included.
+fn separators_with_requests(text: &str, semicolons: &[usize]) -> Vec<usize> {
+    let mut separators = semicolons.to_vec();
+    let mut line_start = 0;
+    let mut seen_a_request = false;
+    for line in text.split_inclusive('\n') {
+        if is_request_line(line) {
+            if seen_a_request {
+                separators.push(line_start - 1);
+            }
+            seen_a_request = true;
+        }
+        line_start += line.len();
+    }
+    separators.sort_unstable();
+    separators.dedup();
+    separators
+}
+
+/// `GET /index/_search`, or the same without the first slash. A path needs a
+/// slash or an underscore somewhere, which tells it from Redis's `GET key`.
+fn is_request_line(line: &str) -> bool {
+    const METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"];
+    let Some((method, path)) = line.trim_end().split_once(' ') else {
+        return false;
+    };
+    let path = path.trim_start();
+    METHODS.contains(&method)
+        && (path.starts_with('/') || path.starts_with('_') || path.contains("/_"))
 }
 
 /// Whether `#` starts a comment in `dialect`; in PostgreSQL and SQLite it is an
@@ -1179,6 +1213,25 @@ mod tests {
         let spans = statement_spans(text, Some(&MySqlDialect {}));
         assert_eq!(spans.len(), 1);
         assert_eq!(&text[spans[0].clone()], "SELECT `weird;name` FROM t");
+    }
+
+    #[test]
+    fn a_console_of_requests_is_cut_before_every_request() {
+        let first = "GET /orders/_search\n{ \"query\": \"a; b\" }\n";
+        let second = "POST orders/_count\n{}\n";
+        let third = "DELETE /orders";
+        let text = format!("{first}{second}{third}");
+        let statements: Vec<&str> = statement_spans(&text, None)
+            .into_iter()
+            .map(|span| text[span].trim())
+            .collect();
+        assert_eq!(statements, [first.trim(), second.trim(), third]);
+    }
+
+    #[test]
+    fn a_redis_key_is_not_a_request() {
+        let text = "GET first\nGET second";
+        assert_eq!(statement_spans(text, None).len(), 1);
     }
 
     #[test]

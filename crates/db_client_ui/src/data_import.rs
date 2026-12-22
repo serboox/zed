@@ -1,3 +1,4 @@
+use db_client::TableName;
 use db_client::connection::{ConnectionId, DatabaseDriver};
 use editor::Editor;
 use gpui::{
@@ -10,10 +11,6 @@ use util::ResultExt;
 use workspace::ModalView;
 
 use crate::store::DatabaseStore;
-
-fn quote_value(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedFile {
@@ -104,8 +101,8 @@ pub fn parse_delimited(text: &str, delimiter: char, has_header: bool) -> ParsedF
 /// is the file-column index feeding target column `i`, or `None` to leave that
 /// column unset (engine default). Empty source cells become NULL when
 /// `null_on_empty`, otherwise an empty string.
-pub fn build_insert_statements(
-    table: &str,
+pub fn build_insert_statements<'a>(
+    table: impl Into<TableName<'a>>,
     driver: DatabaseDriver,
     target_columns: &[String],
     rows: &[Vec<String>],
@@ -125,7 +122,7 @@ pub fn build_insert_statements(
         .map(|&index| driver.quote_identifier(&target_columns[index]))
         .collect::<Vec<_>>()
         .join(", ");
-    let table_sql = driver.quote_identifier(table);
+    let table_sql = driver.quote_table(table);
 
     let mut statements = Vec::new();
     for chunk in rows.chunks(batch_size) {
@@ -137,9 +134,9 @@ pub fn build_insert_statements(
                     let source_index = mapping[target_index].expect("included implies mapped");
                     match row.get(source_index) {
                         Some(value) if value.is_empty() && null_on_empty => "NULL".to_string(),
-                        Some(value) => quote_value(value),
+                        Some(value) => driver.quote_string(value),
                         None if null_on_empty => "NULL".to_string(),
-                        None => quote_value(""),
+                        None => driver.quote_string(""),
                     }
                 })
                 .collect::<Vec<_>>()
@@ -156,10 +153,11 @@ pub fn build_insert_statements(
 
 /// Statements to run before and after a bulk load to skip index/trigger
 /// maintenance per row, or `None` when the driver has no clean equivalent
-/// (SQLite, ClickHouse, Redis).
+/// (SQLite, ClickHouse, Redis). SQL Server can switch a table's triggers off,
+/// but switching them back on would also start those that were off before.
 pub fn disable_indexes_statements(driver: DatabaseDriver, table: &str) -> Option<(String, String)> {
     match driver {
-        DatabaseDriver::MySQL => Some((
+        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => Some((
             format!(
                 "ALTER TABLE {} DISABLE KEYS",
                 driver.quote_identifier(table)
@@ -178,7 +176,17 @@ pub fn disable_indexes_statements(driver: DatabaseDriver, table: &str) -> Option
         | DatabaseDriver::Redis
         | DatabaseDriver::MongoDB
         | DatabaseDriver::Cassandra
-        | DatabaseDriver::Aerospike => None,
+        | DatabaseDriver::Aerospike
+        | DatabaseDriver::SqlServer
+        | DatabaseDriver::CockroachDb
+        | DatabaseDriver::Elasticsearch
+        | DatabaseDriver::OpenSearch
+        | DatabaseDriver::Neo4j
+        | DatabaseDriver::Trino
+        | DatabaseDriver::DynamoDb
+        | DatabaseDriver::InfluxDb
+        | DatabaseDriver::Snowflake
+        | DatabaseDriver::BigQuery => None,
     }
 }
 
@@ -336,7 +344,7 @@ impl ImportDataView {
             IMPORT_BATCH_SIZE
         };
         let statements = build_insert_statements(
-            &self.table,
+            TableName::new(&self.database, &self.table),
             self.driver,
             &self.target_columns,
             &parsed.rows,
@@ -346,6 +354,11 @@ impl ImportDataView {
         );
         if statements.is_empty() {
             self.status = Some("Map at least one column before importing.".into());
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.store.read(cx).check_may_write(self.connection_id) {
+            self.status = Some(error.to_string());
             cx.notify();
             return;
         }
@@ -821,6 +834,11 @@ mod tests {
         assert_eq!(pre, "SET session_replication_role = replica");
         assert_eq!(post, "SET session_replication_role = DEFAULT");
 
+        assert_eq!(
+            disable_indexes_statements(DatabaseDriver::MariaDb, "people"),
+            disable_indexes_statements(DatabaseDriver::MySQL, "people")
+        );
+        assert!(disable_indexes_statements(DatabaseDriver::SqlServer, "people").is_none());
         assert!(disable_indexes_statements(DatabaseDriver::SQLite, "people").is_none());
         assert!(disable_indexes_statements(DatabaseDriver::ClickHouse, "people").is_none());
         assert!(disable_indexes_statements(DatabaseDriver::Redis, "people").is_none());

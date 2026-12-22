@@ -5,7 +5,8 @@ use std::ops::Range;
 use db_client::DatabaseDriver;
 use sqlparser::ast::Statement;
 use sqlparser::dialect::{
-    ClickHouseDialect, Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+    BigQueryDialect, ClickHouseDialect, Dialect, GenericDialect, MsSqlDialect, MySqlDialect,
+    PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
 
@@ -13,9 +14,10 @@ use crate::console_statements::statement_spans;
 
 /// Returns the sqlparser dialect matching a connection's driver.
 ///
-/// `GenericDialect` is used as a placeholder for any future driver that gains
-/// its own `DatabaseDriver` variant before a matching sqlparser dialect exists.
-/// Redis, MongoDB, Cassandra, and Aerospike have no SQL grammar at all, so
+/// MariaDB and CockroachDB have no dialect of their own there and are read as
+/// the database they are compatible with, and Trino is read by the widest of the
+/// dialects. Redis, MongoDB, Cassandra, Aerospike, Neo4j, DynamoDB, InfluxDB
+/// and the search engines have no SQL grammar at all, so
 /// they deliberately have no dialect (MongoDB's console accepts its own tiny
 /// SELECT/INSERT/UPDATE/DELETE subset — see `db_client::mongo_provider` —
 /// Cassandra's CQL — see `db_client::cassandra_provider` — neither of
@@ -23,14 +25,22 @@ use crate::console_statements::statement_spans;
 /// language at all and is accessed through its own Get/Put/Scan form).
 pub(crate) fn dialect_for_driver(driver: DatabaseDriver) -> Option<Box<dyn Dialect>> {
     match driver {
-        DatabaseDriver::MySQL => Some(Box::new(MySqlDialect {})),
-        DatabaseDriver::PostgreSQL => Some(Box::new(PostgreSqlDialect {})),
+        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => Some(Box::new(MySqlDialect {})),
+        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => {
+            Some(Box::new(PostgreSqlDialect {}))
+        }
+        DatabaseDriver::SqlServer => Some(Box::new(MsSqlDialect {})),
         DatabaseDriver::SQLite => Some(Box::new(SQLiteDialect {})),
         DatabaseDriver::ClickHouse => Some(Box::new(ClickHouseDialect {})),
         DatabaseDriver::Redis => None,
         DatabaseDriver::MongoDB => None,
         DatabaseDriver::Cassandra => None,
         DatabaseDriver::Aerospike => None,
+        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => None,
+        DatabaseDriver::Trino => Some(Box::new(GenericDialect {})),
+        DatabaseDriver::Snowflake => Some(Box::new(SnowflakeDialect {})),
+        DatabaseDriver::BigQuery => Some(Box::new(BigQueryDialect {})),
+        DatabaseDriver::Neo4j | DatabaseDriver::DynamoDb | DatabaseDriver::InfluxDb => None,
     }
 }
 
@@ -44,8 +54,24 @@ pub(crate) fn dialect_for_driver(driver: DatabaseDriver) -> Option<Box<dyn Diale
 pub(crate) fn format_sql(text: &str, driver: DatabaseDriver) -> Option<String> {
     let dialect = dialect_for_driver(driver)?;
     let format_dialect = match driver {
-        DatabaseDriver::PostgreSQL => sqlformat::Dialect::PostgreSql,
-        _ => sqlformat::Dialect::Generic,
+        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => sqlformat::Dialect::PostgreSql,
+        DatabaseDriver::SqlServer => sqlformat::Dialect::SQLServer,
+        DatabaseDriver::MySQL
+        | DatabaseDriver::MariaDb
+        | DatabaseDriver::SQLite
+        | DatabaseDriver::ClickHouse
+        | DatabaseDriver::Redis
+        | DatabaseDriver::MongoDB
+        | DatabaseDriver::Cassandra
+        | DatabaseDriver::Aerospike
+        | DatabaseDriver::Elasticsearch
+        | DatabaseDriver::OpenSearch
+        | DatabaseDriver::Neo4j
+        | DatabaseDriver::Trino
+        | DatabaseDriver::DynamoDb
+        | DatabaseDriver::InfluxDb
+        | DatabaseDriver::Snowflake
+        | DatabaseDriver::BigQuery => sqlformat::Dialect::Generic,
     };
     let options = sqlformat::FormatOptions {
         uppercase: Some(true),
@@ -139,6 +165,27 @@ mod tests {
         assert!(dialect_is::<PostgreSqlDialect>(DatabaseDriver::PostgreSQL));
         assert!(dialect_is::<SQLiteDialect>(DatabaseDriver::SQLite));
         assert!(dialect_is::<ClickHouseDialect>(DatabaseDriver::ClickHouse));
+        assert!(dialect_is::<MsSqlDialect>(DatabaseDriver::SqlServer));
+        assert!(dialect_is::<MySqlDialect>(DatabaseDriver::MariaDb));
+        assert!(dialect_is::<PostgreSqlDialect>(DatabaseDriver::CockroachDb));
+        assert!(dialect_for_driver(DatabaseDriver::Elasticsearch).is_none());
+        assert!(dialect_for_driver(DatabaseDriver::OpenSearch).is_none());
+        assert!(dialect_is::<GenericDialect>(DatabaseDriver::Trino));
+        assert!(dialect_is::<SnowflakeDialect>(DatabaseDriver::Snowflake));
+        assert!(dialect_is::<BigQueryDialect>(DatabaseDriver::BigQuery));
+        assert!(dialect_for_driver(DatabaseDriver::Neo4j).is_none());
+        assert!(dialect_for_driver(DatabaseDriver::DynamoDb).is_none());
+    }
+
+    #[test]
+    fn format_sql_keeps_the_brackets_of_sql_server() {
+        let formatted = format_sql(
+            "select top (5) [order] from [dbo].[orders]",
+            DatabaseDriver::SqlServer,
+        )
+        .expect("valid Transact-SQL formats");
+        assert!(formatted.contains("[order]"), "{formatted}");
+        assert!(formatted.contains("[dbo].[orders]"), "{formatted}");
     }
 
     #[test]

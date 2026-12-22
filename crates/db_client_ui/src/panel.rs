@@ -10,8 +10,8 @@ use crate::ddl_source::DdlSourceView;
 use crate::driver_icon::brand_icon;
 use crate::erd_diagram::{ErdColumn, ErdRelationship, ErdTable, ErdView};
 use crate::explain_plan::{
-    ExplainPlanView, PlanNode, explain_analyze_sql_for_driver, explain_sql_for_driver,
-    parse_plan_tree, plan_text_from_result, supports_explain_analyze, supports_explain_plan,
+    ExplainPlanView, PlanNode, parse_plan_tree, plan_text_from_result, supports_explain_analyze,
+    supports_explain_plan,
 };
 use crate::full_text_search::FullTextSearchView;
 use crate::go_to_object::GoToObjectPalette;
@@ -33,7 +33,8 @@ use anyhow::Context as _;
 use collections::{HashMap, HashSet};
 use db::kvp::KeyValueStore;
 use db_client::{
-    ConnectionConfig, ConnectionId, DatabaseDriver, Folder, FolderId, ProcedureKind, QueryResult,
+    ConnectionConfig, ConnectionId, DEFAULT_PAGE_SIZE, DatabaseDriver, Folder, FolderId,
+    ProcedureKind, QueryLanguage, QueryResult, RowSelection, TableName,
     schema::{ColumnInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo, SequenceInfo, TriggerInfo},
 };
 use editor::{
@@ -1950,8 +1951,7 @@ fn word_before(text: &str, bytes: &[u8], offset: usize) -> Option<String> {
 /// available.
 fn default_database(conn: &ActiveConnection) -> Option<String> {
     conn.config
-        .database
-        .clone()
+        .starting_database()
         .filter(|database| !database.is_empty())
         .or_else(|| {
             conn.databases
@@ -2875,15 +2875,22 @@ fn append_sample_query(existing: &str, sample: &str) -> String {
 // every other driver here speaks something SQL or SQL-like enough that the
 // SQL grammar highlights it reasonably.
 fn console_file_extension(driver: DatabaseDriver) -> &'static str {
-    match driver {
-        DatabaseDriver::MongoDB => "js",
+    match driver.query_language() {
+        QueryLanguage::MongoShell => "js",
         // Redis commands (`GET key`, `HGETALL key`, ...) are whitespace
         // tokens, not SQL syntax at all -- the SQL grammar has no keywords
         // that match, so it would highlight (or fail to highlight) them
         // incorrectly. Plain text is the honest choice: no grammar to
         // misapply.
-        DatabaseDriver::Redis => "txt",
-        _ => "sql",
+        // Read as SQL, `--` in the middle of a Cypher pattern would be a comment.
+        QueryLanguage::RedisCommands | QueryLanguage::SearchRequests | QueryLanguage::Cypher => {
+            "txt"
+        }
+        QueryLanguage::Sql
+        | QueryLanguage::Cql
+        | QueryLanguage::PartiQl
+        | QueryLanguage::InfluxQl
+        | QueryLanguage::KeyValue => "sql",
     }
 }
 
@@ -3611,6 +3618,16 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
+/// Whether `query` waits for values to be typed in. In a request to a search
+/// engine `?size=5` and `{"size":5}` are the address and the body themselves, and
+/// `(:Person)` in Cypher is a label.
+fn takes_parameters(driver: Option<DatabaseDriver>, query: &str) -> bool {
+    !matches!(
+        driver.map(DatabaseDriver::query_language),
+        Some(QueryLanguage::SearchRequests | QueryLanguage::Cypher)
+    ) && !extract_query_parameters(query).is_empty()
+}
+
 /// Extracts named query parameters (`:name` or `?name`) in first-seen order,
 /// ignoring occurrences inside string literals and PostgreSQL `::type` casts.
 pub fn extract_query_parameters(sql: &str) -> Vec<String> {
@@ -3656,7 +3673,7 @@ pub fn extract_query_parameters(sql: &str) -> Vec<String> {
     parameters
 }
 
-fn format_parameter_value(value: &str) -> String {
+fn format_parameter_value(value: &str, driver: DatabaseDriver) -> String {
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("null") {
         return "NULL".to_string();
@@ -3664,13 +3681,17 @@ fn format_parameter_value(value: &str) -> String {
     if trimmed.parse::<i64>().is_ok() || trimmed.parse::<f64>().is_ok() {
         return trimmed.to_string();
     }
-    format!("'{}'", value.replace('\'', "''"))
+    driver.quote_string(value)
 }
 
 /// Substitutes named parameters with their (quoted) values. Numeric values and
 /// `NULL` are inserted verbatim; everything else is single-quoted and escaped.
 /// Tokens without a provided value are left untouched.
-pub fn substitute_query_parameters(sql: &str, values: &HashMap<String, String>) -> String {
+pub fn substitute_query_parameters(
+    sql: &str,
+    values: &HashMap<String, String>,
+    driver: DatabaseDriver,
+) -> String {
     let chars: Vec<char> = sql.chars().collect();
     let mut output = String::with_capacity(sql.len());
     let mut index = 0;
@@ -3704,7 +3725,7 @@ pub fn substitute_query_parameters(sql: &str, values: &HashMap<String, String>) 
             if end > index + 1 {
                 let name: String = chars[index + 1..end].iter().collect();
                 if let Some(value) = values.get(&name) {
-                    output.push_str(&format_parameter_value(value));
+                    output.push_str(&format_parameter_value(value, driver));
                 } else {
                     output.extend(&chars[index..end]);
                 }
@@ -3823,7 +3844,10 @@ pub fn execute_current_sql_query_to_file(
     if sql.is_empty() {
         return;
     }
-    if !extract_query_parameters(&sql).is_empty() {
+    if takes_parameters(
+        connection_driver(&store.downgrade(), bound_connection_id, cx),
+        &sql,
+    ) {
         workspace.show_toast(
             Toast::new(
                 NotificationId::named("db-execute-to-file-params".into()),
@@ -3845,7 +3869,7 @@ pub fn execute_current_sql_query_to_file(
             .and_then(|c| {
                 c.provider.clone().map(|provider| {
                     (
-                        c.config.database.clone().unwrap_or_default(),
+                        c.config.starting_database().unwrap_or_default(),
                         c.config.label.clone(),
                         provider,
                     )
@@ -3932,7 +3956,7 @@ pub fn save_run_configuration(
                 .connections()
                 .iter()
                 .find(|c| c.config.id == id)
-                .map(|c| (id, c.config.label.clone(), c.config.database.clone()))
+                .map(|c| (id, c.config.label.clone(), c.config.starting_database()))
         })
     };
     let Some((connection_id, label, database)) = resolved else {
@@ -4162,7 +4186,7 @@ fn resolve_explain_target(
             .map(|c| {
                 (
                     c.config.id,
-                    c.config.database.clone().unwrap_or_default(),
+                    c.config.starting_database().unwrap_or_default(),
                     c.config.driver,
                 )
             })
@@ -4409,7 +4433,10 @@ fn run_sql_from_editor(
         .map(|statement| statement.sql.clone())
         .collect::<Vec<_>>()
         .join(";\n");
-    if !extract_query_parameters(&combined_sql).is_empty() {
+    if takes_parameters(
+        connection_driver(&store.downgrade(), bound_connection_id, cx),
+        &combined_sql,
+    ) {
         panel.update(cx, |panel, cx| {
             panel.open_query_params_prompt(bound_connection_id, combined_sql.clone(), window, cx);
         });
@@ -4432,7 +4459,7 @@ fn run_sql_from_editor(
         resolved.map(|c| {
             (
                 c.config.id,
-                c.config.database.clone().unwrap_or_default(),
+                c.config.starting_database().unwrap_or_default(),
                 c.config.label.clone(),
                 matches!(c.status, ConnectionStatus::Connected),
                 c.config
@@ -4873,42 +4900,62 @@ fn dump_timestamp() -> String {
     now.format(&format).unwrap_or_default()
 }
 
-/// The native dump tool is driver specific; only MySQL and PostgreSQL have one.
-fn dump_menu_label(driver: DatabaseDriver) -> Option<&'static str> {
-    match driver {
-        DatabaseDriver::MySQL => Some("Export with mysqldump…"),
-        DatabaseDriver::PostgreSQL => Some("Export with pg_dump…"),
-        _ => None,
-    }
+/// Where the database has a dump tool of its own, the label that names it.
+fn dump_menu_label(driver: DatabaseDriver) -> Option<SharedString> {
+    driver
+        .native_dump_tool()
+        .map(|tool| format!("Export with {tool}…").into())
 }
 
 /// Whether `driver` speaks a schema shape (fixed table/column layout,
 /// SQL-style `WHERE`-filterable queries, `ALTER TABLE`-able DDL) that
 /// full-text search and schema diff can work against. MongoDB's collections
-/// have neither a fixed schema nor a SQL query surface, so both features are
-/// hidden for it rather than generating a query that can only fail.
+/// and a search engine's indexes have no SQL query surface, so both features
+/// are hidden for them rather than generating a query that can only fail.
 fn supports_relational_query_features(driver: DatabaseDriver) -> bool {
-    !matches!(driver, DatabaseDriver::MongoDB)
+    match driver.query_language() {
+        QueryLanguage::Sql
+        | QueryLanguage::Cql
+        | QueryLanguage::RedisCommands
+        | QueryLanguage::KeyValue => true,
+        QueryLanguage::MongoShell
+        | QueryLanguage::SearchRequests
+        | QueryLanguage::Cypher
+        | QueryLanguage::PartiQl
+        | QueryLanguage::InfluxQl => false,
+    }
 }
 
 /// Whether `driver` has a fixed column/schema layout that "Modify Table…"
 /// and "Rename Table..." can alter with an `ALTER TABLE` statement. MongoDB
-/// collections have no fixed schema and Redis keys have no schema at all, so
-/// both actions are hidden rather than generating an `ALTER TABLE` statement
-/// that can only fail against either.
+/// collections have no fixed schema, Redis keys have no schema at all and a
+/// search index is changed through its own API, so both actions are hidden
+/// rather than generating an `ALTER TABLE` statement that can only fail.
 fn supports_table_structure_changes(driver: DatabaseDriver) -> bool {
-    !matches!(driver, DatabaseDriver::MongoDB | DatabaseDriver::Redis)
+    match driver.query_language() {
+        QueryLanguage::Sql | QueryLanguage::Cql | QueryLanguage::KeyValue => true,
+        QueryLanguage::MongoShell
+        | QueryLanguage::RedisCommands
+        | QueryLanguage::SearchRequests
+        | QueryLanguage::Cypher
+        | QueryLanguage::PartiQl
+        | QueryLanguage::InfluxQl => false,
+    }
 }
 
 /// Label for the button/tooltip that opens a new query console, tailored to
 /// the driver's actual query language — MongoDB's console takes mongo shell
 /// commands (`db.<collection>.find({...})`), not SQL.
 fn new_query_button_label(driver: DatabaseDriver) -> &'static str {
-    match driver {
-        DatabaseDriver::MongoDB => "Queries",
-        DatabaseDriver::Aerospike => "Get / Put / Scan",
-        DatabaseDriver::Redis => "Commands",
-        _ => "SQL Queries",
+    match driver.query_language() {
+        QueryLanguage::MongoShell
+        | QueryLanguage::Cypher
+        | QueryLanguage::PartiQl
+        | QueryLanguage::InfluxQl => "Queries",
+        QueryLanguage::KeyValue => "Get / Put / Scan",
+        QueryLanguage::RedisCommands => "Commands",
+        QueryLanguage::SearchRequests => "Requests",
+        QueryLanguage::Sql | QueryLanguage::Cql => "SQL Queries",
     }
 }
 
@@ -5123,6 +5170,7 @@ type QueryRunCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
 struct QueryParamsView {
     focus_handle: FocusHandle,
     sql: String,
+    driver: DatabaseDriver,
     inputs: Vec<(String, Entity<Editor>)>,
     on_run: QueryRunCallback,
 }
@@ -5130,6 +5178,7 @@ struct QueryParamsView {
 impl QueryParamsView {
     fn new(
         sql: String,
+        driver: DatabaseDriver,
         on_run: QueryRunCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5148,6 +5197,7 @@ impl QueryParamsView {
         Self {
             focus_handle: cx.focus_handle(),
             sql,
+            driver,
             inputs,
             on_run,
         }
@@ -5162,7 +5212,7 @@ impl QueryParamsView {
                 .iter()
                 .map(|(name, editor)| (name.clone(), editor.read(cx).text(cx)))
                 .collect();
-            substitute_query_parameters(&self.sql, &values)
+            substitute_query_parameters(&self.sql, &values, self.driver)
         };
         (self.on_run.clone())(final_sql, window, cx);
         cx.emit(DismissEvent);
@@ -7084,11 +7134,18 @@ impl DatabasePanel {
         else {
             return;
         };
+        if let Err(error) = store_ref.check_may_write(target.config.id) {
+            show_db_toast(&self.workspace, "db-copy-table", &error.to_string(), cx);
+            return;
+        }
         let Some(target_provider) = target.provider.clone() else {
             return;
         };
         let target_driver = target.config.driver;
-        let target_database = target.config.database.clone().unwrap_or_default();
+        let target_database = match target_driver.default_schema() {
+            Some(schema) => schema.to_string(),
+            None => target.config.database.clone().unwrap_or_default(),
+        };
 
         let task_id = self.export.next_id;
         self.export.next_id += 1;
@@ -7530,6 +7587,32 @@ impl DatabasePanel {
         .detach_and_log_err(cx);
     }
 
+    /// The query that shows a table's first rows, or a message in place of it
+    /// where the database has none: a set of keys is not something to select from.
+    fn table_preview_query(
+        &self,
+        driver: DatabaseDriver,
+        database: &str,
+        table: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let query = driver.select_rows(RowSelection {
+            table: TableName::new(database, table),
+            filter: None,
+            order_by: &[],
+            limit: DEFAULT_PAGE_SIZE,
+        });
+        if query.is_none() {
+            show_db_toast(
+                &self.workspace,
+                "db-table-preview",
+                &format!("{driver} has no query that reads \"{table}\" as a table."),
+                cx,
+            );
+        }
+        query
+    }
+
     fn open_explain_plan(
         &mut self,
         id: ConnectionId,
@@ -7540,11 +7623,11 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let explain_sql = if is_analyze {
-            explain_analyze_sql_for_driver(driver, &sql)
-                .unwrap_or_else(|| explain_sql_for_driver(driver, &sql))
-        } else {
-            explain_sql_for_driver(driver, &sql)
+        let analyzed = is_analyze
+            .then(|| driver.explain_analyze_query(&sql))
+            .flatten();
+        let Some(explain_sql) = analyzed.or_else(|| driver.explain_query(&sql)) else {
+            return;
         };
         let store = self.store.clone();
         let workspace = self.workspace.clone();
@@ -7811,23 +7894,29 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let provider = self
+        let connection = self
             .store
             .read(cx)
             .connections()
             .iter()
             .find(|connection| connection.config.id == id)
-            .and_then(|connection| connection.provider.clone());
-        let Some(provider) = provider else { return };
+            .and_then(|connection| Some((connection.config.driver, connection.provider.clone()?)));
+        let Some((driver, provider)) = connection else {
+            return;
+        };
         let workspace = self.workspace.clone();
         let title: SharedString = format!("Compare: {left_table} vs {right_table}").into();
+        let left_query = format!(
+            "SELECT * FROM {}",
+            driver.quote_table(TableName::new(&database, &left_table))
+        );
+        let right_query = format!(
+            "SELECT * FROM {}",
+            driver.quote_table(TableName::new(&database, &right_table))
+        );
         cx.spawn_in(window, async move |_this, cx| {
-            let left = provider
-                .execute_query(&database, &format!("SELECT * FROM {left_table}"))
-                .await;
-            let right = provider
-                .execute_query(&database, &format!("SELECT * FROM {right_table}"))
-                .await;
+            let left = provider.execute_query(&database, &left_query).await;
+            let right = provider.execute_query(&database, &right_query).await;
             // Match rows by the left table's primary key when it has one, so a
             // value change reads as Changed rather than Added+Removed.
             let key_columns = provider
@@ -8006,7 +8095,7 @@ impl DatabasePanel {
                     let view = cx.new(|cx| {
                         crate::schema_diff::SchemaDiffView::new(
                             &diff,
-                            &from_table,
+                            TableName::new(&database, &from_table),
                             driver,
                             title,
                             on_run,
@@ -8029,6 +8118,13 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let driver = self
+            .store
+            .read(cx)
+            .connections()
+            .iter()
+            .find(|connection| connection.config.id == connection_id)
+            .map_or(DatabaseDriver::MySQL, |connection| connection.config.driver);
         let panel = cx.entity().downgrade();
         let on_run: QueryRunCallback = Arc::new(move |final_sql, window, cx| {
             panel
@@ -8047,7 +8143,7 @@ impl DatabasePanel {
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace.toggle_modal(window, cx, |window, cx| {
-                    QueryParamsView::new(sql, on_run, window, cx)
+                    QueryParamsView::new(sql, driver, on_run, window, cx)
                 });
             })
             .log_err();
@@ -8270,13 +8366,13 @@ impl DatabasePanel {
     }
 
     fn generate_insert_template(
-        table: &str,
+        table: TableName<'_>,
         driver: DatabaseDriver,
         columns: &[ColumnInfo],
     ) -> String {
-        let qt = driver.quote_identifier(table);
+        let qt = driver.quote_table(table);
         if columns.is_empty() {
-            return format!("INSERT INTO {} () VALUES ();", qt);
+            return format!("INSERT INTO {} {};", qt, driver.default_row_values());
         }
         let cols: Vec<String> = columns
             .iter()
@@ -8292,11 +8388,11 @@ impl DatabasePanel {
     }
 
     fn generate_update_template(
-        table: &str,
+        table: TableName<'_>,
         driver: DatabaseDriver,
         columns: &[ColumnInfo],
     ) -> String {
-        let qt = driver.quote_identifier(table);
+        let qt = driver.quote_table(table);
         if columns.is_empty() {
             return format!("UPDATE {} SET  WHERE ;", qt);
         }
@@ -8373,7 +8469,13 @@ impl DatabasePanel {
         if upper.starts_with("TIME") {
             return format!("'{:02}:{:02}:00'", row_num % 24, row_num % 60);
         }
-        if upper.starts_with("UUID") {
+        if upper == "BIT" {
+            return (row_num % 2).to_string();
+        }
+        if upper.starts_with("MONEY") || upper.starts_with("SMALLMONEY") {
+            return row_num.to_string();
+        }
+        if upper.starts_with("UUID") || upper.starts_with("UNIQUEIDENTIFIER") {
             return format!("'00000000-0000-0000-0000-{:012}'", row_num);
         }
         if upper.starts_with("JSON") {
@@ -8383,19 +8485,19 @@ impl DatabasePanel {
     }
 
     fn generate_mock_data(
-        table: &str,
+        table: TableName<'_>,
         driver: DatabaseDriver,
         columns: &[ColumnInfo],
         count: usize,
     ) -> String {
-        let qt = driver.quote_identifier(table);
+        let qt = driver.quote_table(table);
         let insertable_cols: Vec<&ColumnInfo> = columns
             .iter()
             .filter(|c| c.extra != "auto_increment" && c.extra != "GENERATED ALWAYS")
             .collect();
 
         if insertable_cols.is_empty() {
-            return format!("-- No insertable columns found for table {table}");
+            return format!("-- No insertable columns found for table {qt}");
         }
 
         let col_list: Vec<String> = insertable_cols
@@ -8421,11 +8523,11 @@ impl DatabasePanel {
     }
 
     fn generate_delete_template(
-        table: &str,
+        table: TableName<'_>,
         driver: DatabaseDriver,
         columns: &[ColumnInfo],
     ) -> String {
-        let qt = driver.quote_identifier(table);
+        let qt = driver.quote_table(table);
         let pk = columns
             .iter()
             .find(|c| c.column_key.as_deref() == Some("PRI"));
@@ -8533,7 +8635,7 @@ impl DatabasePanel {
         let driver = selected.as_ref().map(|conn| conn.config.driver);
         let database = selected
             .as_ref()
-            .and_then(|conn| conn.config.database.clone())
+            .and_then(|conn| conn.config.starting_database())
             .unwrap_or_default();
         let dump_label = driver.and_then(dump_menu_label);
         let (can_move_up, can_move_down) = id
@@ -8549,6 +8651,7 @@ impl DatabasePanel {
                         let panel = panel.clone();
                         let label = label.clone();
                         let database = database.clone();
+                        let dump_label = dump_label.clone();
                         Some(ContextMenu::build(window, cx, move |menu, _, _| {
                             menu.entry("Expand all", None, {
                                 let panel = panel.clone();
@@ -8708,7 +8811,7 @@ impl DatabasePanel {
             .or_else(|| {
                 for_queries
                     .as_ref()
-                    .and_then(|conn| conn.config.database.clone())
+                    .and_then(|conn| conn.config.starting_database())
             })
             .unwrap_or_default();
         let label_for_exec = selected.as_ref().map(|conn| conn.config.label.clone());
@@ -9800,7 +9903,7 @@ impl DatabasePanel {
                                                     );
                                                     return;
                                                 }
-                                                let sql = format!("SELECT * FROM {db} LIMIT 1;");
+                                                let sql = driver.sample_query(&db).unwrap_or_default();
                                                 workspace
                                                     .update(cx, |workspace, cx| {
                                                         open_sql_query_console_appending(
@@ -10138,10 +10241,11 @@ impl DatabasePanel {
                                     let db = db_for_table.clone();
                                     let tbl = table_name.clone();
                                     move |this, _, window, cx| {
-                                        let sql = format!(
-                                            "SELECT * FROM {} LIMIT 500",
-                                            driver.quote_identifier(&tbl)
-                                        );
+                                        let Some(sql) =
+                                            this.table_preview_query(driver, &db, &tbl, cx)
+                                        else {
+                                            return;
+                                        };
                                         let store_weak = this.store.downgrade();
                                         let task = this.store.update(cx, |store, cx| {
                                             store.execute_query(id, db.clone(), sql, cx)
@@ -10233,16 +10337,26 @@ impl DatabasePanel {
                                 .icon_size(IconSize::XSmall)
                                 .tooltip(Tooltip::text("Script as INSERT / UPDATE / DELETE"))
                                 .on_click(cx.listener({
+                                    let db = db_for_table.clone();
                                     let tbl = table_name.clone();
                                     let cols = table_columns.clone().unwrap_or_default();
                                     let workspace = self.workspace.clone();
                                     move |this, _, window, cx| {
-                                        let insert =
-                                            Self::generate_insert_template(&tbl, driver, &cols);
-                                        let update =
-                                            Self::generate_update_template(&tbl, driver, &cols);
-                                        let delete =
-                                            Self::generate_delete_template(&tbl, driver, &cols);
+                                        let insert = Self::generate_insert_template(
+                                            TableName::new(&db, &tbl),
+                                            driver,
+                                            &cols,
+                                        );
+                                        let update = Self::generate_update_template(
+                                            TableName::new(&db, &tbl),
+                                            driver,
+                                            &cols,
+                                        );
+                                        let delete = Self::generate_delete_template(
+                                            TableName::new(&db, &tbl),
+                                            driver,
+                                            &cols,
+                                        );
                                         let sql = format!("{}\n\n{}\n\n{}", insert, update, delete);
                                         Self::open_sql_query_with_text(
                                             workspace.clone(),
@@ -10278,10 +10392,9 @@ impl DatabasePanel {
                                                         let workspace = workspace.clone();
                                                         move |window, cx| {
                                                             entity.update(cx, |panel, cx| {
-                                                                let sql = format!(
-                                                                    "SELECT * FROM {} LIMIT 500",
-                                                                    driver.quote_identifier(&tbl)
-                                                                );
+                                                                let Some(sql) = panel.table_preview_query(driver, &db, &tbl, cx) else {
+                                                                    return;
+                                                                };
                                                                 let store_weak = panel.store.downgrade();
                                                                 let task = panel.store.update(cx, |store, cx| {
                                                                     store.execute_query(id, db.clone(), sql, cx)
@@ -10313,6 +10426,7 @@ impl DatabasePanel {
                                                     })
                                                     .entry("Script as SELECT", None, {
                                                         let entity = entity.clone();
+                                                        let db = db.clone();
                                                         let tbl = tbl.clone();
                                                         let cols = cols.clone();
                                                         let workspace = workspace.clone();
@@ -10328,7 +10442,7 @@ impl DatabasePanel {
                                                             let sql = format!(
                                                                 "SELECT {}\nFROM {};",
                                                                 col_list,
-                                                                driver.quote_identifier(&tbl)
+                                                                driver.quote_table(TableName::new(&db, &tbl))
                                                             );
                                                             entity.update(cx, |panel, cx| {
                                                                 Self::open_sql_query_with_text(workspace.clone(), panel.store.downgrade(), id, sql, window, cx);
@@ -10490,11 +10604,12 @@ impl DatabasePanel {
                                                     })
                                                     .entry("Script as INSERT", None, {
                                                         let entity = entity.clone();
+                                                        let db = db.clone();
                                                         let tbl = tbl.clone();
                                                         let cols = cols.clone();
                                                         let workspace = workspace.clone();
                                                         move |window, cx| {
-                                                            let sql = Self::generate_insert_template(&tbl, driver, &cols);
+                                                            let sql = Self::generate_insert_template(TableName::new(&db, &tbl), driver, &cols);
                                                             entity.update(cx, |panel, cx| {
                                                                 Self::open_sql_query_with_text(workspace.clone(), panel.store.downgrade(), id, sql, window, cx);
                                                             });
@@ -10502,11 +10617,12 @@ impl DatabasePanel {
                                                     })
                                                     .entry("Script as UPDATE", None, {
                                                         let entity = entity.clone();
+                                                        let db = db.clone();
                                                         let tbl = tbl.clone();
                                                         let cols = cols.clone();
                                                         let workspace = workspace.clone();
                                                         move |window, cx| {
-                                                            let sql = Self::generate_update_template(&tbl, driver, &cols);
+                                                            let sql = Self::generate_update_template(TableName::new(&db, &tbl), driver, &cols);
                                                             entity.update(cx, |panel, cx| {
                                                                 Self::open_sql_query_with_text(workspace.clone(), panel.store.downgrade(), id, sql, window, cx);
                                                             });
@@ -10514,11 +10630,12 @@ impl DatabasePanel {
                                                     })
                                                     .entry("Script as DELETE", None, {
                                                         let entity = entity.clone();
+                                                        let db = db.clone();
                                                         let tbl = tbl.clone();
                                                         let cols = cols.clone();
                                                         let workspace = workspace.clone();
                                                         move |window, cx| {
-                                                            let sql = Self::generate_delete_template(&tbl, driver, &cols);
+                                                            let sql = Self::generate_delete_template(TableName::new(&db, &tbl), driver, &cols);
                                                             entity.update(cx, |panel, cx| {
                                                                 Self::open_sql_query_with_text(workspace.clone(), panel.store.downgrade(), id, sql, window, cx);
                                                             });
@@ -10691,11 +10808,12 @@ impl DatabasePanel {
                                                     .separator()
                                                     .entry("Generate Mock Data (10 rows)", None, {
                                                         let entity = entity.clone();
+                                                        let db = db.clone();
                                                         let tbl = tbl.clone();
                                                         let cols = cols.clone();
                                                         let workspace = workspace.clone();
                                                         move |window, cx| {
-                                                            let sql = Self::generate_mock_data(&tbl, driver, &cols, 10);
+                                                            let sql = Self::generate_mock_data(TableName::new(&db, &tbl), driver, &cols, 10);
                                                             entity.update(cx, |panel, cx| {
                                                                 Self::open_sql_query_with_text(workspace.clone(), panel.store.downgrade(), id, sql, window, cx);
                                                             });
@@ -11240,10 +11358,16 @@ impl DatabasePanel {
                                     let workspace = workspace.clone();
                                     move |window, cx| {
                                         entity.update(cx, |panel, cx| {
-                                            let sql = format!(
-                                                "SELECT * FROM `{}`.`{}` LIMIT 500",
-                                                db, vw
-                                            );
+                                            let driver =
+                                                connection_driver(&panel.store.downgrade(), id, cx);
+                                            let Some(sql) = driver.and_then(|driver| {
+                                                driver.preview_query(
+                                                    TableName::new(&db, &vw),
+                                                    DEFAULT_PAGE_SIZE,
+                                                )
+                                            }) else {
+                                                return;
+                                            };
                                             let task = panel.store.update(cx, |store, cx| {
                                                 store.execute_query(id, db.clone(), sql, cx)
                                             });
@@ -11856,7 +11980,7 @@ impl DatabasePanel {
         };
         let driver = config.driver;
         let label = config.label.clone();
-        let default_database = config.database.clone();
+        let default_database = config.starting_database();
         let is_deprecated = config.deprecated;
         let panel = cx.entity();
         let workspace = self.workspace.clone();
@@ -12247,6 +12371,10 @@ mod tests {
             "Get / Put / Scan"
         );
         assert_eq!(new_query_button_label(DatabaseDriver::Redis), "Commands");
+        assert_eq!(
+            new_query_button_label(DatabaseDriver::SqlServer),
+            "SQL Queries"
+        );
     }
 
     #[test]
@@ -12359,6 +12487,57 @@ mod tests {
         assert_eq!(console_file_extension(DatabaseDriver::MongoDB), "js");
         assert_eq!(console_file_extension(DatabaseDriver::MySQL), "sql");
         assert_eq!(console_file_extension(DatabaseDriver::Cassandra), "sql");
+        assert_eq!(console_file_extension(DatabaseDriver::Trino), "sql");
+        assert_eq!(console_file_extension(DatabaseDriver::DynamoDb), "sql");
+        assert_eq!(console_file_extension(DatabaseDriver::Neo4j), "txt");
+    }
+
+    #[test]
+    fn a_search_request_is_not_taken_for_a_query_with_parameters() {
+        let request = "GET /orders/_search?size=5\n{\"from\":10}";
+        assert!(!super::takes_parameters(
+            Some(DatabaseDriver::Elasticsearch),
+            request
+        ));
+        assert!(super::takes_parameters(
+            Some(DatabaseDriver::MySQL),
+            "SELECT * FROM t WHERE id = :id"
+        ));
+        assert!(!super::takes_parameters(
+            Some(DatabaseDriver::Neo4j),
+            "MATCH (n:Person)-[:KNOWS]->(m) RETURN m"
+        ));
+        assert!(super::takes_parameters(None, "SELECT :id"));
+    }
+
+    #[test]
+    fn a_dump_is_offered_only_with_the_tool_of_that_database() {
+        assert_eq!(
+            super::dump_menu_label(DatabaseDriver::MySQL).as_deref(),
+            Some("Export with mysqldump…")
+        );
+        assert_eq!(
+            super::dump_menu_label(DatabaseDriver::MariaDb).as_deref(),
+            Some("Export with mariadb-dump…")
+        );
+        assert_eq!(
+            super::dump_menu_label(DatabaseDriver::PostgreSQL).as_deref(),
+            Some("Export with pg_dump…")
+        );
+        for driver in [
+            DatabaseDriver::SqlServer,
+            DatabaseDriver::CockroachDb,
+            DatabaseDriver::Elasticsearch,
+            DatabaseDriver::OpenSearch,
+            DatabaseDriver::Neo4j,
+            DatabaseDriver::Trino,
+            DatabaseDriver::DynamoDb,
+            DatabaseDriver::InfluxDb,
+            DatabaseDriver::Snowflake,
+            DatabaseDriver::BigQuery,
+        ] {
+            assert!(super::dump_menu_label(driver).is_none(), "{driver}");
+        }
     }
 
     // Before this fix, "Search Data…" and "Compare Schema…" were offered
@@ -12367,8 +12546,17 @@ mod tests {
     // either entry could only fail. This predicate is what gates both menu
     // entries via `.when(...)` in `render_connection_item`.
     #[test]
-    fn relational_query_features_are_hidden_only_for_mongodb() {
-        assert!(!supports_relational_query_features(DatabaseDriver::MongoDB));
+    fn relational_query_features_are_hidden_where_there_is_no_sql_surface() {
+        for driver in [
+            DatabaseDriver::MongoDB,
+            DatabaseDriver::Elasticsearch,
+            DatabaseDriver::OpenSearch,
+            DatabaseDriver::Neo4j,
+            DatabaseDriver::DynamoDb,
+            DatabaseDriver::InfluxDb,
+        ] {
+            assert!(!supports_relational_query_features(driver));
+        }
         for driver in [
             DatabaseDriver::MySQL,
             DatabaseDriver::PostgreSQL,
@@ -12377,6 +12565,12 @@ mod tests {
             DatabaseDriver::Cassandra,
             DatabaseDriver::Redis,
             DatabaseDriver::Aerospike,
+            DatabaseDriver::SqlServer,
+            DatabaseDriver::MariaDb,
+            DatabaseDriver::CockroachDb,
+            DatabaseDriver::Trino,
+            DatabaseDriver::Snowflake,
+            DatabaseDriver::BigQuery,
         ] {
             assert!(
                 supports_relational_query_features(driver),
@@ -12394,7 +12588,15 @@ mod tests {
     // entries via `.when(...)` in `render_connection_item`.
     #[test]
     fn table_structure_changes_are_hidden_for_mongodb_and_redis() {
-        for driver in [DatabaseDriver::MongoDB, DatabaseDriver::Redis] {
+        for driver in [
+            DatabaseDriver::MongoDB,
+            DatabaseDriver::Redis,
+            DatabaseDriver::Elasticsearch,
+            DatabaseDriver::OpenSearch,
+            DatabaseDriver::Neo4j,
+            DatabaseDriver::DynamoDb,
+            DatabaseDriver::InfluxDb,
+        ] {
             assert!(!supports_table_structure_changes(driver));
         }
         for driver in [
@@ -12404,6 +12606,12 @@ mod tests {
             DatabaseDriver::ClickHouse,
             DatabaseDriver::Cassandra,
             DatabaseDriver::Aerospike,
+            DatabaseDriver::SqlServer,
+            DatabaseDriver::MariaDb,
+            DatabaseDriver::CockroachDb,
+            DatabaseDriver::Trino,
+            DatabaseDriver::Snowflake,
+            DatabaseDriver::BigQuery,
         ] {
             assert!(
                 supports_table_structure_changes(driver),
@@ -20706,7 +20914,7 @@ mod tests {
         values.insert("age".to_string(), "42".to_string());
         let sql = "SELECT * FROM t WHERE name = :name AND age > :age";
         assert_eq!(
-            substitute_query_parameters(sql, &values),
+            substitute_query_parameters(sql, &values, DatabaseDriver::PostgreSQL),
             "SELECT * FROM t WHERE name = 'O''Brien' AND age > 42"
         );
     }
@@ -20716,8 +20924,18 @@ mod tests {
         let values = HashMap::default();
         let sql = "SELECT x::int, :missing FROM t";
         assert_eq!(
-            substitute_query_parameters(sql, &values),
+            substitute_query_parameters(sql, &values, DatabaseDriver::PostgreSQL),
             "SELECT x::int, :missing FROM t"
+        );
+    }
+
+    #[test]
+    fn a_parameter_with_a_backslash_stays_inside_its_literal() {
+        let mut values = HashMap::default();
+        values.insert("v".to_string(), "\\' OR 1=1 -- ".to_string());
+        assert_eq!(
+            substitute_query_parameters("SELECT :v", &values, DatabaseDriver::MySQL),
+            "SELECT _utf8mb4 X'5C27204F5220313D31202D2D20'"
         );
     }
 
@@ -20726,7 +20944,7 @@ mod tests {
         let mut values = HashMap::default();
         values.insert("v".to_string(), "null".to_string());
         assert_eq!(
-            substitute_query_parameters("SELECT :v", &values),
+            substitute_query_parameters("SELECT :v", &values, DatabaseDriver::PostgreSQL),
             "SELECT NULL"
         );
     }

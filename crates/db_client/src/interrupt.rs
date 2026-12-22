@@ -63,6 +63,9 @@ pub struct StatementTracker {
     /// another, never hand the server the same tag.
     owner: String,
     running: Mutex<Option<RunningStatement>>,
+    /// The tag of the statement whose session this connection has asked the
+    /// server to end.
+    ended_session_of: Mutex<Option<String>>,
 }
 
 /// A statement's place in line, taken before it waits for the connection.
@@ -86,7 +89,29 @@ impl StatementTracker {
             next_tag: AtomicU64::new(0),
             owner: uuid::Uuid::new_v4().simple().to_string(),
             running: Mutex::new(None),
+            ended_session_of: Mutex::new(None),
         }
+    }
+
+    /// Notes that the session running `tag` is about to be ended on purpose.
+    /// Called before the server is asked: the statement can lose its connection
+    /// before the answer to the request is back.
+    pub fn session_is_being_ended(&self, tag: &str) {
+        *self.lock_ended_session() = Some(tag.to_string());
+    }
+
+    /// Takes the note back when the server did not end the session after all.
+    pub fn session_was_kept(&self, tag: &str) {
+        let mut ended = self.lock_ended_session();
+        if ended.as_deref() == Some(tag) {
+            *ended = None;
+        }
+    }
+
+    fn lock_ended_session(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.ended_session_of
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Takes a place in line. Called before waiting for the connection, so a
@@ -166,6 +191,28 @@ impl RunningGuard<'_> {
     pub fn was_cancelled(&self) -> bool {
         self.tracker.generation.load(Ordering::SeqCst) != self.arrival.generation
     }
+
+    /// What the statement's error means to whoever waits for it. A connection
+    /// lost while this very statement's session was being ended is the stop that
+    /// was asked for; one lost at any other time stays the error it is.
+    pub fn explained(&self, error: anyhow::Error) -> anyhow::Error {
+        let session_was_ended =
+            self.tracker.lock_ended_session().as_deref() == Some(self.tag.as_str());
+        if session_was_ended && lost_its_connection(&error) {
+            log::debug!("the statement's session was ended on request: {error:#}");
+            return StatementCancelled.into();
+        }
+        error
+    }
+}
+
+fn lost_its_connection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::Tls(_))
+        )
+    })
 }
 
 impl Drop for RunningGuard<'_> {
@@ -320,6 +367,43 @@ mod tests {
     fn the_tag_goes_in_front_as_a_comment_and_nothing_without_one() {
         assert_eq!(tag_comment(Some("zed-run-1")), "/* zed-run-1 */ ");
         assert_eq!(tag_comment(None), "");
+    }
+
+    #[test]
+    fn a_connection_lost_to_ending_the_session_is_the_stop_and_any_other_is_an_error() {
+        // What sqlx reports when the server closes the socket.
+        let lost = || {
+            anyhow::Error::new(sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "expected to read 5 bytes, got 0 bytes at EOF",
+            )))
+            .context("Query execution failed")
+        };
+        let tracker = StatementTracker::new();
+        let guard = tracker.start(tracker.arrive()).expect("it starts");
+        assert!(!is_interruption(&guard.explained(lost())));
+
+        // Asking to stop the statement alone does not end its session.
+        tracker.cancel();
+        assert!(!is_interruption(&guard.explained(lost())));
+
+        tracker.session_is_being_ended(guard.tag());
+        assert!(is_interruption(&guard.explained(lost())));
+        assert!(
+            !is_interruption(&guard.explained(anyhow::Error::new(sqlx::Error::RowNotFound))),
+            "an error of the statement's own is not hidden"
+        );
+
+        tracker.session_was_kept(guard.tag());
+        assert!(!is_interruption(&guard.explained(lost())));
+
+        tracker.session_is_being_ended(guard.tag());
+        drop(guard);
+        let next = tracker.start(tracker.arrive()).expect("it starts");
+        assert!(
+            !is_interruption(&next.explained(lost())),
+            "the next statement lost its connection by itself"
+        );
     }
 
     #[test]

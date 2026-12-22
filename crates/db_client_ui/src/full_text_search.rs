@@ -1,5 +1,5 @@
 use db_client::schema::{ColumnInfo, QueryResult};
-use db_client::{ConnectionId, DatabaseDriver};
+use db_client::{ConnectionId, DatabaseDriver, RowSelection, TableName};
 use editor::Editor;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
@@ -92,14 +92,58 @@ fn is_searchable_clickhouse_column_type(data_type: &str) -> bool {
     remaining == "string" || remaining.starts_with("fixedstring(")
 }
 
+/// Whether SQL Server's `LIKE` accepts a column of `data_type`. An allowlist
+/// too: `xml`, `image`, `geography`, `hierarchyid` and `sql_variant` are refused
+/// by `LIKE` with an error that would end the whole search.
+fn is_searchable_sql_server_column_type(data_type: &str) -> bool {
+    let lower = data_type.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or_default().trim();
+    matches!(
+        base,
+        "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext" | "sysname"
+    )
+}
+
+/// Whether Trino's `LIKE` accepts a column of `data_type`: it converts nothing to
+/// text by itself.
+fn is_searchable_trino_column_type(data_type: &str) -> bool {
+    let lower = data_type.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or_default().trim();
+    matches!(base, "char" | "varchar")
+}
+
+/// Whether the column is text in Snowflake or BigQuery. Neither compares anything
+/// else with a pattern, or it does so by reading a number as text, row by row.
+fn is_searchable_warehouse_column_type(data_type: &str) -> bool {
+    let lower = data_type.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or_default().trim();
+    matches!(base, "char" | "varchar" | "text" | "string")
+}
+
 /// Whether `data_type` is worth `LIKE`-searching for `driver`, dispatching to
-/// the ClickHouse-specific allowlist above where the generic blocklist
-/// doesn't fit (see `is_searchable_clickhouse_column_type`).
+/// an allowlist of its own where the generic blocklist doesn't fit.
 fn is_searchable_for_driver(driver: DatabaseDriver, data_type: &str) -> bool {
-    if driver == DatabaseDriver::ClickHouse {
-        is_searchable_clickhouse_column_type(data_type)
-    } else {
-        is_searchable_column_type(data_type)
+    match driver {
+        DatabaseDriver::ClickHouse => is_searchable_clickhouse_column_type(data_type),
+        DatabaseDriver::SqlServer => is_searchable_sql_server_column_type(data_type),
+        DatabaseDriver::Trino => is_searchable_trino_column_type(data_type),
+        DatabaseDriver::Snowflake | DatabaseDriver::BigQuery => {
+            is_searchable_warehouse_column_type(data_type)
+        }
+        DatabaseDriver::MySQL
+        | DatabaseDriver::PostgreSQL
+        | DatabaseDriver::SQLite
+        | DatabaseDriver::Redis
+        | DatabaseDriver::MongoDB
+        | DatabaseDriver::Cassandra
+        | DatabaseDriver::Aerospike
+        | DatabaseDriver::MariaDb
+        | DatabaseDriver::CockroachDb
+        | DatabaseDriver::Elasticsearch
+        | DatabaseDriver::OpenSearch
+        | DatabaseDriver::Neo4j
+        | DatabaseDriver::DynamoDb
+        | DatabaseDriver::InfluxDb => is_searchable_column_type(data_type),
     }
 }
 
@@ -136,9 +180,9 @@ pub struct SearchQuery {
 /// bounded window of the table with no `WHERE` clause at all (always valid
 /// CQL) and returns `client_filter_term` so the caller matches the term
 /// against the fetched rows itself.
-pub fn build_search_query(
+pub fn build_search_query<'a>(
     driver: DatabaseDriver,
-    table: &str,
+    table: impl Into<TableName<'a>>,
     columns: &[ColumnInfo],
     term: &str,
     cap: usize,
@@ -150,8 +194,9 @@ pub fn build_search_query(
     if searchable.is_empty() {
         return None;
     }
-    let quoted_table = driver.quote_identifier(table);
+    let table = table.into();
     if driver == DatabaseDriver::Cassandra {
+        let quoted_table = driver.quote_table(table);
         let scan_cap = cap
             .saturating_mul(CASSANDRA_SCAN_MULTIPLIER)
             .min(CASSANDRA_MAX_SCAN);
@@ -160,26 +205,41 @@ pub fn build_search_query(
             client_filter_term: Some(term.to_string()),
         });
     }
-    let escaped_term = term
+    let mut escaped_term = term
         .replace('\\', "\\\\")
         .replace('%', "\\%")
-        .replace('_', "\\_")
-        .replace('\'', "''");
+        .replace('_', "\\_");
+    // SQL Server also has `[a-z]` in its patterns. It, Trino and Snowflake have no
+    // escape character until one is named.
+    if driver == DatabaseDriver::SqlServer {
+        escaped_term = escaped_term.replace('[', "\\[");
+    }
+    let escape_clause = if matches!(
+        driver,
+        DatabaseDriver::SqlServer | DatabaseDriver::Trino | DatabaseDriver::Snowflake
+    ) {
+        format!(" ESCAPE {}", driver.quote_string("\\"))
+    } else {
+        String::new()
+    };
+    let pattern = driver.quote_string(&format!("%{escaped_term}%"));
     let conditions: Vec<String> = searchable
         .iter()
         .map(|column| {
             format!(
-                "{} LIKE '%{}%'",
-                driver.quote_identifier(&column.name),
-                escaped_term
+                "{} LIKE {pattern}{escape_clause}",
+                driver.quote_identifier(&column.name)
             )
         })
         .collect();
+    let sql = driver.select_rows(RowSelection {
+        table,
+        filter: Some(&conditions.join(" OR ")),
+        order_by: &[],
+        limit: cap,
+    })?;
     Some(SearchQuery {
-        sql: format!(
-            "SELECT * FROM {quoted_table} WHERE {} LIMIT {cap}",
-            conditions.join(" OR ")
-        ),
+        sql,
         client_filter_term: None,
     })
 }
@@ -324,8 +384,13 @@ impl FullTextSearchView {
                     .map(|column| column.name.clone())
                     .collect();
 
-                let query =
-                    build_search_query(driver, &table, &columns, &term, SEARCH_ROW_CAP_PER_TABLE);
+                let query = build_search_query(
+                    driver,
+                    TableName::new(&database, &table),
+                    &columns,
+                    &term,
+                    SEARCH_ROW_CAP_PER_TABLE,
+                );
                 let outcome = match &query {
                     Some(query) => {
                         let query_task = store.update(cx, |store, cx| {
@@ -691,8 +756,72 @@ mod tests {
         let query = build_search_query(DatabaseDriver::MySQL, "users", &columns, "50%", 20)
             .expect("a text column exists so a query must be built");
         assert_eq!(
+            query.sql, "SELECT * FROM `users` WHERE `name` LIKE _utf8mb4 X'2535305C2525' LIMIT 20",
+            "the pattern %50\\%% in a form that no mode of the server changes"
+        );
+    }
+
+    #[test]
+    fn build_search_query_for_sql_server_escapes_its_own_wildcards() {
+        let columns = vec![
+            column("name", "nvarchar(50)"),
+            column("code", "varchar(max)"),
+            column("body", "xml"),
+            column("place", "geography"),
+            column("id", "uniqueidentifier"),
+        ];
+        let query = build_search_query(
+            DatabaseDriver::SqlServer,
+            TableName::new("sales", "users"),
+            &columns,
+            "[5%]",
+            20,
+        )
+        .expect("two text columns");
+        assert_eq!(
             query.sql,
-            "SELECT * FROM `users` WHERE `name` LIKE '%50\\%%' LIMIT 20"
+            "SELECT TOP (20) * FROM [sales].[users] WHERE [name] LIKE '%\\[5\\%]%' ESCAPE '\\' OR [code] LIKE '%\\[5\\%]%' ESCAPE '\\'"
+        );
+    }
+
+    #[test]
+    fn build_search_query_for_trino_names_its_escape_character() {
+        let columns = vec![
+            column("name", "varchar(50)"),
+            column("id", "bigint"),
+            column("tags", "array(varchar)"),
+        ];
+        let query = build_search_query(DatabaseDriver::Trino, "users", &columns, "5%", 20)
+            .expect("one text column");
+        assert_eq!(
+            query.sql,
+            "SELECT * FROM \"users\" WHERE \"name\" LIKE '%5\\%%' ESCAPE '\\' LIMIT 20"
+        );
+    }
+
+    #[test]
+    fn build_search_query_for_a_warehouse_writes_its_backslashes_twice() {
+        let columns = vec![
+            column("NAME", "VARCHAR(50)"),
+            column("ID", "NUMBER(38,0)"),
+            column("DATA", "VARIANT"),
+        ];
+        let query = build_search_query(DatabaseDriver::Snowflake, "USERS", &columns, "5%", 20)
+            .expect("one text column");
+        assert_eq!(
+            query.sql,
+            "SELECT * FROM \"USERS\" WHERE \"NAME\" LIKE '%5\\\\%%' ESCAPE '\\\\' LIMIT 20"
+        );
+        let columns = vec![
+            column("name", "STRING"),
+            column("tags", "ARRAY<STRING>"),
+            column("id", "INT64"),
+        ];
+        let query = build_search_query(DatabaseDriver::BigQuery, "users", &columns, "5%", 20)
+            .expect("one text column");
+        assert_eq!(
+            query.sql,
+            "SELECT * FROM `users` WHERE `name` LIKE '%5\\\\%%' LIMIT 20"
         );
     }
 

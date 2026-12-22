@@ -6,13 +6,19 @@ use db_client::{
     ConnectionConfig, ConnectionId, DatabaseDriver, FkInfo, Folder, FolderId,
     KubernetesRelayCommand, KubernetesRelayCommandKind, KubernetesTarget, KubernetesTargetKind,
     KubernetesTunnel, KubernetesTunnelMode, KubernetesTunnelModeKind, MAX_FOLDER_DEPTH,
-    RuntimeProvider, SshAuth, SshAuthMethod, SshTunnel,
+    ReadOnlyProvider, RuntimeProvider, SshAuth, SshAuthMethod, SshTunnel,
     aerospike_provider::AerospikeProvider,
+    bigquery::BigQueryProvider,
     cassandra_provider::CassandraProvider,
     clickhouse::ClickHouseProvider,
+    dynamodb::DynamoDbProvider,
+    elasticsearch::ElasticsearchProvider,
+    influxdb::InfluxDbProvider,
     interrupt::{Interrupt, Interrupted},
     mongo_provider::MongoProvider,
+    mssql::MssqlProvider,
     mysql::MySqlProvider,
+    neo4j::Neo4jProvider,
     on_runtime,
     postgres::PostgresProvider,
     provider::DbProvider,
@@ -21,7 +27,9 @@ use db_client::{
         CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, IndexInfo, ProcedureInfo,
         SequenceInfo, TableInfo, TriggerInfo, UserInfo,
     },
+    snowflake::SnowflakeProvider,
     sqlite::SqliteProvider,
+    trino::TrinoProvider,
 };
 use futures::FutureExt as _;
 use futures::channel::oneshot;
@@ -222,7 +230,37 @@ fn writes(driver: DatabaseDriver, text: &str) -> bool {
     match driver {
         DatabaseDriver::MongoDB => db_client::mongo_provider::check_read_only(text).is_err(),
         DatabaseDriver::Redis => db_client::read_only::check_redis(text).is_err(),
-        _ => crate::db_agent_tools::requires_confirmation(text),
+        // Not known here: a request writes or reads by its address, which only
+        // the provider can work out.
+        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => false,
+        DatabaseDriver::MySQL
+        | DatabaseDriver::PostgreSQL
+        | DatabaseDriver::SQLite
+        | DatabaseDriver::ClickHouse
+        | DatabaseDriver::Cassandra
+        | DatabaseDriver::Aerospike
+        | DatabaseDriver::SqlServer
+        | DatabaseDriver::MariaDb
+        | DatabaseDriver::CockroachDb
+        | DatabaseDriver::Neo4j
+        | DatabaseDriver::Trino
+        | DatabaseDriver::DynamoDb
+        | DatabaseDriver::InfluxDb
+        | DatabaseDriver::Snowflake
+        | DatabaseDriver::BigQuery => crate::db_agent_tools::requires_confirmation(text, driver),
+    }
+}
+
+/// Puts the provider of a read-only connection behind one that does not write.
+///
+/// [`writes`] only looks at words, and it is asked where a statement is typed.
+/// This holds for whoever takes the provider and runs something on it: an
+/// export, a copy, a comparison.
+fn guarded(config: &ConnectionConfig, provider: Arc<dyn DbProvider>) -> Arc<dyn DbProvider> {
+    if config.read_only {
+        Arc::new(ReadOnlyProvider::new(provider))
+    } else {
+        provider
     }
 }
 
@@ -1098,7 +1136,7 @@ impl DatabaseStore {
         // indeterminate spinner instead of showing a stale fraction until it
         // reaches the column-loading phase and recomputes its own total.
         self.schema_load_progress.remove(&id);
-        let preferred_database = conn.config.database.clone().filter(|d| !d.is_empty());
+        let preferred_database = conn.config.starting_database().filter(|d| !d.is_empty());
 
         cx.spawn(async move |this, cx| {
             // Captured out here so the failure handling below can tell whether
@@ -1480,7 +1518,7 @@ impl DatabaseStore {
         let already_connected = conn.provider.is_some();
         let database = database
             .filter(|database| !database.is_empty())
-            .or_else(|| conn.config.database.clone())
+            .or_else(|| conn.config.starting_database())
             .unwrap_or_default();
 
         cx.spawn(async move |this, cx| {
@@ -1522,11 +1560,11 @@ impl DatabaseStore {
             )));
         };
         let id = conn.config.id;
-        // PostgreSQL takes a schema here, not a database: the connection is
-        // already to its database, and naming that as the schema would hide
-        // every table in `public`.
+        // PostgreSQL and its kin take a schema here, not a database: the
+        // connection is already to its database, and naming that as the schema
+        // would hide every table in `public`.
         let default_database = match conn.config.driver {
-            DatabaseDriver::PostgreSQL => None,
+            driver if driver.default_schema().is_some() => None,
             _ => conn.config.database.clone(),
         };
         let database = database
@@ -1568,6 +1606,11 @@ impl DatabaseStore {
         cx: &mut Context<Self>,
     ) {
         if let Some(connection) = self.connections.iter_mut().find(|c| c.config.id == id) {
+            // The tree lists schemas here, and a statement always spells its own
+            // out. Kept as the database, one would break the next reconnect.
+            if connection.config.driver == DatabaseDriver::SqlServer {
+                return;
+            }
             connection.config.database = Some(database);
             cx.notify();
         }
@@ -1594,6 +1637,7 @@ impl DatabaseStore {
         // Mirrors a real connect, including the epoch bump, so calling this
         // twice for one id reconnects it rather than adding a duplicate row.
         let epoch = self.connection_epoch(id).unwrap_or(0) + 1;
+        let provider = guarded(&config, provider);
         let mut conn = ActiveConnection::new(config);
         conn.status = ConnectionStatus::Connected;
         conn.provider = Some(provider);
@@ -2856,6 +2900,21 @@ impl DatabaseStore {
         })
     }
 
+    /// Refuses what would only fail halfway on a connection marked read-only,
+    /// such as an import.
+    pub fn check_may_write(&self, id: ConnectionId) -> Result<()> {
+        match self
+            .connections
+            .iter()
+            .find(|connection| connection.config.id == id)
+        {
+            Some(connection) if connection.config.read_only => {
+                Err(read_only_error(&connection.config.label))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn execute_query(
         &mut self,
         id: ConnectionId,
@@ -3513,11 +3572,11 @@ async fn build_provider(
     };
 
     let raw: Arc<dyn DbProvider> = match effective_config.driver {
-        DatabaseDriver::MySQL => {
+        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => {
             let config = effective_config.clone();
             Arc::new(on_runtime(async move { MySqlProvider::connect(&config).await }).await?)
         }
-        DatabaseDriver::PostgreSQL => {
+        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => {
             let config = effective_config.clone();
             Arc::new(on_runtime(async move { PostgresProvider::connect(&config).await }).await?)
         }
@@ -3545,8 +3604,42 @@ async fn build_provider(
             let config = effective_config.clone();
             Arc::new(on_runtime(async move { AerospikeProvider::connect(&config).await }).await?)
         }
+        DatabaseDriver::SqlServer => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { MssqlProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => {
+            let config = effective_config.clone();
+            Arc::new(
+                on_runtime(async move { ElasticsearchProvider::connect(&config).await }).await?,
+            )
+        }
+        DatabaseDriver::Neo4j => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { Neo4jProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::Trino => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { TrinoProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::DynamoDb => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { DynamoDbProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::InfluxDb => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { InfluxDbProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::Snowflake => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { SnowflakeProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::BigQuery => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { BigQueryProvider::connect(&config).await }).await?)
+        }
     };
-    let provider: Arc<dyn DbProvider> = Arc::new(RuntimeProvider::new(raw));
+    let provider = guarded(config, Arc::new(RuntimeProvider::new(raw)));
     Ok((provider, tunnel))
 }
 
@@ -4101,6 +4194,24 @@ mod tests {
         assert!(redacted.password.is_empty());
         assert_eq!(redacted.username, config.username);
         assert_eq!(redacted.id, config.id);
+    }
+
+    /// The passphrase and the pasted key travel in the password, and the file with
+    /// the secret is known by its path alone.
+    #[test]
+    fn the_secret_of_a_cloud_warehouse_is_not_written_down() {
+        for driver in [DatabaseDriver::Snowflake, DatabaseDriver::BigQuery] {
+            let config = ConnectionConfig {
+                driver,
+                password: "{\"private_key\":\"secret\"}".to_string(),
+                credentials_path: Some("~/keys/key.json".to_string()),
+                ..ConnectionConfig::default()
+            };
+            let written =
+                serde_json::to_string(&redact_password(&config)).expect("a connection is saved");
+            assert!(!written.contains("secret"), "{written}");
+            assert!(written.contains("~/keys/key.json"), "{written}");
+        }
     }
 
     #[test]
@@ -5415,6 +5526,13 @@ mod tests {
                 raw_documents: None,
             })
         }
+        async fn execute_guarded(
+            &self,
+            database: &str,
+            sql: &str,
+        ) -> Result<db_client::schema::QueryResult> {
+            self.execute_query(database, sql).await
+        }
         async fn get_table_ddl(&self, _database: &str, _table: &str) -> Result<String> {
             Ok(String::new())
         }
@@ -5563,10 +5681,145 @@ mod tests {
         }
     }
 
-    /// A read-only MongoDB or Redis connection reads in its own language and
-    /// still refuses a write, `aggregate` into a collection included.
+    /// Whether a request to a search engine writes depends on its address, so on
+    /// a read-only connection every one goes the way the provider guards.
     #[gpui::test]
-    async fn a_read_only_connection_reads_mongo_and_redis_in_their_own_language(
+    async fn a_read_only_search_connection_leaves_the_check_to_the_provider(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for (driver, read_only, guarded) in [
+            (DatabaseDriver::Elasticsearch, true, 1),
+            (DatabaseDriver::OpenSearch, true, 1),
+            (DatabaseDriver::OpenSearch, false, 0),
+        ] {
+            let console_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let read_only_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut config = ConnectionConfig::default();
+            config.driver = driver;
+            config.read_only = read_only;
+            let id = config.id;
+            let store = cx.new(DatabaseStore::new);
+            store.update(cx, |store, cx| {
+                store.add_connected_for_test(
+                    config,
+                    Arc::new(ReadOnlyTrackingProvider {
+                        offers_read_only: true,
+                        console_queries: console_queries.clone(),
+                        read_only_queries: read_only_queries.clone(),
+                    }),
+                    cx,
+                );
+            });
+            store
+                .update(cx, |store, cx| {
+                    store.execute_query(id, String::new(), "DELETE /orders".into(), cx)
+                })
+                .await
+                .expect("the provider answers");
+            let count = |queries: &std::sync::atomic::AtomicUsize| {
+                queries.load(std::sync::atomic::Ordering::SeqCst)
+            };
+            assert_eq!(count(&read_only_queries), guarded, "{driver}");
+            assert_eq!(count(&console_queries), 1 - guarded, "{driver}");
+        }
+    }
+
+    /// The words of a statement do not tell a write on every driver, so none of
+    /// them may reach a read-only connection the ordinary way, whether it is
+    /// typed in the console or streamed to a file.
+    #[gpui::test]
+    async fn everything_on_a_read_only_connection_goes_the_guarded_way(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let sql = "SELECT NEXT VALUE FOR dbo.order_ids";
+        for driver in [
+            DatabaseDriver::MySQL,
+            DatabaseDriver::MariaDb,
+            DatabaseDriver::PostgreSQL,
+            DatabaseDriver::CockroachDb,
+            DatabaseDriver::SQLite,
+            DatabaseDriver::ClickHouse,
+            DatabaseDriver::Cassandra,
+            DatabaseDriver::SqlServer,
+            DatabaseDriver::Trino,
+        ] {
+            let console_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let read_only_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut config = ConnectionConfig::default();
+            config.driver = driver;
+            config.read_only = true;
+            let id = config.id;
+            let store = cx.new(DatabaseStore::new);
+            store.update(cx, |store, cx| {
+                store.add_connected_for_test(
+                    config,
+                    Arc::new(ReadOnlyTrackingProvider {
+                        offers_read_only: true,
+                        console_queries: console_queries.clone(),
+                        read_only_queries: read_only_queries.clone(),
+                    }),
+                    cx,
+                );
+                assert!(store.check_may_write(id).is_err());
+            });
+            store
+                .update(cx, |store, cx| {
+                    store.execute_query(id, String::new(), sql.into(), cx)
+                })
+                .await
+                .expect("the provider answers");
+
+            let provider = store
+                .read_with(cx, |store, _| {
+                    store
+                        .connections()
+                        .first()
+                        .and_then(|connection| connection.provider.clone())
+                })
+                .expect("it is connected");
+            let path = std::env::temp_dir().join(format!(
+                "db_client_guarded_export_{}.csv",
+                uuid::Uuid::new_v4()
+            ));
+            cx.update(|cx| {
+                crate::execute_to_file::spawn_execute_to_file(
+                    provider,
+                    String::new(),
+                    sql.into(),
+                    path.clone(),
+                    crate::execute_to_file::ExecuteToFileFormat::Csv,
+                    Arc::default(),
+                    cx,
+                )
+            })
+            .await
+            .expect("the export runs");
+            std::fs::remove_file(&path).expect("the export left a file");
+
+            let count = |queries: &std::sync::atomic::AtomicUsize| {
+                queries.load(std::sync::atomic::Ordering::SeqCst)
+            };
+            assert_eq!(count(&read_only_queries), 2, "{driver}");
+            assert_eq!(count(&console_queries), 0, "{driver}");
+        }
+    }
+
+    #[test]
+    fn a_sql_server_write_is_told_from_a_read() {
+        assert!(super::writes(
+            DatabaseDriver::SqlServer,
+            "SELECT * INTO copy FROM t"
+        ));
+        assert!(!super::writes(
+            DatabaseDriver::SqlServer,
+            "SELECT [it's] FROM t"
+        ));
+    }
+
+    /// A read-only connection reads in its own language and still refuses a write,
+    /// MongoDB's `aggregate` into a collection included.
+    #[gpui::test]
+    async fn a_read_only_connection_reads_and_refuses_in_its_own_language(
         cx: &mut gpui::TestAppContext,
     ) {
         for (driver, reads, writes) in [
@@ -5576,6 +5829,36 @@ mod tests {
                 "db.users.aggregate([{ $out: \"copy\" }])",
             ),
             (DatabaseDriver::Redis, "GET greeting", "SET greeting bye"),
+            (
+                DatabaseDriver::Neo4j,
+                "MATCH (n:Person) RETURN n.set",
+                "MATCH (n:Person) SET n.age = 1",
+            ),
+            (
+                DatabaseDriver::Trino,
+                "SELECT '\\' AS a, 'DROP' AS b",
+                "SELECT '\\'; DROP TABLE t",
+            ),
+            (
+                DatabaseDriver::InfluxDb,
+                "SHOW MEASUREMENTS",
+                "SELECT * FROM a WHERE b =~ /'/; DROP MEASUREMENT a; SELECT 'x'",
+            ),
+            (
+                DatabaseDriver::DynamoDb,
+                "SELECT * FROM \"orders\"",
+                "INSERT INTO \"orders\" VALUE {'id': 1}",
+            ),
+            (
+                DatabaseDriver::Snowflake,
+                "SELECT 'DROP' AS a FROM \"SET\"",
+                "SELECT $$'$$; DROP TABLE t; SELECT $$'$$",
+            ),
+            (
+                DatabaseDriver::BigQuery,
+                "SELECT `set` FROM `sales`.`orders`",
+                "SELECT '''a' '''; DROP TABLE t -- '",
+            ),
         ] {
             let mut config = ConnectionConfig::default();
             config.label = "prod".into();

@@ -232,6 +232,12 @@ impl DbProvider for AerospikeProvider {
         )
     }
 
+    /// There is no query that could write, so the answer is the same one: use the
+    /// form. What the form reads does not come through here.
+    async fn execute_read_only(&self, database: &str, query: &str) -> Result<QueryResult> {
+        self.execute_query(database, query).await
+    }
+
     async fn get_table_ddl(&self, database: &str, table: &str) -> Result<String> {
         let columns = self.describe_table(database, table).await?;
         let mut summary = format!(

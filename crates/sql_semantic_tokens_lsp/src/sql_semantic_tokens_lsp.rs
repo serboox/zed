@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use sqlparser::dialect::MySqlDialect;
+use sqlparser::dialect::{Dialect, GenericDialect, MsSqlDialect, MySqlDialect};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace};
 
 /// Looks up the `driver` of the connection a query console document belongs
@@ -143,13 +143,13 @@ const CQL_EXTRA_KEYWORDS: &[&str] = &[
 /// `CQL_EXTRA_KEYWORDS`) that sqlparser's tokenizer, being ANSI/MySQL
 /// oriented, does not know about and would otherwise leave classified as a
 /// plain variable.
-fn classify(token: &Token, is_cql: bool) -> Option<SemanticTokenKind> {
+fn classify(token: &Token, language: ConsoleLanguage) -> Option<SemanticTokenKind> {
     use sqlparser::keywords::Keyword;
 
     match token {
         Token::Word(word) => {
             let is_keyword = word.keyword != Keyword::NoKeyword
-                || (is_cql
+                || (language == ConsoleLanguage::Cql
                     && CQL_EXTRA_KEYWORDS
                         .iter()
                         .any(|kw| kw.eq_ignore_ascii_case(&word.value)));
@@ -249,21 +249,48 @@ fn split_span_by_line(
     tokens
 }
 
-/// Tokenizes `text` as MySQL-dialect SQL and returns semantic tokens, tolerating
+/// What the console of a connection is written in, as far as colouring cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleLanguage {
+    /// Every other SQL dialect: they share their strings and comments.
+    MySql,
+    Cql,
+    /// Quotes names in brackets, where an apostrophe opens no string.
+    TransactSql,
+    /// Gives a backslash in a string no meaning: `'C:\'` ends where it seems to.
+    StandardSql,
+}
+
+impl ConsoleLanguage {
+    /// Reads the driver's name the way the connections file spells it.
+    pub fn for_driver(driver: Option<&str>) -> Self {
+        match driver {
+            Some("Cassandra") => ConsoleLanguage::Cql,
+            Some("SqlServer") => ConsoleLanguage::TransactSql,
+            Some("Trino" | "DynamoDb") => ConsoleLanguage::StandardSql,
+            _ => ConsoleLanguage::MySql,
+        }
+    }
+}
+
+/// Tokenizes `text` as SQL and returns semantic tokens, tolerating
 /// malformed input: if the tokenizer errors partway through, the tokens
 /// collected up to that point are still returned instead of nothing.
 ///
-/// `is_cql` is set for buffers attached to a Cassandra/Scylla connection
-/// console; it only affects keyword classification (see `classify`), not
+/// `ConsoleLanguage::Cql` only affects keyword classification (see `classify`), not
 /// tokenization itself — sqlparser has no CQL dialect, so the underlying
 /// tokenizer stays MySQL-oriented. One consequence: a bare UUID literal
 /// (`8f14e45f-...`) is split into Number/Word/Minus tokens instead of being
 /// recognized as a single value, since sqlparser reads the hyphens as the
 /// subtraction operator. This is a cosmetic fragmentation of the highlight,
 /// not a parsing error — the query text itself is untouched.
-pub fn tokenize(text: &str, is_cql: bool) -> Vec<RawToken> {
-    let dialect = MySqlDialect {};
-    let mut tokenizer = Tokenizer::new(&dialect, text);
+pub fn tokenize(text: &str, language: ConsoleLanguage) -> Vec<RawToken> {
+    let dialect: &dyn Dialect = match language {
+        ConsoleLanguage::MySql | ConsoleLanguage::Cql => &MySqlDialect {},
+        ConsoleLanguage::TransactSql => &MsSqlDialect {},
+        ConsoleLanguage::StandardSql => &GenericDialect {},
+    };
+    let mut tokenizer = Tokenizer::new(dialect, text);
     let mut spans: Vec<TokenWithSpan> = Vec::new();
     // Deliberately ignore the Result: per sqlparser's own documentation, `buf`
     // already contains every token successfully parsed before the error, and
@@ -273,7 +300,7 @@ pub fn tokenize(text: &str, is_cql: bool) -> Vec<RawToken> {
     let lines = split_lines(text);
     let mut tokens = Vec::new();
     for token_with_span in &spans {
-        let Some(kind) = classify(&token_with_span.token, is_cql) else {
+        let Some(kind) = classify(&token_with_span.token, language) else {
             continue;
         };
         tokens.extend(split_span_by_line(
@@ -351,7 +378,7 @@ mod tests {
 
     #[test]
     fn second_select_after_malformed_php_embedded_query_is_still_a_keyword() {
-        let tokens = tokenize(BUG_REPORT_SQL, false);
+        let tokens = tokenize(BUG_REPORT_SQL, ConsoleLanguage::MySql);
 
         // Line 0 is the first `SELECT`; the second query (after the malformed
         // PHP-embedded WHERE clause and a blank line) starts on line 4.
@@ -370,7 +397,7 @@ mod tests {
     #[test]
     fn simple_valid_sql_is_tokenized_without_regressions() {
         let text = "SELECT * FROM t WHERE id = 'x';";
-        let tokens = tokenize(text, false);
+        let tokens = tokenize(text, ConsoleLanguage::MySql);
 
         // sqlparser's keyword list is intentionally broad (it includes words
         // like ID/NAME/VALUE that are contextual keywords in some dialects),
@@ -396,7 +423,8 @@ mod tests {
     fn cql_extra_keywords_are_classified_only_when_is_cql_is_true() {
         let text = "SELECT * FROM ks.t WHERE token(pk) > 0 AND ttl(val) < 3600 ALLOW FILTERING;";
 
-        let plain_keywords = keyword_tokens_on_line(&tokenize(text, false), text, 0);
+        let plain_keywords =
+            keyword_tokens_on_line(&tokenize(text, ConsoleLanguage::MySql), text, 0);
         assert!(
             !plain_keywords
                 .iter()
@@ -410,7 +438,7 @@ mod tests {
             "ALLOW must not be a keyword in plain SQL mode, got {plain_keywords:?}"
         );
 
-        let cql_keywords = keyword_tokens_on_line(&tokenize(text, true), text, 0);
+        let cql_keywords = keyword_tokens_on_line(&tokenize(text, ConsoleLanguage::Cql), text, 0);
         for expected in ["token", "ttl", "ALLOW", "FILTERING"] {
             assert!(
                 cql_keywords
@@ -419,6 +447,31 @@ mod tests {
                 "expected {expected:?} among CQL keyword tokens, got {cql_keywords:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_backslash_does_not_keep_a_string_of_trino_open() {
+        let text = "SELECT 'C:\\' FROM t WHERE a = 'x'";
+        for driver in ["Trino", "DynamoDb"] {
+            let strings = tokenize(text, ConsoleLanguage::for_driver(Some(driver)))
+                .into_iter()
+                .filter(|token| token.kind == SemanticTokenKind::String)
+                .count();
+            assert_eq!(strings, 2, "{driver}");
+        }
+    }
+
+    #[test]
+    fn an_apostrophe_in_a_bracketed_name_opens_no_string() {
+        let text = "SELECT [it's] FROM t WHERE a = 'x'";
+        let language = ConsoleLanguage::for_driver(Some("SqlServer"));
+        let strings: Vec<RawToken> = tokenize(text, language)
+            .into_iter()
+            .filter(|token| token.kind == SemanticTokenKind::String)
+            .collect();
+        assert_eq!(strings.len(), 1);
+        assert_eq!(strings[0].start_char_utf16 as usize, text.len() - 3);
+        assert_eq!(strings[0].length_utf16, 3);
     }
 
     #[test]

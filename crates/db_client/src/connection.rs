@@ -51,6 +51,17 @@ pub enum DatabaseDriver {
     MongoDB,
     Cassandra,
     Aerospike,
+    SqlServer,
+    MariaDb,
+    CockroachDb,
+    Elasticsearch,
+    OpenSearch,
+    Neo4j,
+    Trino,
+    DynamoDb,
+    InfluxDb,
+    Snowflake,
+    BigQuery,
 }
 
 impl fmt::Display for DatabaseDriver {
@@ -64,6 +75,17 @@ impl fmt::Display for DatabaseDriver {
             DatabaseDriver::MongoDB => write!(formatter, "MongoDB"),
             DatabaseDriver::Cassandra => write!(formatter, "Cassandra"),
             DatabaseDriver::Aerospike => write!(formatter, "Aerospike"),
+            DatabaseDriver::SqlServer => write!(formatter, "SQL Server"),
+            DatabaseDriver::MariaDb => write!(formatter, "MariaDB"),
+            DatabaseDriver::CockroachDb => write!(formatter, "CockroachDB"),
+            DatabaseDriver::Elasticsearch => write!(formatter, "Elasticsearch"),
+            DatabaseDriver::OpenSearch => write!(formatter, "OpenSearch"),
+            DatabaseDriver::Neo4j => write!(formatter, "Neo4j"),
+            DatabaseDriver::Trino => write!(formatter, "Trino"),
+            DatabaseDriver::DynamoDb => write!(formatter, "DynamoDB"),
+            DatabaseDriver::InfluxDb => write!(formatter, "InfluxDB"),
+            DatabaseDriver::Snowflake => write!(formatter, "Snowflake"),
+            DatabaseDriver::BigQuery => write!(formatter, "BigQuery"),
         }
     }
 }
@@ -72,10 +94,32 @@ impl DatabaseDriver {
     /// The SSL mode a new connection of this kind starts with. MySQL 8 lets a
     /// `caching_sha2_password` account in only over TLS until the server has
     /// cached its password, so an unencrypted default fails the first connect.
+    /// The others that start with `Require` are installed with TLS on. MariaDB
+    /// has it on by itself only since 11.4, and its accounts do not insist. Neo4j,
+    /// Trino and InfluxDB are installed without it, on the ports used here, and so is
+    /// DynamoDB Local; Amazon's own DynamoDB is reached over TLS whatever is chosen.
+    /// Snowflake and BigQuery are services on the internet with certificates that
+    /// anyone can check.
     pub fn default_ssl_mode(self) -> SslMode {
         match self {
-            DatabaseDriver::MySQL => SslMode::Require,
-            _ => SslMode::Disabled,
+            DatabaseDriver::MySQL
+            | DatabaseDriver::SqlServer
+            | DatabaseDriver::CockroachDb
+            | DatabaseDriver::Elasticsearch
+            | DatabaseDriver::OpenSearch => SslMode::Require,
+            DatabaseDriver::Snowflake | DatabaseDriver::BigQuery => SslMode::VerifyFull,
+            DatabaseDriver::PostgreSQL
+            | DatabaseDriver::SQLite
+            | DatabaseDriver::ClickHouse
+            | DatabaseDriver::Redis
+            | DatabaseDriver::MongoDB
+            | DatabaseDriver::Cassandra
+            | DatabaseDriver::Aerospike
+            | DatabaseDriver::MariaDb
+            | DatabaseDriver::Neo4j
+            | DatabaseDriver::Trino
+            | DatabaseDriver::DynamoDb
+            | DatabaseDriver::InfluxDb => SslMode::Disabled,
         }
     }
 
@@ -89,27 +133,51 @@ impl DatabaseDriver {
             DatabaseDriver::MongoDB => 27017,
             DatabaseDriver::Cassandra => 9042,
             DatabaseDriver::Aerospike => 3000,
+            DatabaseDriver::SqlServer => 1433,
+            DatabaseDriver::MariaDb => 3306,
+            DatabaseDriver::CockroachDb => 26257,
+            DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => 9200,
+            DatabaseDriver::Neo4j => 7474,
+            DatabaseDriver::Trino => 8080,
+            DatabaseDriver::DynamoDb => 8000,
+            DatabaseDriver::InfluxDb => 8086,
+            DatabaseDriver::Snowflake | DatabaseDriver::BigQuery => 443,
+        }
+    }
+
+    /// The host a new connection of this kind starts with: this machine, or the
+    /// address a service has for everybody.
+    pub fn default_host(self) -> &'static str {
+        match self {
+            DatabaseDriver::BigQuery => "bigquery.googleapis.com",
+            DatabaseDriver::Snowflake => "",
+            DatabaseDriver::MySQL
+            | DatabaseDriver::PostgreSQL
+            | DatabaseDriver::SQLite
+            | DatabaseDriver::ClickHouse
+            | DatabaseDriver::Redis
+            | DatabaseDriver::MongoDB
+            | DatabaseDriver::Cassandra
+            | DatabaseDriver::Aerospike
+            | DatabaseDriver::SqlServer
+            | DatabaseDriver::MariaDb
+            | DatabaseDriver::CockroachDb
+            | DatabaseDriver::Elasticsearch
+            | DatabaseDriver::OpenSearch
+            | DatabaseDriver::Neo4j
+            | DatabaseDriver::Trino
+            | DatabaseDriver::DynamoDb
+            | DatabaseDriver::InfluxDb => "127.0.0.1",
         }
     }
 
     pub fn is_file_based(self) -> bool {
         matches!(self, DatabaseDriver::SQLite)
     }
-
-    /// Quotes an identifier (table/column/database name) for use in a
-    /// generated SQL statement, escaping any embedded quote character by
-    /// doubling it. MySQL uses backticks; every other SQL driver here uses
-    /// ANSI double quotes.
-    pub fn quote_identifier(self, name: &str) -> String {
-        match self {
-            DatabaseDriver::MySQL => format!("`{}`", name.replace('`', "``")),
-            _ => format!("\"{}\"", name.replace('"', "\"\"")),
-        }
-    }
 }
 
 /// SSL/TLS mode for network drivers that support encrypted connections
-/// (MySQL, PostgreSQL). Maps onto each driver's native SSL mode enum at
+/// (see [`DatabaseDriver::supports_ssl_mode`]). Maps onto each driver's native SSL mode enum at
 /// connect time — see `DatabaseDriver`-specific connect-options builders.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SslMode {
@@ -271,9 +339,38 @@ pub struct ConnectionConfig {
     /// an accident.
     #[serde(default)]
     pub deprecated: bool,
+    /// The Snowflake warehouse that runs the queries, or the user's own default.
+    #[serde(default)]
+    pub warehouse: Option<String>,
+    /// The Snowflake role the queries run with, or the user's own default.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// A file with the secret itself: Snowflake's private key, whose passphrase is
+    /// `password`, or Google's key of a service account or application-default
+    /// credentials. Only the path is saved.
+    #[serde(default)]
+    pub credentials_path: Option<String>,
+    /// The Google Cloud project that pays for the queries, where it is not the one
+    /// that `database` names.
+    #[serde(default)]
+    pub billing_project: Option<String>,
+    /// BigQuery refuses, without a charge, a query that would be billed for more
+    /// than this many gibibytes. Zero means no limit.
+    #[serde(default = "default_billing_cap_gibibytes")]
+    pub billing_cap_gibibytes: u64,
 }
 
 impl ConnectionConfig {
+    /// The entry of the tree that a name without a database belongs to. On SQL
+    /// Server the tree lists the schemas of `database`, which is itself none of
+    /// them.
+    pub fn starting_database(&self) -> Option<String> {
+        match (self.driver, self.driver.default_schema()) {
+            (DatabaseDriver::SqlServer, Some(schema)) => Some(schema.to_string()),
+            _ => self.database.clone(),
+        }
+    }
+
     pub fn uses_ssh(&self) -> bool {
         self.ssh_host.is_some()
     }
@@ -308,6 +405,11 @@ fn default_transaction_idle_minutes() -> u64 {
 /// so is noticed rather than waited on.
 fn default_row_stall_seconds() -> u64 {
     60
+}
+
+/// A few cents at BigQuery's list price, and enough for most tables.
+fn default_billing_cap_gibibytes() -> u64 {
+    10
 }
 
 fn default_true() -> bool {
@@ -359,6 +461,11 @@ impl Default for ConnectionConfig {
             order: 0,
             env_color: None,
             read_only: false,
+            warehouse: None,
+            role: None,
+            credentials_path: None,
+            billing_project: None,
+            billing_cap_gibibytes: default_billing_cap_gibibytes(),
         }
     }
 }
@@ -367,26 +474,88 @@ impl Default for ConnectionConfig {
 mod tests {
     use super::*;
 
+    /// The names are in every saved connection file, so a renamed variant would
+    /// lose the reader's connections.
     #[test]
-    fn quote_identifier_uses_backticks_for_mysql_and_escapes_embedded_backticks() {
-        assert_eq!(DatabaseDriver::MySQL.quote_identifier("orders"), "`orders`");
-        assert_eq!(
-            DatabaseDriver::MySQL.quote_identifier("weird`name"),
-            "`weird``name`"
-        );
+    fn a_driver_is_saved_under_the_same_name_for_good() {
+        let names = [
+            "MySQL",
+            "PostgreSQL",
+            "SQLite",
+            "ClickHouse",
+            "Redis",
+            "MongoDB",
+            "Cassandra",
+            "Aerospike",
+            "SqlServer",
+            "MariaDb",
+            "CockroachDb",
+            "Elasticsearch",
+            "OpenSearch",
+            "Neo4j",
+            "Trino",
+            "DynamoDb",
+            "InfluxDb",
+            "Snowflake",
+            "BigQuery",
+        ];
+        assert_eq!(names.len(), DatabaseDriver::ALL.len());
+        for (driver, name) in DatabaseDriver::ALL.into_iter().zip(names) {
+            let saved = serde_json::to_string(&driver).expect("a driver is saved");
+            assert_eq!(saved, format!("\"{name}\""));
+            let loaded: DatabaseDriver = serde_json::from_str(&saved).expect("and loaded");
+            assert_eq!(loaded, driver);
+        }
     }
 
     #[test]
-    fn quote_identifier_uses_double_quotes_for_non_mysql_drivers_and_escapes_embedded_quotes() {
-        for driver in [
-            DatabaseDriver::PostgreSQL,
-            DatabaseDriver::SQLite,
-            DatabaseDriver::ClickHouse,
-            DatabaseDriver::Redis,
-            DatabaseDriver::Cassandra,
+    fn a_bare_name_on_sql_server_belongs_to_a_schema_and_not_to_the_database() {
+        let mut config = ConnectionConfig {
+            database: Some("shop".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(config.starting_database().as_deref(), Some("shop"));
+        config.driver = DatabaseDriver::SqlServer;
+        assert_eq!(config.starting_database().as_deref(), Some("dbo"));
+    }
+
+    #[test]
+    fn a_connection_saved_before_the_cloud_fields_still_loads() {
+        let mut saved =
+            serde_json::to_value(ConnectionConfig::default()).expect("a connection is saved");
+        let fields = saved.as_object_mut().expect("an object");
+        for name in [
+            "warehouse",
+            "role",
+            "credentials_path",
+            "billing_project",
+            "billing_cap_gibibytes",
         ] {
-            assert_eq!(driver.quote_identifier("orders"), "\"orders\"");
-            assert_eq!(driver.quote_identifier("weird\"name"), "\"weird\"\"name\"");
+            assert!(fields.remove(name).is_some(), "{name}");
+        }
+        let loaded: ConnectionConfig = serde_json::from_value(saved).expect("and loaded");
+        assert_eq!(loaded.warehouse, None);
+        assert_eq!(loaded.credentials_path, None);
+        assert_eq!(loaded.billing_cap_gibibytes, 10);
+    }
+
+    #[test]
+    fn new_drivers_start_on_their_own_port_and_name() {
+        for (driver, port, name) in [
+            (DatabaseDriver::SqlServer, 1433, "SQL Server"),
+            (DatabaseDriver::MariaDb, 3306, "MariaDB"),
+            (DatabaseDriver::CockroachDb, 26257, "CockroachDB"),
+            (DatabaseDriver::Elasticsearch, 9200, "Elasticsearch"),
+            (DatabaseDriver::OpenSearch, 9200, "OpenSearch"),
+            (DatabaseDriver::Neo4j, 7474, "Neo4j"),
+            (DatabaseDriver::Trino, 8080, "Trino"),
+            (DatabaseDriver::DynamoDb, 8000, "DynamoDB"),
+            (DatabaseDriver::InfluxDb, 8086, "InfluxDB"),
+            (DatabaseDriver::Snowflake, 443, "Snowflake"),
+            (DatabaseDriver::BigQuery, 443, "BigQuery"),
+        ] {
+            assert_eq!(driver.default_port(), port);
+            assert_eq!(driver.to_string(), name);
         }
     }
 }
