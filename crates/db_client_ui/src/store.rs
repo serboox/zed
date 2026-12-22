@@ -40,7 +40,6 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3863,13 +3862,10 @@ fn read_schema_snapshots(directory: &Path) -> HashMap<ConnectionId, Arc<SchemaCa
 /// the old one or the new one.
 fn save_schema_snapshot(directory: &Path, id: ConnectionId, snapshot: &SchemaCache) -> Result<()> {
     std::fs::create_dir_all(directory)?;
-    let path = schema_snapshot_path(directory, id);
-    let unfinished = path.with_extension("json.new");
-    let mut file = std::fs::File::create(&unfinished)?;
-    file.write_all(&serde_json::to_vec(snapshot)?)?;
-    file.sync_all()?;
-    std::fs::rename(&unfinished, &path)?;
-    Ok(())
+    zed_credentials_provider::replace_file(
+        &schema_snapshot_path(directory, id),
+        &serde_json::to_vec(snapshot)?,
+    )
 }
 
 fn remove_schema_snapshot(directory: &Path, id: ConnectionId) -> Result<()> {

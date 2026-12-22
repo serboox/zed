@@ -73,6 +73,10 @@ fn touched_at(_about: &std::fs::Metadata) -> i64 {
     0
 }
 
+/// Whether a file cannot change without its look changing. Only Unix keeps a
+/// time that a program cannot set back.
+pub(crate) const A_LOOK_TELLS_OF_EVERY_CHANGE: bool = cfg!(unix);
+
 fn nanoseconds(when: SystemTime) -> i64 {
     match when.duration_since(UNIX_EPOCH) {
         Ok(since) => i64::try_from(since.as_nanos()).unwrap_or(i64::MAX),
@@ -96,6 +100,11 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    /// Has the file read the next time, whatever it looks like.
+    pub(crate) fn distrust(&mut self) {
+        self.settled = false;
+    }
+
     pub(crate) fn is_indexed(&self) -> bool {
         self.contents.is_some()
     }
@@ -322,6 +331,9 @@ fn this_program() -> Option<&'static str> {
         let mut hash = Sha256::new();
         hash.update(about.len().to_le_bytes());
         hash.update(nanoseconds(about.modified().ok()?).to_le_bytes());
+        // An unpacked update keeps the time it was built at, and may have been
+        // built at the same time as another.
+        hash.update(touched_at(&about).to_le_bytes());
         hash.update(Shipped::languages().written().as_bytes());
         Some(
             hash.finalize()

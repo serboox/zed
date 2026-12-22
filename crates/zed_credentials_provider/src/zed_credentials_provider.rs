@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -48,8 +48,11 @@ pub fn global(cx: &App) -> Arc<dyn CredentialsProvider> {
 pub fn start_write(url: String, username: String, password: Vec<u8>, cx: &App) -> Task<Result<()>> {
     if uses_development_provider(cx) {
         let file = DEVELOPMENT_CREDENTIALS.clone();
-        cx.background_executor()
-            .spawn(async move { file.write(&url, &username, &password).map(|_| ()) })
+        let turn = file.next_turn();
+        cx.background_executor().spawn(async move {
+            file.write_in_turn(turn, &url, &username, &password)
+                .map(|_| ())
+        })
     } else {
         cx.write_credentials(&url, &username, &password)
     }
@@ -145,6 +148,9 @@ static DEVELOPMENT_CREDENTIALS: LazyLock<Arc<DevelopmentCredentialsFile>> = Lazy
 struct DevelopmentCredentialsFile {
     path: PathBuf,
     last_read: Mutex<Option<ReadCredentials>>,
+    turns: AtomicU64,
+    /// The latest turn that wrote each credential.
+    written_in: Mutex<HashMap<String, u64>>,
 }
 
 struct ReadCredentials {
@@ -158,7 +164,15 @@ impl DevelopmentCredentialsFile {
         Self {
             path,
             last_read: Mutex::new(None),
+            turns: AtomicU64::new(1),
+            written_in: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Taken where a write is asked for, since the threads that carry the writes
+    /// out may reach the file in another order.
+    fn next_turn(&self) -> u64 {
+        self.turns.fetch_add(1, Ordering::Relaxed)
     }
 
     fn load(&self) -> Result<Credentials> {
@@ -190,12 +204,20 @@ impl DevelopmentCredentialsFile {
         last_read.as_ref()?.credentials.get(url).cloned()
     }
 
-    /// Returns whether the file had to change.
-    fn write(&self, url: &str, username: &str, password: &[u8]) -> Result<bool> {
+    /// Returns whether the file had to change. It does not where a later turn
+    /// has already written this credential.
+    fn write_in_turn(&self, turn: u64, url: &str, username: &str, password: &[u8]) -> Result<bool> {
         let mut last_read = self
             .last_read
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut written_in = self
+            .written_in
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if written_in.get(url).is_some_and(|latest| *latest > turn) {
+            return Ok(false);
+        }
         // Read again rather than taken from `last_read`: another process may
         // have written since, and its credentials must survive this write.
         let mut credentials = self.load().unwrap_or_default();
@@ -205,11 +227,13 @@ impl DevelopmentCredentialsFile {
                 stored_username == username && stored_password == password
             })
         {
+            written_in.insert(url.to_string(), turn);
             return Ok(false);
         }
         credentials.insert(url.to_string(), (username.to_string(), password.to_vec()));
         *last_read = None;
         self.save(&credentials)?;
+        written_in.insert(url.to_string(), turn);
         Ok(true)
     }
 
@@ -232,7 +256,8 @@ impl DevelopmentCredentialsFile {
 }
 
 /// Replaces a file in one step, so that a reader or a crash sees either the old
-/// contents or the new ones and never a part of them.
+/// contents or the new ones and never a part of them. Once this returns, the new
+/// ones also survive a power cut.
 pub fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
     // A link to a file kept elsewhere stays a link: its target is replaced.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -248,7 +273,8 @@ pub fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
     let temporary_path = path.with_file_name(temporary_name);
 
     let written = write_new_file(&temporary_path, contents, &path)
-        .and_then(|()| std::fs::rename(&temporary_path, &path));
+        .and_then(|()| std::fs::rename(&temporary_path, &path))
+        .and_then(|()| sync_directory_of(&path));
     if written.is_err() {
         // Nothing to add to the error being returned when this fails as well.
         std::fs::remove_file(&temporary_path).ok();
@@ -264,7 +290,16 @@ fn write_new_file(path: &Path, contents: &[u8], replaces: &Path) -> std::io::Res
     if let Ok(metadata) = std::fs::metadata(replaces) {
         file.set_permissions(metadata.permissions())?;
     }
-    file.write_all(contents)
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+/// Makes a rename last. Only Unix can open a directory to ask for that.
+fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(directory) if cfg!(unix) => std::fs::File::open(directory)?.sync_all(),
+        _ => Ok(()),
+    }
 }
 
 /// A credentials provider that stores credentials in a local file.
@@ -302,8 +337,12 @@ impl CredentialsProvider for DevelopmentCredentialsProvider {
         let url = url.to_string();
         let username = username.to_string();
         let password = password.to_vec();
+        let turn = file.next_turn();
         cx.background_executor()
-            .spawn(async move { file.write(&url, &username, &password).map(|_| ()) })
+            .spawn(async move {
+                file.write_in_turn(turn, &url, &username, &password)
+                    .map(|_| ())
+            })
             .boxed_local()
     }
 
@@ -323,6 +362,12 @@ impl CredentialsProvider for DevelopmentCredentialsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl DevelopmentCredentialsFile {
+        fn write(&self, url: &str, username: &str, password: &[u8]) -> Result<bool> {
+            self.write_in_turn(self.next_turn(), url, username, password)
+        }
+    }
 
     /// A directory of its own for one test, removed when the test ends.
     struct TestDirectory(PathBuf);
@@ -387,6 +432,18 @@ mod tests {
         file.delete("one").unwrap();
         assert_eq!(file.read("one"), None);
         assert_eq!(file.read("two"), Some((String::new(), b"2".to_vec())));
+    }
+
+    #[test]
+    fn a_write_that_arrives_late_does_not_undo_a_newer_one() {
+        let directory = TestDirectory::new("late");
+        let file = directory.credentials_file();
+        let earlier = file.next_turn();
+        let later = file.next_turn();
+        assert!(file.write_in_turn(later, "one", "", b"new").unwrap());
+        assert!(!file.write_in_turn(earlier, "one", "", b"old").unwrap());
+        assert!(file.write_in_turn(earlier, "two", "", b"2").unwrap());
+        assert_eq!(file.read("one"), Some((String::new(), b"new".to_vec())));
     }
 
     #[test]

@@ -120,7 +120,10 @@ pub fn refresh_these(
         named.values().map(|path| path.to_path_buf()).collect(),
     );
     let are_there: HashSet<&PathBuf> = there.iter().collect();
-    let held = inventory::held_of(symbols, named.keys())?;
+    let mut held = inventory::held_of(symbols, named.keys())?;
+    if !inventory::A_LOOK_TELLS_OF_EVERY_CHANGE {
+        held.values_mut().for_each(inventory::Held::distrust);
+    }
     let mut gone = Vec::new();
     for (named, path) in &named {
         if are_there.contains(path) {
