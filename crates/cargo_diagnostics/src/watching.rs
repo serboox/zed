@@ -265,10 +265,10 @@ struct Answer {
 
 /// Checks the packages the scope names, or the whole workspace.
 ///
-/// A save checks the package it was made in and not the ones that depend on
-/// it: those are what makes a check of a large workspace cost minutes. What a
-/// change breaks elsewhere shows at the next whole check, which is the first
-/// one of a session and every one asked for by hand.
+/// A save checks the package it was made in and the ones that depend on it,
+/// unless there are many of those, as in a large workspace. What a change breaks
+/// there shows at the next whole check, which is the first one of a session and
+/// every one asked for by hand.
 async fn run_cargo_check(turn: &CheckTurn, reporting: &HashSet<PathBuf>) -> Result<Answer> {
     let cargo = which::which("cargo").context("cargo is not on PATH")?;
     let listed = turn

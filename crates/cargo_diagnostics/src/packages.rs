@@ -9,6 +9,11 @@ use serde::Deserialize;
 /// workspace, and on Windows it nears the longest command line allowed.
 const MOST_PACKAGES_NAMED: usize = 100;
 
+/// Up to this many packages that depend on the changed ones are checked with
+/// them. More of them are what makes a save in a large workspace cost minutes,
+/// so there they wait for the next whole check.
+const MOST_DEPENDENTS_CHECKED: usize = 12;
+
 /// The packages of a workspace, as `cargo metadata --no-deps` lists them.
 #[derive(Deserialize)]
 pub struct Packages {
@@ -19,6 +24,15 @@ pub struct Packages {
 struct Package {
     name: String,
     manifest_path: PathBuf,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    /// Only a dependency that lives in the workspace or beside it has one.
+    #[serde(default)]
+    path: Option<PathBuf>,
 }
 
 impl Package {
@@ -51,6 +65,10 @@ impl Packages {
         for file in files {
             names.insert(self.owner_of(file)?.name.as_str());
         }
+        let dependents = self.dependents_of(&names);
+        if dependents.len() <= MOST_DEPENDENTS_CHECKED {
+            names.extend(dependents);
+        }
         names.extend(
             self.packages
                 .iter()
@@ -62,6 +80,36 @@ impl Packages {
                 .map(|package| package.name.as_str()),
         );
         (names.len() <= MOST_PACKAGES_NAMED).then_some(names)
+    }
+
+    /// The packages that use these ones, directly or through one another.
+    fn dependents_of<'a>(&'a self, names: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+        let mut found = names.clone();
+        loop {
+            let directories: HashSet<&Path> = self
+                .packages
+                .iter()
+                .filter(|package| found.contains(package.name.as_str()))
+                .filter_map(Package::directory)
+                .collect();
+            let known = found.len();
+            found.extend(
+                self.packages
+                    .iter()
+                    .filter(|package| {
+                        package.dependencies.iter().any(|dependency| {
+                            dependency
+                                .path
+                                .as_deref()
+                                .is_some_and(|path| directories.contains(path))
+                        })
+                    })
+                    .map(|package| package.name.as_str()),
+            );
+            if found.len() == known {
+                return found.difference(names).copied().collect();
+            }
+        }
     }
 
     /// Whether the run reached every package it was asked for: those named, or
@@ -171,6 +219,46 @@ mod tests {
             packages.to_check(&saved, &HashSet::from([PathBuf::from("/w/crates/app")])),
             names(["app", "base"]),
             "an error on screen in `app` may be what this save fixed"
+        );
+    }
+
+    /// `count` packages, each using the one before it.
+    fn a_chain_of(count: usize) -> Packages {
+        let packages = (0..count)
+            .map(|number| {
+                let dependencies = match number.checked_sub(1) {
+                    Some(used) => format!(
+                        r#"{{"name": "p{used}", "path": "/w/p{used}"}}, {{"name": "serde"}}"#
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    r#"{{"name": "p{number}", "manifest_path": "/w/p{number}/Cargo.toml",
+                        "dependencies": [{dependencies}]}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        Packages::read(format!(r#"{{"packages": [{packages}]}}"#).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_save_also_checks_what_depends_on_the_package_unless_that_is_a_lot() {
+        let nothing = HashSet::new();
+        let few = a_chain_of(4);
+        assert_eq!(
+            few.to_check(&scope(&["/w/p1/src/lib.rs"]), &nothing),
+            names(["p1", "p2", "p3"])
+        );
+        let many = a_chain_of(MOST_DEPENDENTS_CHECKED + 2);
+        assert_eq!(
+            many.to_check(&scope(&["/w/p0/src/lib.rs"]), &nothing),
+            names(["p0"])
+        );
+        assert_eq!(
+            many.to_check(&scope(&["/w/p1/src/lib.rs"]), &nothing)
+                .map(|names| names.len()),
+            Some(MOST_DEPENDENTS_CHECKED + 1)
         );
     }
 
