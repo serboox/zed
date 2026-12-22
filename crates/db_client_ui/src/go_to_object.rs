@@ -204,12 +204,12 @@ impl PickerDelegate for GoToObjectDelegate {
                 .collect()
         } else {
             cx.foreground_executor().block_on(match_strings(
-                &candidates,
+                Arc::new(candidates),
                 &query,
                 true,
                 true,
                 200,
-                &Default::default(),
+                Default::default(),
                 cx.background_executor().clone(),
             ))
         };

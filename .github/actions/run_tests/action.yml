@@ -84,6 +84,17 @@ runs:
         cargo nextest run --workspace --no-fail-fast \
           --failure-output immediate-final 2>&1 | tee nextest.log
 
+    # `vendor/gpui` is a workspace of its own, so the run above does not reach
+    # its tests, and that is where this fork's changes to GPUI are proven.
+    - name: Run the tests of the vendored GPUI
+      shell: bash -euxo pipefail {0}
+      run: |
+        set -o pipefail
+        cargo nextest run --manifest-path vendor/gpui/Cargo.toml --target-dir target/gpui \
+          --no-fail-fast --failure-output immediate-final \
+          -p gpui -p gpui_platform_linux -p gpui_renderer_wgpu \
+          --features gpui_platform_linux/wayland,gpui_platform_linux/x11 2>&1 | tee -a nextest.log
+
     - name: Keep what the run said
       if: failure()
       uses: actions/upload-artifact@v4

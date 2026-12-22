@@ -21,7 +21,9 @@ pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
 pub use remote_connections::{navigate_to_positions, open_remote_project};
 
 use disconnected_overlay::DisconnectedOverlay;
-use fuzzy_nucleo::{StringMatch, StringMatchCandidate, match_strings};
+use fuzzy_nucleo::{
+    MaxResults, StringMatch, StringMatchCandidate, StringMatchOptions, match_strings,
+};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     Subscription, Task, TaskExt, WeakEntity, Window, actions, px,
@@ -35,7 +37,7 @@ use project::{Worktree, git_store::Repository};
 pub use remote_connections::RemoteSettings;
 pub use remote_servers::RemoteServerProjects;
 use settings::{DefaultOpenBehavior, Settings, WorktreeId};
-use workspace::ProjectGroupKey;
+use workspace::{OpenPathPromptMode, ProjectGroupKey};
 
 use ui::{
     ButtonLike, ContextMenu, Divider, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing,
@@ -43,7 +45,10 @@ use ui::{
     cyberpunk::{DIALOG_ACTION_MIN_WIDTH, Rank, dialog_footer},
     prelude::*,
 };
-use util::{ResultExt, paths::PathExt};
+use util::{
+    ResultExt,
+    paths::{PathExt, PathStyle},
+};
 use workspace::{
     HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, RecentWorkspace,
     SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
@@ -186,10 +191,6 @@ pub async fn get_recent_projects(
     }
 }
 
-pub async fn delete_recent_project(workspace_id: WorkspaceId, db: &WorkspaceDb) {
-    let _ = db.delete_workspace_by_id(workspace_id).await;
-}
-
 fn get_open_folders(workspace: &Workspace, cx: &App) -> Vec<OpenFolderEntry> {
     let project = workspace.project().read(cx);
     let connection_options = project.remote_connection_options(cx);
@@ -304,6 +305,7 @@ pub fn init(cx: &mut App) {
                     workspace.project().clone(),
                     workspace.app_state().fs.clone(),
                 ),
+                OpenPathPromptMode::SelectPath,
                 window,
                 cx,
             );
@@ -314,9 +316,10 @@ pub fn init(cx: &mut App) {
             cx.spawn_in(window, async move |workspace, cx| {
                 use util::paths::SanitizedPath;
 
-                let Some(paths) = paths.await.log_err().flatten() else {
+                let Some(result) = paths.await.log_err().flatten() else {
                     return;
                 };
+                let paths = result.paths;
 
                 let wsl_path = paths
                     .iter()
@@ -899,7 +902,10 @@ impl PickerDelegate for RecentProjectsDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> gpui::Task<()> {
         let query = query.trim_start();
-        let case = fuzzy_nucleo::Case::smart_if_uppercase_in(query);
+        let match_options = StringMatchOptions {
+            max_results: MaxResults::limit::<100>(),
+            ..Default::default()
+        };
         let is_empty_query = query.is_empty();
 
         let folder_matches = if self.open_folders.is_empty() {
@@ -912,13 +918,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 .map(|(id, folder)| StringMatchCandidate::new(id, folder.name.as_ref()))
                 .collect();
 
-            match_strings(
-                &candidates,
-                query,
-                case,
-                fuzzy_nucleo::LengthPenalty::On,
-                100,
-            )
+            match_strings(&candidates, query, match_options.clone())
         };
 
         let project_group_candidates: Vec<_> = self
@@ -936,13 +936,8 @@ impl PickerDelegate for RecentProjectsDelegate {
             })
             .collect();
 
-        let project_group_matches = match_strings(
-            &project_group_candidates,
-            query,
-            case,
-            fuzzy_nucleo::LengthPenalty::On,
-            100,
-        );
+        let project_group_matches =
+            match_strings(&project_group_candidates, query, match_options.clone());
 
         // Build candidates for recent projects (not current, not sibling, not open folder)
         let recent_candidates: Vec<_> = self
@@ -961,13 +956,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             })
             .collect();
 
-        let recent_matches = match_strings(
-            &recent_candidates,
-            query,
-            case,
-            fuzzy_nucleo::LengthPenalty::On,
-            100,
-        );
+        let recent_matches = match_strings(&recent_candidates, query, match_options);
 
         let mut entries = Vec::new();
 
@@ -1292,14 +1281,19 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let tooltip_path: SharedString = ordered_paths.join("\n").into();
                 let icon = icon_for_project_group(key);
                 let show_icon = self.filtered_entries_include_remote_project();
+                let path_style = self.path_style_for_project_group(key, window, cx);
 
                 let mut path_start_offset = 0;
                 let (match_labels, path_highlights): (Vec<_>, Vec<_>) = paths
                     .ordered_paths()
                     .map(|p| p.compact())
                     .map(|path| {
-                        let highlighted_text =
-                            highlights_for_path(path.as_ref(), &hit.positions, path_start_offset);
+                        let highlighted_text = highlights_for_path(
+                            path.as_ref(),
+                            path_style,
+                            &hit.positions,
+                            path_start_offset,
+                        );
                         path_start_offset += highlighted_text.1.text.len();
                         highlighted_text
                     })
@@ -1307,7 +1301,7 @@ impl PickerDelegate for RecentProjectsDelegate {
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix: None,
-                    match_label: HighlightedMatch::join(match_labels.into_iter().flatten(), ", "),
+                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
                     paths: path_highlights,
                     active: is_active,
                 };
@@ -1407,6 +1401,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             }
             ProjectPickerEntry::RecentProject(hit) => {
                 let workspace = self.workspaces.get(hit.candidate_id)?;
+                let path_style = workspace.effective_path_style();
                 let location = &workspace.location;
                 let raw_paths = &workspace.paths;
                 let identity_paths = &workspace.identity_paths;
@@ -1433,8 +1428,12 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .ordered_paths()
                     .map(|p| p.compact())
                     .map(|path| {
-                        let highlighted_text =
-                            highlights_for_path(path.as_ref(), &hit.positions, path_start_offset);
+                        let highlighted_text = highlights_for_path(
+                            path.as_ref(),
+                            path_style,
+                            &hit.positions,
+                            path_start_offset,
+                        );
                         path_start_offset += highlighted_text.1.text.len();
                         highlighted_text
                     })
@@ -1455,7 +1454,7 @@ impl PickerDelegate for RecentProjectsDelegate {
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix,
-                    match_label: HighlightedMatch::join(match_labels.into_iter().flatten(), ", "),
+                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
                     paths,
                     active: false,
                 };
@@ -1948,11 +1947,11 @@ pub(crate) fn icon_for_remote_connection(options: Option<&RemoteConnectionOption
 // Compute the highlighted text for the name and path
 pub(crate) fn highlights_for_path(
     path: &Path,
+    path_style: PathStyle,
     match_positions: &Vec<usize>,
     path_start_offset: usize,
-) -> (Option<HighlightedMatch>, HighlightedMatch) {
-    let path_string = path.to_string_lossy();
-    let path_text = path_string.to_string();
+) -> (HighlightedMatch, HighlightedMatch) {
+    let path_text = path.to_string_lossy().into_owned();
     let path_byte_len = path_text.len();
     // Get the subset of match highlight positions that line up with the given path.
     // Also adjusts them to start at the path start
@@ -1966,22 +1965,29 @@ pub(crate) fn highlights_for_path(
 
     // Again subset the highlight positions to just those that line up with the file_name
     // again adjusted to the start of the file_name
-    let file_name_text_and_positions = path.file_name().map(|file_name| {
-        let file_name_text = file_name.to_string_lossy().into_owned();
-        let file_name_start_byte = path_byte_len - file_name_text.len();
-        let highlight_positions = path_positions
-            .iter()
-            .copied()
-            .skip_while(|position| *position < file_name_start_byte)
-            .take_while(|position| *position < file_name_start_byte + file_name_text.len())
-            .map(|position| position - file_name_start_byte)
-            .collect::<Vec<_>>();
-        HighlightedMatch {
-            text: file_name_text,
-            highlight_positions,
+    let file_name_text_and_positions = path_style
+        .file_name(path)
+        .and_then(|file_name| {
+            let file_name_text = file_name.to_string_lossy().into_owned();
+            let file_name_start_byte = path_text.rfind(&file_name_text)?;
+            let highlight_positions = path_positions
+                .iter()
+                .copied()
+                .skip_while(|position| *position < file_name_start_byte)
+                .take_while(|position| *position < file_name_start_byte + file_name_text.len())
+                .map(|position| position - file_name_start_byte)
+                .collect::<Vec<_>>();
+            Some(HighlightedMatch {
+                text: file_name_text,
+                highlight_positions,
+                color: Color::Default,
+            })
+        })
+        .unwrap_or_else(|| HighlightedMatch {
+            text: path_text.clone(),
+            highlight_positions: path_positions.clone(),
             color: Color::Default,
-        }
-    });
+        });
 
     (
         file_name_text_and_positions,
@@ -2015,58 +2021,30 @@ fn open_local_project(
     cx: &mut App,
 ) {
     use gpui::PathPromptOptions;
-    use project::DirectoryLister;
 
     let Some(workspace) = workspace.upgrade() else {
         return;
     };
 
-    let paths = workspace.update(cx, |workspace, cx| {
-        workspace.prompt_for_open_path(
+    workspace.update(cx, |workspace, cx| {
+        workspace::prompt_for_open_path_and_open(
+            workspace,
+            workspace.app_state().clone(),
             PathPromptOptions {
                 files: true,
                 directories: true,
                 multiple: true,
                 prompt: None,
             },
-            DirectoryLister::Local(
-                workspace.project().clone(),
-                workspace.app_state().fs.clone(),
-            ),
+            if create_new_window {
+                OpenPathPromptMode::NewWindow
+            } else {
+                OpenPathPromptMode::CurrentWindow
+            },
             window,
             cx,
-        )
+        );
     });
-
-    let multi_workspace_handle = window.window_handle().downcast::<MultiWorkspace>();
-    window
-        .spawn(cx, async move |cx| {
-            let Some(paths) = paths.await.log_err().flatten() else {
-                return;
-            };
-            if !create_new_window {
-                if let Some(handle) = multi_workspace_handle {
-                    if let Some(task) = handle
-                        .update(cx, |multi_workspace, window, cx| {
-                            multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
-                        })
-                        .log_err()
-                    {
-                        task.await.log_err();
-                    }
-                    return;
-                }
-            }
-            if let Some(task) = workspace
-                .update_in(cx, |workspace, window, cx| {
-                    workspace.open_workspace_for_paths(OpenMode::NewWindow, paths, window, cx)
-                })
-                .log_err()
-            {
-                task.await.log_err();
-            }
-        })
-        .detach();
 }
 
 impl RecentProjectsDelegate {
@@ -2279,7 +2257,7 @@ impl RecentProjectsDelegate {
             cx.spawn_in(window, async move |this, cx| {
                 let Some(fs) = fs else { return };
                 let deleted_workspace_ids = db
-                    .delete_recent_workspace_group(&recent_workspace)
+                    .delete_recent_workspace_group(&recent_workspace, fs.as_ref())
                     .await
                     .log_err()
                     .unwrap_or_default();
@@ -2377,6 +2355,40 @@ impl RecentProjectsDelegate {
         false
     }
 
+    fn path_style_for_project_group(
+        &self,
+        key: &ProjectGroupKey,
+        window: &Window,
+        cx: &App,
+    ) -> PathStyle {
+        if key.host().is_none() {
+            return PathStyle::local();
+        }
+
+        // Prefer a loaded workspace's live connection; fall back to the persisted value for
+        // groups that haven't connected yet (e.g. restored from a previous session).
+        let live_path_style =
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .and_then(|multi_workspace| {
+                    multi_workspace
+                        .read(cx)
+                        .workspaces_for_project_group(key, cx)
+                        .next()
+                        .map(|workspace| workspace.read(cx).path_style(cx))
+                });
+
+        live_path_style
+            .or_else(|| {
+                self.workspaces
+                    .iter()
+                    .find(|workspace| key.matches_identity(&workspace.project_group_key()))
+                    .and_then(|workspace| workspace.path_style)
+            })
+            .unwrap_or_else(PathStyle::local)
+    }
+
     fn is_active_project_group(&self, key: &ProjectGroupKey, cx: &App) -> bool {
         if let Some(workspace) = self.workspace.upgrade() {
             return workspace.read(cx).project_group_key(cx) == *key;
@@ -2430,12 +2442,13 @@ impl RecentProjectsDelegate {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
     use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
 
     use serde_json::json;
     use settings::SettingsStore;
     use util::path;
-    use workspace::{AppState, PathList, open_paths};
+    use workspace::{AppState, OpenPathPromptResult, PathList, open_paths};
 
     use super::*;
 
@@ -2490,6 +2503,7 @@ mod tests {
             location: SerializedWorkspaceLocation::Local,
             paths: paths.clone(),
             identity_paths: paths,
+            path_style: Some(PathStyle::local()),
             timestamp: Utc::now(),
         }
     }
@@ -2676,6 +2690,7 @@ mod tests {
             location: SerializedWorkspaceLocation::Local,
             paths: paths.clone(),
             identity_paths: paths.clone(),
+            path_style: Some(PathStyle::local()),
             timestamp: Utc::now(),
         };
         let remote_workspace = RecentWorkspace {
@@ -2685,6 +2700,7 @@ mod tests {
             )),
             paths: paths.clone(),
             identity_paths: paths,
+            path_style: Some(PathStyle::local()),
             timestamp: Utc::now(),
         };
 
@@ -2801,10 +2817,13 @@ mod tests {
 
         // Set up the prompt mock to return the new project path.
         workspace.update(cx, |workspace, _cx| {
-            workspace.set_prompt_for_open_path(Box::new(|_, _, _, _| {
+            workspace.set_prompt_for_open_path(Box::new(|_, _, mode, _, _| {
                 let (tx, rx) = futures::channel::oneshot::channel();
-                tx.send(Some(vec![PathBuf::from(path!("/new-project"))]))
-                    .ok();
+                tx.send(Some(OpenPathPromptResult {
+                    paths: vec![PathBuf::from(path!("/new-project"))],
+                    open_in_new_window: mode == OpenPathPromptMode::NewWindow,
+                }))
+                .ok();
                 rx
             }));
         });
@@ -2877,10 +2896,13 @@ mod tests {
 
         // Set up the prompt mock to return the new project path.
         workspace.update(cx, |workspace, _cx| {
-            workspace.set_prompt_for_open_path(Box::new(|_, _, _, _| {
+            workspace.set_prompt_for_open_path(Box::new(|_, _, mode, _, _| {
                 let (tx, rx) = futures::channel::oneshot::channel();
-                tx.send(Some(vec![PathBuf::from(path!("/new-project"))]))
-                    .ok();
+                tx.send(Some(OpenPathPromptResult {
+                    paths: vec![PathBuf::from(path!("/new-project"))],
+                    open_in_new_window: mode == OpenPathPromptMode::NewWindow,
+                }))
+                .ok();
                 rx
             }));
         });
@@ -3134,5 +3156,26 @@ mod tests {
                 .any(|path| path.ends_with("a"))),
             "the removed folder should no longer appear in any This Window group, got {groups_after:?}"
         );
+    }
+
+    #[test]
+    fn test_highlights_for_path() {
+        // path should have name fallback
+        let path = Path::new(r"C:\");
+        let (name_highlight, path_highlight) =
+            highlights_for_path(path, PathStyle::Windows, &vec![], 0);
+        assert_eq!(name_highlight.text, path_highlight.text);
+
+        let path = Path::new(r"C:\éx\");
+        let (name_highlight, path_highlight) = highlights_for_path(
+            path,
+            PathStyle::Windows,
+            &vec![3], // with é as the input character to match
+            0,
+        );
+        assert_eq!(name_highlight.text, String::from("éx"));
+        assert_eq!(name_highlight.highlight_positions, vec![0]);
+        assert_eq!(path_highlight.text, String::from(r"C:\éx\"));
+        assert_eq!(path_highlight.highlight_positions, vec![3]);
     }
 }

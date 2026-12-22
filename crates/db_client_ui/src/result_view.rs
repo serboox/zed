@@ -355,11 +355,11 @@ fn strip_code_prefix(message: &str) -> Option<&str> {
 
 // A lively rotating loading indicator. A short rotation period reads as active
 // work; kept in one place so every spinner in the grid looks the same.
-fn loading_spinner(id: impl Into<ElementId>, size: IconSize) -> impl IntoElement {
+fn loading_spinner(size: IconSize) -> impl IntoElement {
     Icon::new(IconName::ArrowCircle)
         .size(size)
         .color(Color::Hint)
-        .with_keyed_rotate_animation(id, 1)
+        .with_rotate_animation(1)
 }
 
 /// One visual segment of the query-timing breakdown bar: a measured phase's
@@ -6955,10 +6955,7 @@ impl ResultView {
             .items_center()
             .justify_center()
             .gap_3()
-            .child(loading_spinner(
-                "loading-spinner",
-                IconSize::Custom(ui::rems_from_px(28_f32)),
-            ))
+            .child(loading_spinner(IconSize::Custom(ui::rems_from_px(28_f32))))
             .when_some(connection, |el, connection| {
                 el.child(
                     div()
@@ -8114,7 +8111,7 @@ impl ResultView {
                             .gap_2()
                             .child(Label::new(status).size(LabelSize::Small).color(Color::Muted))
                             .when(is_loading, |el| {
-                                el.child(loading_spinner("fill-spinner", IconSize::XSmall))
+                                el.child(loading_spinner(IconSize::XSmall))
                                 .child(
                                     Button::new("stop-fill", "Stop")
                                         .style(cyberpunk::Rank::Quiet.style())

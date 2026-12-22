@@ -5,7 +5,7 @@ use gpui::{
     StyleRefinement, TextStyleRefinement, UnderlineStyle, Window, rgb, rgba,
 };
 use settings::Settings as _;
-use theme::{Appearance, SyntaxTheme};
+use theme::{Appearance, SyntaxTheme, Theme};
 use theme_settings::ThemeSettings;
 use ui::prelude::*;
 
@@ -141,6 +141,27 @@ fn palette_for(appearance: Appearance) -> GithubPalette {
 /// editor theme. Used by the markdown preview's outer container.
 pub fn github_page_background(appearance: Appearance) -> Hsla {
     palette_for(appearance).page_background
+}
+
+/// The active theme with GitHub's document colors in place of its own, for the parts of the
+/// renderer that read a theme rather than a [`MarkdownStyle`] field.
+fn github_theme(palette: &GithubPalette, appearance: Appearance, cx: &App) -> Arc<Theme> {
+    let mut theme = Theme::clone(cx.theme());
+    theme.appearance = appearance;
+    let colors = &mut theme.styles.colors;
+    colors.text = palette.text;
+    colors.text_muted = palette.muted_text;
+    colors.border = palette.border;
+    colors.border_variant = palette.border;
+    colors.panel_background = palette.code_block_background;
+    colors.editor_background = palette.code_block_background;
+    colors.title_bar_background = palette.page_background;
+    colors.ghost_element_hover = palette.inline_code_background;
+    colors.ghost_element_active = palette.inline_code_background;
+    colors.scrollbar_thumb_background = palette.muted_text.opacity(0.3);
+    colors.scrollbar_thumb_hover_background = palette.muted_text.opacity(0.5);
+    colors.scrollbar_thumb_active_background = palette.muted_text.opacity(0.6);
+    Arc::new(theme)
 }
 
 fn github_syntax_theme(palette: &GithubPalette) -> Arc<SyntaxTheme> {
@@ -294,12 +315,6 @@ pub fn github_style_for_appearance(
         selection_background_color: palette.link.opacity(0.25),
         rule_color: palette.border,
         block_quote_border_color: palette.border,
-        secondary_border_color: palette.border,
-        muted_panel_background: palette.code_block_background,
-        muted_text_color: palette.muted_text,
-        code_surface_color: palette.code_block_background,
-        strong_text_color: palette.text,
-        table_header_background: palette.page_background,
         block_quote_kind_colors: BlockQuoteKindColors {
             note: palette.link,
             tip: palette.inserted,
@@ -382,6 +397,7 @@ pub fn github_style_for_appearance(
         // is overridden here rather than changed globally.
         heading_border_levels: [true, true, false, false, false, false],
         syntax: github_syntax_theme(&palette),
+        theme: Some(github_theme(&palette, appearance, cx)),
         // Paragraphs and list items otherwise get a hardcoded
         // `line_height(rems(1.3))` from markdown.rs's own rendering code,
         // silently overriding the `1.5x` line-height set above on
@@ -394,7 +410,35 @@ pub fn github_style_for_appearance(
         // together and would need a compensating flex/gap container (that
         // breaks table cells' `h_full()` sizing, since it changes the
         // ancestor chain's height-resolution context for percentage heights).
-        paragraph_line_height: Some((body_font_size * 1.5).into()),
+        paragraph_line_height: (body_font_size * 1.5).into(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn test_github_theme_replaces_the_active_themes_document_colors(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+
+            for appearance in [Appearance::Light, Appearance::Dark] {
+                let palette = palette_for(appearance);
+                let theme = github_theme(&palette, appearance, cx);
+                let colors = theme.colors();
+
+                assert_eq!(theme.appearance, appearance);
+                assert_eq!(colors.border, palette.border);
+                assert_eq!(colors.border_variant, palette.border);
+                assert_eq!(colors.text_muted, palette.muted_text);
+                assert_eq!(colors.panel_background, palette.code_block_background);
+                assert_eq!(colors.editor_background, palette.code_block_background);
+                assert_eq!(colors.title_bar_background, palette.page_background);
+            }
+        });
     }
 }

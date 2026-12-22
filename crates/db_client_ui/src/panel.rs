@@ -717,7 +717,7 @@ fn render_query_status_indicator(
                     Icon::new(IconName::ArrowCircle)
                         .size(IconSize::Small)
                         .color(Color::Hint)
-                        .with_keyed_rotate_animation(id, 1),
+                        .with_rotate_animation(1),
                 )
                 .child(
                     div()

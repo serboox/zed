@@ -308,7 +308,7 @@ impl CommitModal {
             .anchor(Anchor::TopRight)
     }
 
-    pub fn render_footer(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             can_commit,
             tooltip,
@@ -323,7 +323,8 @@ impl CommitModal {
             let (can_commit, tooltip) = git_panel.configure_commit_button(cx);
             let title = git_panel.commit_button_title();
             let co_authors = git_panel.render_co_authors(cx);
-            let generate_commit_message = git_panel.render_generate_commit_message_button(cx);
+            let generate_commit_message =
+                git_panel.render_generate_commit_message_button(false, cx);
             let active_repo = git_panel.active_repository.clone();
             let commit_options = git_panel.commit_options();
             let is_generating = git_panel.is_generating_commit_message();
@@ -546,7 +547,7 @@ impl Render for CommitModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor_focus_handle = self.commit_editor.focus_handle(cx);
         let commit_editor = self.render_commit_editor(window, cx).into_any_element();
-        let footer = self.render_footer(window, cx).into_any_element();
+        let footer = self.render_footer(cx).into_any_element();
 
         let max_title_length = GitPanelSettings::get_global(cx).commit_title_max_length;
         let title_exceeds_limit = if max_title_length > 0 {

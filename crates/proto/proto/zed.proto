@@ -518,15 +518,29 @@ message Envelope {
     RefreshDocumentHighlights refresh_document_highlights = 493;
     GetTerminalShell get_terminal_shell = 494;
     GetTerminalShellResponse get_terminal_shell_response = 495;
+    GetGlobalSkills get_global_skills = 496;
+    GetGlobalSkillsResponse get_global_skills_response = 497;
+    GlobalSkillsChanged global_skills_changed = 498;
+    CreateGlobalSkill create_global_skill = 499;
+    CreateGlobalSkillResponse create_global_skill_response = 500;
+    TrashGlobalSkill trash_global_skill = 501;
+    ResolveGlobalSkillPath resolve_global_skill_path = 502;
+    ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
+    ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
+    ResourceApprovalRequest resource_approval_request = 505;
+    ResourceApprovalResponse resource_approval_response = 506;
+    StageRemoteCommand stage_remote_command = 507;
+    StageRemoteCommandResponse stage_remote_command_response = 508;
+    ReleaseStagedCommand release_staged_command = 509;
 
-    PrepareTypeHierarchy prepare_type_hierarchy = 496;
-    PrepareTypeHierarchyResponse prepare_type_hierarchy_response = 497;
-    TypeHierarchyRelatives type_hierarchy_relatives = 498;
-    TypeHierarchyRelativesResponse type_hierarchy_relatives_response = 499;
-    PrepareCallHierarchyItems prepare_call_hierarchy_items = 500;
-    PrepareCallHierarchyItemsResponse prepare_call_hierarchy_items_response = 501;
-    CallHierarchyCalls call_hierarchy_calls = 502;
-    CallHierarchyCallsResponse call_hierarchy_calls_response = 503; // current max
+    PrepareTypeHierarchy prepare_type_hierarchy = 510;
+    PrepareTypeHierarchyResponse prepare_type_hierarchy_response = 511;
+    TypeHierarchyRelatives type_hierarchy_relatives = 512;
+    TypeHierarchyRelativesResponse type_hierarchy_relatives_response = 513;
+    PrepareCallHierarchyItems prepare_call_hierarchy_items = 514;
+    PrepareCallHierarchyItemsResponse prepare_call_hierarchy_items_response = 515;
+    CallHierarchyCalls call_hierarchy_calls = 516;
+    CallHierarchyCallsResponse call_hierarchy_calls_response = 517; // current max
   }
 
   reserved 87 to 88;
@@ -623,4 +637,13 @@ message SpawnKernelResponse {
 message KillKernel {
   string kernel_id = 1;
   uint64 project_id = 2;
+}
+
+message ResourceApprovalRequest {
+  uint64 project_id = 1;
+  string request_json = 2;
+}
+
+message ResourceApprovalResponse {
+  bool allowed = 1;
 }

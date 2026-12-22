@@ -24,8 +24,8 @@ pub use settings::LanguageServerStart;
 pub use settings::LspSettings;
 use settings::{
     DapSettingsContent, EditorconfigEvent, InvalidSettingsError, LocalSettingsKind,
-    LocalSettingsPath, RegisterSetting, SemanticTokenRules, Settings, SettingsLocation,
-    SettingsStore, parse_json_with_comments, watch_config_file,
+    LocalSettingsPath, ProjectSettingsContent, RegisterSetting, SemanticTokenRules, Settings,
+    SettingsLocation, SettingsStore, parse_json_with_comments, watch_config_file,
 };
 use std::{cell::OnceCell, collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use task::{DebugTaskFile, TaskTemplates, VsCodeDebugTaskFile, VsCodeTaskFile};
@@ -462,6 +462,10 @@ impl GoToDiagnosticSeverityFilter {
 
 #[derive(Clone, Debug)]
 pub struct GitSettings {
+    /// How absolute dates are shown across Git views.
+    ///
+    /// Default: locale
+    pub date_format: GitDateFormat,
     /// Whether or not git integration is enabled.
     ///
     /// Default: true
@@ -485,6 +489,8 @@ pub struct GitSettings {
     ///
     /// Default: on
     pub branch_picker: BranchPickerSettings,
+    /// Stash picker configuration.
+    pub stash_picker: StashPickerSettings,
     /// How hunks are displayed visually in the editor.
     ///
     /// Default: staged_hollow
@@ -571,6 +577,10 @@ impl From<settings::InlineBlameLocation> for InlineBlameLocation {
 
 #[derive(Clone, Copy, Debug)]
 pub struct InlineBlameSettings {
+    /// Whether dates are shown as relative or absolute.
+    ///
+    /// Default: relative
+    pub date_style: settings::GitDateStyle,
     /// Whether or not to show git blame data inline in
     /// the currently focused line.
     ///
@@ -602,10 +612,58 @@ pub struct InlineBlameSettings {
 
 #[derive(Clone, Copy, Debug)]
 pub struct BlameSettings {
+    /// Whether dates are shown as relative or absolute.
+    ///
+    /// Default: relative
+    pub date_style: settings::GitDateStyle,
     /// Whether to show the avatar of the author of the commit.
     ///
     /// Default: true
     pub show_avatar: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StashPickerSettings {
+    /// Whether dates are shown as relative or absolute.
+    ///
+    /// Default: relative
+    pub date_style: settings::GitDateStyle,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GitDateFormat {
+    #[default]
+    Locale,
+    Iso,
+    Custom(Arc<time::format_description::OwnedFormatItem>),
+}
+
+impl GitDateFormat {
+    pub fn parse(format: &str) -> Self {
+        match format {
+            "locale" => Self::Locale,
+            format if format.trim().is_empty() => Self::Locale,
+            "iso" => Self::Iso,
+            format => match time::format_description::parse_strftime_owned(format) {
+                Ok(format) => Self::Custom(Arc::new(format)),
+                Err(error) => {
+                    log::warn!("Invalid git.date_format: {error}");
+                    Self::Locale
+                }
+            },
+        }
+    }
+
+    pub fn format(&self, timestamp: time::OffsetDateTime) -> Option<String> {
+        let result = match self {
+            Self::Locale => return None,
+            Self::Iso => timestamp.format(time::macros::format_description!(
+                "[year]-[month]-[day] [hour]:[minute]"
+            )),
+            Self::Custom(format) => timestamp.format(format.as_ref()),
+        };
+        result.log_err()
+    }
 }
 
 impl GitSettings {
@@ -621,6 +679,11 @@ impl GitSettings {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct BranchPickerSettings {
+    #[serde(default)]
+    /// Whether dates are shown as relative or absolute.
+    ///
+    /// Default: relative
+    pub date_style: settings::GitDateStyle,
     /// Whether to show author name as part of the commit information.
     ///
     /// Default: false
@@ -632,6 +695,7 @@ impl Default for BranchPickerSettings {
     fn default() -> Self {
         Self {
             show_author_name: true,
+            date_style: settings::GitDateStyle::Relative,
         }
     }
 }
@@ -705,12 +769,14 @@ impl Settings for ProjectSettings {
             }
         };
         let git_settings = GitSettings {
+            date_format: GitDateFormat::parse(git.date_format.as_deref().unwrap()),
             enabled: git_enabled,
             git_gutter: git.git_gutter.unwrap(),
             gutter_debounce: git.gutter_debounce.unwrap_or_default(),
             inline_blame: {
                 let inline = git.inline_blame.unwrap();
                 InlineBlameSettings {
+                    date_style: inline.date_style.unwrap(),
                     enabled: inline.enabled.unwrap(),
                     delay_ms: inline.delay_ms.unwrap(),
                     location: inline.location.unwrap().into(),
@@ -722,14 +788,19 @@ impl Settings for ProjectSettings {
             blame: {
                 let blame = git.blame.unwrap();
                 BlameSettings {
+                    date_style: blame.date_style.unwrap(),
                     show_avatar: blame.show_avatar.unwrap(),
                 }
             },
             branch_picker: {
                 let branch_picker = git.branch_picker.unwrap();
                 BranchPickerSettings {
+                    date_style: branch_picker.date_style.unwrap(),
                     show_author_name: branch_picker.show_author_name.unwrap(),
                 }
+            },
+            stash_picker: StashPickerSettings {
+                date_style: git.stash_picker.unwrap().date_style.unwrap(),
             },
             hunk_style: git.hunk_style.unwrap(),
             diff_base: git.diff_base.unwrap_or_default(),
@@ -1178,9 +1249,14 @@ impl SettingsObserver {
                 })
                 .detach(),
             WorktreeStoreEvent::WorktreeRemoved(_, worktree_id) => {
-                cx.update_global::<SettingsStore, _>(|store, cx| {
-                    store.clear_local_settings(*worktree_id, cx).log_err();
-                });
+                if cx
+                    .global::<SettingsStore>()
+                    .has_local_settings(*worktree_id, cx)
+                {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store.clear_local_settings(*worktree_id, cx).log_err();
+                    });
+                }
             }
             _ => {}
         }
@@ -1291,6 +1367,10 @@ impl SettingsObserver {
                     } else {
                         Some(
                             async move {
+                                anyhow::ensure!(
+                                    fs.is_file(&abs_path).await,
+                                    "{abs_path:?} is not a file"
+                                );
                                 let content = fs.load(&abs_path).await?;
                                 if abs_path.ends_with(local_vscode_tasks_file_relative_path().as_std_path()) {
                                     let vscode_tasks =
@@ -1412,6 +1492,7 @@ impl SettingsObserver {
                         LocalSettingsPath::InWorktree(directory.clone()),
                         kind,
                         &file_content,
+                        is_via_collab,
                         cx,
                     )
                 }
@@ -1480,7 +1561,14 @@ impl SettingsObserver {
                     }
                 }
                 (directory, LocalSettingsKind::Editorconfig) => {
-                    apply_local_settings(worktree_id, directory.clone(), kind, &file_content, cx);
+                    apply_local_settings(
+                        worktree_id,
+                        directory.clone(),
+                        kind,
+                        &file_content,
+                        is_via_collab,
+                        cx,
+                    );
                 }
                 (LocalSettingsPath::OutsideWorktree(path), kind) => {
                     log::error!(
@@ -1595,11 +1683,28 @@ fn apply_local_settings(
     path: LocalSettingsPath,
     kind: LocalSettingsKind,
     file_content: &Option<String>,
+    is_via_collab: bool,
     cx: &mut Context<'_, SettingsObserver>,
 ) {
     cx.update_global::<SettingsStore, _>(|store, cx| {
-        let result =
-            store.set_local_settings(worktree_id, path.clone(), kind, file_content.as_deref(), cx);
+        // Since MCP servers run on the guest's machine, neither Zed nor
+        // extensions should see host-provided server definitions or user
+        // overrides.
+        let filter = |settings: &mut ProjectSettingsContent| {
+            if is_via_collab {
+                settings.context_servers.clear();
+                settings.context_server_timeout = None;
+            }
+        };
+
+        let result = store.set_local_settings_with_filter(
+            worktree_id,
+            path.clone(),
+            kind,
+            file_content.as_deref(),
+            filter,
+            cx,
+        );
 
         match result {
             Err(InvalidSettingsError::LocalSettings { path, message }) => {

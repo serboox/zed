@@ -1,6 +1,9 @@
 use crate::{commit_view::CommitView, create_tag_at_commit};
 use git::Oid;
-use gpui::{Action, ClipboardItem, Entity, FocusHandle, SharedString, WeakEntity, Window, actions};
+use gpui::{
+    Action, ClipboardItem, Entity, FocusHandle, KeyContext, SharedString, WeakEntity, Window,
+    actions,
+};
 use project::{GIT_COMMAND_TASK_TAG, git_store::Repository};
 
 use git::repository::ResetMode;
@@ -45,6 +48,7 @@ pub(crate) fn commit_context_menu(
     source: CommitContextMenuSource,
     ref_name: Option<SharedString>,
     focus_handle: FocusHandle,
+    key_context: Option<KeyContext>,
     repository: Option<WeakEntity<Repository>>,
     workspace: WeakEntity<Workspace>,
     // What "Solo" does, where the view offers it. The panel has no filter of
@@ -64,7 +68,9 @@ pub(crate) fn commit_context_menu(
         cx,
     );
     ContextMenu::build(window, cx, move |context_menu, _, _| {
-        entries.add_to(context_menu)
+        entries.add_to(context_menu.when_some(key_context, |menu, key_context| {
+            menu.parent_key_context(key_context)
+        }))
     })
 }
 
@@ -183,8 +189,7 @@ impl CommitMenuEntries {
                         sha.to_string(),
                         repository,
                         workspace.clone(),
-                        None,
-                        None,
+                        Default::default(),
                         window,
                         cx,
                     );

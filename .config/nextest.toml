@@ -65,3 +65,15 @@ slow-timeout = { period = "300s", terminate-after = 1 }
 [[profile.default.overrides]]
 filter = 'package(workspace) and test(single_pane_navigation)'
 slow-timeout = { period = "300s", terminate-after = 1 }
+
+# Generates five RSA keys in a debug build. How long one takes is a matter of
+# luck: a second on one run, more than a minute on another.
+[[profile.default.overrides]]
+filter = 'package(rpc) and test(test_tokens_are_always_url_safe)'
+slow-timeout = { period = "300s", terminate-after = 1 }
+
+# Whole-app restarts repeated for 20 and 30 seeds, at two seconds a seed on a
+# shared runner. The first took 39 s there, the second was cut off at seed 26.
+[[profile.default.overrides]]
+filter = 'package(zed) and (test(test_file_requested_in_a_window_that_is_still_restoring_leaves_pinned_tabs_in_place) or test(test_draft_made_in_a_window_that_is_still_restoring_is_kept_without_another_save))'
+slow-timeout = { period = "300s", terminate-after = 1 }

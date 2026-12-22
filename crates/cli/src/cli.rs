@@ -72,6 +72,8 @@ pub enum CliRequest {
     SetOpenBehavior {
         behavior: CliBehaviorSetting,
     },
+    /// Print a diagnostic snapshot of the app's GPUI and platform state.
+    DebugState,
     /// Runs a SQL query against a saved database connection and returns the
     /// result. `connection` is matched against a connection id or its label.
     /// With `at`, `sql` is a script and only the statement at that position
@@ -459,6 +461,7 @@ impl CliRequest {
         match self {
             CliRequest::Open { .. } | CliRequest::SetOpenBehavior { .. } => false,
             CliRequest::Authenticated { .. }
+            | CliRequest::DebugState
             | CliRequest::ExecuteQuery { .. }
             | CliRequest::ListConnections
             | CliRequest::ListWindows

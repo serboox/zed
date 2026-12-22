@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::Result;
 use db::kvp::KeyValueStore;
 use editor::{Editor, EditorElement, EditorEvent, EditorStyle};
-use fuzzy_nucleo::{StringMatchCandidate, match_strings};
+use fuzzy_nucleo::{MaxResults, StringMatchCandidate, StringMatchOptions, match_strings};
 use gpui::{
     Action, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, FontStyle,
     FontWeight, PathPromptOptions, Pixels, ScrollHandle, Size, Subscription, Task, TextStyle,
@@ -269,16 +269,19 @@ impl Launchpad {
         let fs = app_state.fs.clone();
         cx.spawn(async move |cx| {
             let recents = get_recent_projects(None, Some(RECENT_PROJECTS_READ), fs, &db).await;
-            cx.update(|cx| {
+            let opened = cx.update(|cx| {
                 // Reading the history takes long enough for a path from the
                 // command line, a URL or a reopened workspace to have answered
                 // the launch meanwhile. The caller's check happened before that
                 // wait, so it cannot stand in for this one.
-                if !cx.windows().is_empty() {
-                    return Ok(None);
-                }
-                Self::open_window(recents, app_state, cx).map(Some)
-            })
+                cx.windows()
+                    .is_empty()
+                    .then(|| Self::open_window(recents, app_state, cx))
+            });
+            match opened {
+                Some(opened) => opened.await.map(Some),
+                None => Ok(None),
+            }
         })
     }
 
@@ -286,7 +289,7 @@ impl Launchpad {
         recents: Vec<RecentProjectEntry>,
         app_state: Arc<AppState>,
         cx: &mut App,
-    ) -> Result<WindowHandle<Launchpad>> {
+    ) -> Task<Result<WindowHandle<Launchpad>>> {
         // Everything that is not about size and placement -- decorations, the app
         // id, the icon, whether windows tab -- comes from the editor's own window
         // options, so the launchpad is the same kind of window as the editor.
@@ -300,16 +303,11 @@ impl Launchpad {
         // editor's group of system window tabs.
         options.tabbing_identifier = None;
 
-        let handle = cx.open_window(options, |window, cx| {
+        cx.open_window(options, |window, cx| {
+            window.set_window_title("Zed");
+            window.activate_window();
             cx.new(|cx| Launchpad::new(recents, app_state, window, cx))
-        })?;
-        handle
-            .update(cx, |_, window, _| {
-                window.set_window_title("Zed");
-                window.activate_window();
-            })
-            .log_err();
-        Ok(handle)
+        })
     }
 
     fn new(
@@ -392,9 +390,10 @@ impl Launchpad {
             match_strings(
                 &candidates,
                 query,
-                fuzzy_nucleo::Case::smart_if_uppercase_in(query),
-                fuzzy_nucleo::LengthPenalty::On,
-                RECENT_PROJECTS_READ,
+                StringMatchOptions {
+                    max_results: MaxResults::limit::<RECENT_PROJECTS_READ>(),
+                    ..Default::default()
+                },
             )
             .into_iter()
             .map(|hit| hit.candidate_id)
@@ -971,6 +970,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    use futures::FutureExt as _;
     use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
     use serde_json::json;
     use settings::SettingsStore;
@@ -1194,7 +1194,11 @@ mod tests {
         app_state: Arc<AppState>,
         cx: &mut TestAppContext,
     ) -> WindowHandle<Launchpad> {
-        cx.update(|cx| Launchpad::open_window(recents, app_state, cx))
+        let opening = cx.update(|cx| Launchpad::open_window(recents, app_state, cx));
+        cx.run_until_parked();
+        opening
+            .now_or_never()
+            .expect("the launchpad window was opened by now")
             .expect("the launchpad window opened")
     }
 

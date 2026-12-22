@@ -101,6 +101,10 @@ pub fn open_window(
                 .log_err();
             return;
         }
+        let form = (asked_for, about);
+        if !cx.default_global::<FormsOpening>().0.insert(form) {
+            return;
+        }
 
         let bounds = where_to_open(cx);
         let app_id = release_channel::ReleaseChannel::global(cx).app_id();
@@ -132,22 +136,35 @@ pub fn open_window(
             window_bounds: Some(bounds),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 ConnectionView::for_a_window(editing.as_ref(), workspace, window, cx)
                     .with_on_confirm(on_confirm)
             })
         });
-        if let Some(handle) = opened.log_err() {
-            handle
-                .update(cx, |view, window, cx| {
-                    window.activate_window();
-                    view.focus_handle.clone().focus(window, cx);
-                })
-                .log_err();
-        }
+        cx.spawn(async move |cx| {
+            let opened = opened.await;
+            cx.update(|cx| cx.default_global::<FormsOpening>().0.remove(&form));
+            if let Some(handle) = opened.log_err() {
+                handle
+                    .update(cx, |view, window, cx| {
+                        window.activate_window();
+                        view.focus_handle.clone().focus(window, cx);
+                    })
+                    .log_err();
+            }
+        })
+        .detach();
     });
 }
+
+/// The forms whose window has been asked for and is not on screen yet. Opening
+/// a window takes a few turns of the event loop, and until it is there
+/// [`window_over`] cannot see it: a second ask would open a second form.
+#[derive(Default)]
+struct FormsOpening(collections::HashSet<(gpui::EntityId, Option<ConnectionId>)>);
+
+impl gpui::Global for FormsOpening {}
 
 /// The form already open over this editor window for this connection, if there
 /// is one. Two forms over one connection would write it from both and the later

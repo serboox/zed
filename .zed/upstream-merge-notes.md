@@ -1,19 +1,38 @@
 # Слияние с upstream: решения и ловушки
 
 Составлено 2026-11-26 по слиянию с `v1.28.0-pre` (merge `0269bf1b6e`, дополнения
-`096e225b7b`, `61ac6e72e6`). Следующее слияние идёт по этому списку.
+`096e225b7b`, `61ac6e72e6`), дополнено 2026-12-22 по слиянию с `upstream/main`
+`f8d55a03a6`. Следующее слияние идёт по этому списку.
 
 ## Подготовка
 
 - Upstream-тег `v1.28.0-pre` из ветки релиза, не предок `upstream/main`. Базу
   слияния искать через `git merge-base`, а не по главной ветке.
-- Локально нет `cargo`: слияние и проверки идут через GitHub Actions. Цикл:
+- Быстрый цикл проверки: контейнер на ВМ раннера с томом Rust от CI
+  (`cargo check --workspace --all-targets --keep-going`), журнал читать по ssh.
+  Полный набор тестов и пакеты делает GitHub Actions. Запасной цикл:
   временная ветка `dev_check` (сборка `cargo check --workspace --all-targets` на
   раннере форка) и `dev_tests` (отдельные тесты), оба workflow лежат только на
   временной ветке. Ветку строить через `git read-tree` и `commit-tree`, чтобы
   каждый пуш был fast-forward. Журналы читать на раннере в
   `/var/lib/ci-handoff-zed/<прогон>/`.
 - `workflow_dispatch` работает только для workflow из ветки по умолчанию.
+
+## GPUI живёт в `vendor/gpui`
+
+С 9 декабря 2026 года upstream держит GPUI (и `sum_tree`, `http_client`,
+`refineable`, `scheduler`) в репозитории `zed-industries/gpui` и подключает его
+по коммиту. Форк правит GPUI, поэтому репозиторий лежит у нас целиком в
+`vendor/gpui` со своей раскладкой и своим workspace, а корневой `Cargo.toml`
+ссылается на его крейты по пути.
+
+| Шаг | Как |
+|---|---|
+| Узнать нужный коммит | Строки `gpui = { git = ..., rev = ... }` в корневом `Cargo.toml` upstream дадут конфликт при слиянии: это напоминание обновить `vendor/gpui`. |
+| Влить | Клонировать `zed-industries/gpui`, встать на прежний коммит, положить поверх содержимое `vendor/gpui`, закоммитить, `git merge` нового коммита, скопировать результат обратно без `.git`, `website`, `docs`, `release_notes`, `.github`. |
+| Прежний коммит | `ae352876787d0f3ec39592b7ba8fc6186eb4700e` |
+| Что ослаблено | `icu_segmenter` в `vendor/gpui/Cargo.toml`: `>=2.1.1, <3`, движок HTML держит ICU4X 2.1. |
+| Тесты | Обычный прогон `--workspace` до `vendor/gpui` не доходит, у него отдельный шаг в `.github/actions/run_tests`. |
 
 ## Решения, которые встретятся снова
 
@@ -23,8 +42,11 @@
 | Workflow upstream | Удалить все `.github/workflows/*`, кроме `fork_bundle.yml` и `fork_release_notes.yml`. Свои `.github/actionlint.yml` и `.github/actions/run_tests` оставить. |
 | `Cargo.lock` | Локально не пересобрать. Собрать объединение двух файлов (все пакеты upstream плюс пакеты форка), дать cargo пересчитать его в CI и закоммитить тот файл, что получился. |
 | Корневой `Cargo.toml` | Версии upstream, добавки форка (патчи в `vendor/`, ruff/ty, pdfium, sqruff, tokio-socks, zip, miette) оставить. `log` и `toml_edit` с суперсетом функций. |
-| `icu_segmenter` | `>=2.1.1, <2.4`: движок HTML (servo, mozjs_sys, icu_capi) держит ICU4X 2.1, upstream просит 2.3. |
-| `jupyter-websocket-client` | Оставить на `async-tungstenite 0.34.1` в замке, иначе в `repl` два разных `WebSocketStream`. |
+| `async-tungstenite` | Та же версия, что у `jupyter-websocket-client` (у 3.0 это 0.33), иначе в `repl` два разных `WebSocketStream`. |
+| Правила для агентов | Upstream держит их в `AGENTS.md`. `CLAUDE.md` и `GEMINI.md` у нас ссылки на него. Пункт про пометку в `README.md` не берём, раздел «UI bugfix verification» оставляем. |
+| Dev Container | Форк убрал его входы (`11d37d5919`), из upstream не возвращать. |
+| `git_graph.date_style` | По умолчанию `"relative"`, у upstream `"absolute"`. |
+| Номера сообщений в `zed.proto` | Сообщения форка перенумеровать после последнего номера upstream (сейчас 510–517). |
 | Git Graph | Оставить свой файл (метки, аватары, меню ссылок), портировать из upstream подсказки, сворачиваемые детали, теги, скрытие колонок, меню «+N». Колонку «Автор» не переносить: автор рисуется в узле коммита. |
 | Языковые серверы | Модель запуска и остановки upstream, поверх неё покой форка «ничего не стартует, пока не попросили» внутри `can_start_language_server`. Ограничение языками действует только при ручном запуске. |
 | Полосы прокрутки | Сдвиг для прокручиваемого родителя решается при подготовке кадра по `window.element_offset()`. |

@@ -161,7 +161,7 @@ pub struct SearchEverywhereDelegate {
     /// lasts a few seconds, and collecting them on every keystroke is the one
     /// thing that would make this window feel slow.
     files: Vec<FileOfTheProject>,
-    candidates: Vec<StringMatchCandidate>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     found: Vec<Found>,
     selected: usize,
     /// What the symbol index answered from on the last query that asked it,
@@ -195,7 +195,7 @@ impl SearchEverywhereDelegate {
             project,
             among: Among::Everything,
             files,
-            candidates,
+            candidates: Arc::new(candidates),
             found: Vec::new(),
             selected: 0,
             symbols_state: None,
@@ -307,12 +307,12 @@ impl SearchEverywhereDelegate {
             .map(|(id, definition)| StringMatchCandidate::new(id, &definition.name))
             .collect();
         let matches = cx.foreground_executor().block_on(fuzzy::match_strings(
-            &candidates,
+            Arc::new(candidates),
             query,
             false,
             true,
             AT_MOST,
-            &Default::default(),
+            Default::default(),
             cx.background_executor().clone(),
         ));
 
@@ -521,12 +521,12 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 let background = cx.background_executor().clone();
                 cx.spawn_in(window, async move |picker, cx| {
                     let matches = fuzzy::match_strings(
-                        &candidates,
+                        candidates,
                         &asked,
                         false,
                         true,
                         AT_MOST,
-                        &Default::default(),
+                        Default::default(),
                         background,
                     )
                     .await;
@@ -550,12 +550,12 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 let text_query = query.clone();
                 cx.spawn_in(window, async move |picker, cx| {
                     let matches = fuzzy::match_strings(
-                        &candidates,
+                        candidates,
                         &asked,
                         false,
                         true,
                         AT_MOST,
-                        &Default::default(),
+                        Default::default(),
                         background,
                     )
                     .await;

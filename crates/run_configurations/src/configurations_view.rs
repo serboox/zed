@@ -397,6 +397,27 @@ const SMALLEST_SIZE: Size<Pixels> = Size {
 /// Opens the configurations in a window of the reader's own: it is moved and
 /// sized like any other, and the editor stays readable behind it.
 pub fn open_window(project: Entity<Project>, workspace: WeakEntity<Workspace>, cx: &mut App) {
+    open_window_and(project, workspace, cx, |_, _, _| {});
+}
+
+type OnceOpen =
+    Box<dyn FnOnce(&mut RunConfigurationsView, &mut Window, &mut Context<RunConfigurationsView>)>;
+
+/// The windows asked for and not on screen yet, with what to do in each once it
+/// is. Opening a window takes a few turns of the event loop, and until it is
+/// there [`window_over`] cannot see it: a second ask would open a second window.
+#[derive(Default)]
+struct WindowsOpening(collections::HashMap<gpui::EntityId, Vec<OnceOpen>>);
+
+impl gpui::Global for WindowsOpening {}
+
+fn open_window_and(
+    project: Entity<Project>,
+    workspace: WeakEntity<Workspace>,
+    cx: &mut App,
+    once_open: impl FnOnce(&mut RunConfigurationsView, &mut Window, &mut Context<RunConfigurationsView>)
+    + 'static,
+) {
     // One window over one project's files. A second over the same project would
     // write the same file from two forms and the later save would quietly win,
     // so an open one is brought forward instead. A window belonging to another
@@ -415,10 +436,17 @@ pub fn open_window(project: Entity<Project>, workspace: WeakEntity<Workspace>, c
                 .update(cx, |view, window, cx| {
                     window.activate_window();
                     view.focus.clone().focus(window, cx);
+                    once_open(view, window, cx);
                 })
                 .log_err();
             return;
         }
+        let opening = &mut cx.default_global::<WindowsOpening>().0;
+        if let Some(waiting) = opening.get_mut(&asked_for) {
+            waiting.push(Box::new(once_open));
+            return;
+        }
+        opening.insert(asked_for, vec![Box::new(once_open)]);
 
         let bounds = where_to_open(cx);
         let app_id = release_channel::ReleaseChannel::global(cx).app_id();
@@ -447,17 +475,27 @@ pub fn open_window(project: Entity<Project>, workspace: WeakEntity<Workspace>, c
             window_bounds: Some(bounds),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| RunConfigurationsView::new(project, workspace, window, cx))
         });
-        if let Some(handle) = opened.log_err() {
-            handle
-                .update(cx, |view, window, cx| {
-                    window.activate_window();
-                    view.focus.clone().focus(window, cx);
-                })
-                .log_err();
-        }
+        cx.spawn(async move |cx| {
+            let opened = opened.await;
+            let waiting = cx
+                .update(|cx| cx.default_global::<WindowsOpening>().0.remove(&asked_for))
+                .unwrap_or_default();
+            if let Some(handle) = opened.log_err() {
+                handle
+                    .update(cx, |view, window, cx| {
+                        window.activate_window();
+                        view.focus.clone().focus(window, cx);
+                        for once_open in waiting {
+                            once_open(view, window, cx);
+                        }
+                    })
+                    .log_err();
+            }
+        })
+        .detach();
     });
 }
 
@@ -470,17 +508,8 @@ pub fn open_window_for_a_new_one(
     offer: Option<zed_actions::run_configurations::EntryPointOffer>,
     cx: &mut App,
 ) {
-    let asked_for = workspace.entity_id();
-    open_window(project, workspace, cx);
-    // After the open, which is itself deferred: the window has to exist before
-    // it can be told what to show.
-    cx.defer(move |cx| {
-        if let Some(form) = window_over(asked_for, cx) {
-            form.update(cx, |view, window, cx| {
-                view.start_from_an_offer(offer, window, cx)
-            })
-            .log_err();
-        }
+    open_window_and(project, workspace, cx, move |view, window, cx| {
+        view.start_from_an_offer(offer, window, cx)
     });
 }
 

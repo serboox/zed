@@ -27,7 +27,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 use tempfile::{NamedTempFile, TempDir};
-use util::paths::PathWithPosition;
+use util::paths::{PathWithPosition, parse_path_with_position};
 use walkdir::WalkDir;
 
 use std::io::IsTerminal;
@@ -129,6 +129,10 @@ struct Args {
     /// Will attempt to give the correct command to run
     #[arg(long)]
     system_specs: bool,
+    /// Print a JSON snapshot of the running Zed's GPUI and platform state
+    /// (windows, displays, frame scheduling, cursor), for debugging.
+    #[arg(long)]
+    debug_state: bool,
     /// Pairs of file paths to diff. Can be specified multiple times.
     /// When directories are provided, recurses into them and shows all changed files in a single multi-diff view.
     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"], value_hint = clap::ValueHint::AnyPath)]
@@ -148,53 +152,6 @@ struct Args {
     /// by having Zed act like netcat communicating over a Unix socket.
     #[arg(long, hide = true)]
     askpass: Option<String>,
-}
-
-/// Parses a path containing a position (e.g. `path:line:column`)
-/// and returns its canonicalized string representation.
-///
-/// If a part of path doesn't exist, it will canonicalize the
-/// existing part and append the non-existing part.
-///
-/// This method must return an absolute path, as many zed
-/// crates assume absolute paths.
-fn parse_path_with_position(argument_str: &str) -> anyhow::Result<String> {
-    match Path::new(argument_str).canonicalize() {
-        Ok(existing_path) => Ok(PathWithPosition::from_path(existing_path)),
-        Err(_) => PathWithPosition::parse_str(argument_str).map_path(|mut path| {
-            let curdir = env::current_dir().context("retrieving current directory")?;
-            let mut children = Vec::new();
-            let root;
-            loop {
-                // canonicalize handles './', and '/'.
-                if let Ok(canonicalized) = fs::canonicalize(&path) {
-                    root = canonicalized;
-                    break;
-                }
-                // The comparison to `curdir` is just a shortcut
-                // since we know it is canonical. The other one
-                // is if `argument_str` is a string that starts
-                // with a name (e.g. "foo/bar").
-                if path == curdir || path == Path::new("") {
-                    root = curdir;
-                    break;
-                }
-                children.push(
-                    path.file_name()
-                        .with_context(|| format!("parsing as path with position {argument_str}"))?
-                        .to_owned(),
-                );
-                if !path.pop() {
-                    unreachable!("parsing as path with position {argument_str}");
-                }
-            }
-            Ok(children.iter().rev().fold(root, |mut path, child| {
-                path.push(child);
-                path
-            }))
-        }),
-    }
-    .map(|path_with_pos| path_with_pos.to_string(&|path| path.to_string_lossy().into_owned()))
 }
 
 /// Returns whether a `--diff` argument refers to an existing path, allowing a
@@ -508,6 +465,9 @@ fn parse_path_in_wsl(source: &str, wsl: &str) -> Result<String> {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    sandbox::run_windows_sandbox_launcher_if_invoked();
+
     if let Err(error) = run() {
         eprintln!("error: {error:#}");
         std::process::exit(1);
@@ -785,7 +745,14 @@ fn run() -> Result<()> {
                     cwd: env::current_dir().ok(),
                 };
 
-                tx.send(open_request)?;
+                tx.send(if args.debug_state {
+                    CliRequest::Authenticated {
+                        token: zedcli::editor_token(paths::data_dir())?,
+                        request: Box::new(CliRequest::DebugState),
+                    }
+                } else {
+                    open_request
+                })?;
 
                 while let Ok(response) = rx.recv() {
                     match response {
@@ -1165,11 +1132,9 @@ mod linux {
         env,
         ffi::OsString,
         io,
-        os::unix::net::{SocketAddr, UnixDatagram},
+        os::unix::net::UnixDatagram,
         path::{Path, PathBuf},
         process::{self, ExitStatus},
-        thread,
-        time::Duration,
     };
 
     use anyhow::{Context as _, anyhow};
@@ -1290,20 +1255,6 @@ mod linux {
                 }
                 Err(_) => Err(anyhow!(io::Error::last_os_error())),
             }
-        }
-
-        fn wait_for_socket(
-            &self,
-            sock_addr: &SocketAddr,
-            sock: &mut UnixDatagram,
-        ) -> Result<(), std::io::Error> {
-            for _ in 0..100 {
-                thread::sleep(Duration::from_millis(10));
-                if sock.connect_addr(sock_addr).is_ok() {
-                    return Ok(());
-                }
-            }
-            sock.connect_addr(sock_addr)
         }
     }
 }
@@ -1449,13 +1400,15 @@ mod flatpak {
 mod windows {
     use anyhow::Context;
     use release_channel::app_identifier;
+    use util::ResultExt as _;
     use windows::{
         Win32::{
             Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError},
             Storage::FileSystem::{
                 CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING, WriteFile,
             },
-            System::Threading::CreateMutexW,
+            System::{Pipes::GetNamedPipeServerProcessId, Threading::CreateMutexW},
+            UI::WindowsAndMessaging::AllowSetForegroundWindow,
         },
         core::HSTRING,
     };
@@ -1509,7 +1462,8 @@ mod windows {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                cmd.spawn()?;
+                let child = cmd.spawn()?;
+                unsafe { AllowSetForegroundWindow(child.id()) }.log_err();
             } else {
                 unsafe {
                     let pipe = CreateFileW(
@@ -1521,6 +1475,13 @@ mod windows {
                         FILE_FLAGS_AND_ATTRIBUTES::default(),
                         None,
                     )?;
+                    let mut server_process_id = 0;
+                    if GetNamedPipeServerProcessId(pipe, &mut server_process_id)
+                        .log_err()
+                        .is_some()
+                    {
+                        AllowSetForegroundWindow(server_process_id).log_err();
+                    }
                     let message = ipc_url.as_bytes();
                     let mut bytes_written = 0;
                     WriteFile(pipe, Some(message), Some(&mut bytes_written), None)?;

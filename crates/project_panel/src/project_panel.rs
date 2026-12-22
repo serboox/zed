@@ -14,7 +14,6 @@ use editor::{
 };
 use file_icons::FileIcons;
 use fs::{RemoveOptions, TrashId};
-use git;
 use git::status::GitSummary;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
@@ -123,6 +122,9 @@ struct State {
     /// project entries (and all non-leaf nodes are guaranteed to be directories).
     ancestors: HashMap<ProjectEntryId, FoldedAncestors>,
     visible_entries: Vec<VisibleEntriesForWorktree>,
+    /// Directories known to show no rows when expanded, from the same snapshot as
+    /// `visible_entries`.
+    empty_dir_ids: HashSet<ProjectEntryId>,
     max_width_item_index: Option<usize>,
     edit_state: Option<EditState>,
     temporarily_unfolded_pending_state: Option<TemporaryUnfoldedPendingState>,
@@ -143,6 +145,7 @@ impl State {
             last_worktree_root_id: None,
             ancestors: Default::default(),
             visible_entries: Default::default(),
+            empty_dir_ids: Default::default(),
             max_width_item_index: None,
             edit_state: old.edit_state.clone(),
             temporarily_unfolded_pending_state: None,
@@ -446,6 +449,8 @@ actions!(
         Duplicate,
         /// Reveals the selected item in the system file manager.
         RevealInFileManager,
+        /// Previews the selected local file with Quick Look on macOS.
+        QuickLook,
         /// Removes the selected folder from the project.
         RemoveFromProject,
         /// Cuts the selected file or directory.
@@ -1025,6 +1030,7 @@ impl ProjectPanel {
                     temporarily_unfolded_pending_state: None,
                     last_worktree_root_id: Default::default(),
                     visible_entries: Default::default(),
+                    empty_dir_ids: Default::default(),
                     ancestors: Default::default(),
                     expanded_dir_ids: Default::default(),
                     unfolded_dir_ids: Default::default(),
@@ -1306,7 +1312,7 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
-            let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+            let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
                 menu.context(self.focus_handle.clone()).map(|menu| {
                     if is_read_only {
                         menu.when(is_markdown, |menu| {
@@ -1330,6 +1336,9 @@ impl ProjectPanel {
                             })
                             .when(is_local, |menu| {
                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
+                            })
+                            .when(self.quick_look_entry(window, cx).is_some(), |menu| {
+                                menu.action("Quick Look", Box::new(QuickLook))
                             })
                             .action("Open in Terminal", Box::new(OpenInTerminal))
                             .when(is_markdown, |menu| {
@@ -2295,14 +2304,14 @@ impl ProjectPanel {
         };
         let filename = self.filename_editor.read(cx).text(cx);
         if !filename.is_empty() {
-            if filename.is_empty() {
+            let trimmed_filename = filename.trim();
+            if trimmed_filename.is_empty() {
                 edit_state.validation_state =
                     ValidationState::Error("File or directory name cannot be empty.".to_string());
                 cx.notify();
                 return;
             }
 
-            let trimmed_filename = filename.trim();
             if trimmed_filename != filename {
                 edit_state.validation_state = ValidationState::Warning(
                     "File or directory name contains leading or trailing whitespace.".to_string(),
@@ -2331,7 +2340,7 @@ impl ProjectPanel {
                         already_exists = true;
                     }
                 } else {
-                    let new_path = match entry.path.clone().parent() {
+                    let new_path = match entry.path.parent() {
                         Some(parent) => parent.join(&filename),
                         None => filename.to_owned(),
                     };
@@ -2377,9 +2386,7 @@ impl ProjectPanel {
             // on windows, trailing dots are ignored in paths
             // this can cause project panel to create a new entry with a trailing dot
             // while the actual one without the dot gets populated by the file watcher
-            while let Some(trimmed) = filename.strip_suffix('.') {
-                filename = trimmed.to_string();
-            }
+            filename.truncate(filename.trim_end_matches('.').len());
         }
         if filename.trim().is_empty() {
             return None;
@@ -4204,9 +4211,7 @@ impl ProjectPanel {
 
                         // Create parent directories if needed
                         if let Some(parent) = destination_path.parent() {
-                            if !parent.exists() {
-                                fs.create_dir(parent).await.log_err();
-                            }
+                            fs.create_dir(parent).await.log_err();
                         }
 
                         let download_task = this.update(cx, |this, cx| {
@@ -4495,6 +4500,24 @@ impl ProjectPanel {
         if let Some((worktree, entry)) = self.selected_entry(cx) {
             let abs_path = worktree.absolutize(&entry.path);
             cx.open_with_system(&abs_path);
+        }
+    }
+
+    fn quick_look_entry<'a>(
+        &self,
+        window: &Window,
+        cx: &'a App,
+    ) -> Option<(&'a Worktree, &'a project::Entry)> {
+        if !window.can_preview_files() || !self.project.read(cx).is_local() {
+            return None;
+        }
+        self.selected_entry(cx)
+            .filter(|(_, entry)| !entry.is_dir() && !entry.is_fifo)
+    }
+
+    fn quick_look(&mut self, action: &QuickLook, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((worktree, entry)) = self.quick_look_entry(window, cx) {
+            window.preview_file(&worktree.absolutize(&entry.path), action);
         }
     }
 
@@ -4954,14 +4977,17 @@ impl ProjectPanel {
 
         let visible_worktrees: Vec<_> = project
             .visible_worktrees(cx)
-            .map(|worktree| worktree.read(cx).snapshot())
+            .map(|worktree| {
+                let worktree = worktree.read(cx);
+                (worktree.snapshot(), worktree.is_local())
+            })
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
 
         let total_entries: usize = visible_worktrees
             .iter()
-            .map(|worktree_snapshot| worktree_snapshot.entry_count())
+            .map(|(worktree_snapshot, _)| worktree_snapshot.entry_count())
             .sum();
         let skip_git = self.should_skip_git_decoration(total_entries, cx);
         // On large worktrees (balanced/snapshot mode) skip per-file git
@@ -4981,7 +5007,7 @@ impl ProjectPanel {
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
                 .background_spawn(async move {
-                    for worktree_snapshot in visible_worktrees {
+                    for (worktree_snapshot, is_local) in visible_worktrees {
                         let worktree_id = worktree_snapshot.id();
 
                         let mut new_entry_parent_id = None;
@@ -5073,11 +5099,6 @@ impl ProjectPanel {
                                 }
                             }
                             auto_folded_ancestors.clear();
-                            if (!hide_gitignore || !entry.is_ignored)
-                                && (!hide_hidden || !entry.is_hidden)
-                            {
-                                visible_worktree_entries.push(entry.to_owned());
-                            }
                             let precedes_new_entry = if let Some(new_entry_id) = new_entry_parent_id
                             {
                                 entry.id == new_entry_id || {
@@ -5088,9 +5109,24 @@ impl ProjectPanel {
                             } else {
                                 false
                             };
+                            if is_entry_shown(&entry, hide_gitignore, hide_hidden) {
+                                // A remote host sends a directory it has not loaded yet as `Dir`,
+                                // so only a local one counts.
+                                let is_loaded = is_local && entry.kind == EntryKind::Dir;
+                                // A missing chevron reads as "empty", so a directory keeps it until
+                                // it is loaded.
+                                if is_loaded
+                                    && !precedes_new_entry
+                                    && !worktree_snapshot.child_entries(&entry.path).any(|child| {
+                                        is_entry_shown(child, hide_gitignore, hide_hidden)
+                                    })
+                                {
+                                    new_state.empty_dir_ids.insert(entry.id);
+                                }
+                                visible_worktree_entries.push(entry.to_owned());
+                            }
                             if precedes_new_entry
-                                && (!hide_gitignore || !entry.is_ignored)
-                                && (!hide_hidden || !entry.is_hidden)
+                                && is_entry_shown(&entry, hide_gitignore, hide_hidden)
                             {
                                 visible_worktree_entries.push(Self::create_new_git_entry(
                                     entry.entry,
@@ -7235,10 +7271,7 @@ impl ProjectPanel {
                                     Icon::new(IconName::ArrowCircle)
                                         .color(Color::Muted)
                                         .size(IconSize::Small)
-                                        .with_keyed_rotate_animation(
-                                            ("project-panel-expanding-icon", entry_id.to_proto()),
-                                            2,
-                                        ),
+                                        .with_rotate_animation(2),
                                 ),
                             );
                         }
@@ -7684,6 +7717,10 @@ impl ProjectPanel {
         let is_expanded = expanded_entry_ids.binary_search(&entry.id).is_ok();
 
         let (chevron, icon) = Self::entry_icons(entry, is_expanded, cx);
+        // Without a folder icon, the chevron is all that tells a folder from a file.
+        let hide_chevron =
+            folder_indicator.shows_icon() && self.state.empty_dir_ids.contains(&entry.id);
+        let chevron = if hide_chevron { None } else { chevron };
 
         let path_style = self.project.read(cx).path_style(cx);
         let (depth, difference) =
@@ -7790,6 +7827,11 @@ impl ProjectPanel {
         };
 
         dispatch_context.add(identifier);
+        // Only the highest-priority binding for a key is displayed. Scoping a key like
+        // Space to files keeps it showing as the shortcut for its other action on folders.
+        if self.quick_look_entry(window, cx).is_some() {
+            dispatch_context.add("quick_look_available");
+        }
         dispatch_context
     }
 
@@ -8032,8 +8074,8 @@ impl ProjectPanel {
                         .w_full()
                         .bg(linear_gradient(
                             0.,
-                            linear_color_stop(shadow_color_top, 1.),
                             linear_color_stop(shadow_color_bottom, 0.),
+                            linear_color_stop(shadow_color_top, 1.),
                         ));
                     this.child(sticky_shadow)
                 })
@@ -8061,6 +8103,10 @@ fn entry_file_name<'a>(entry: &'a Entry, root_name: &'a RelPath) -> &'a str {
         .path
         .file_name()
         .unwrap_or_else(|| root_name.as_unix_str())
+}
+
+fn is_entry_shown(entry: &Entry, hide_gitignore: bool, hide_hidden: bool) -> bool {
+    (!hide_gitignore || !entry.is_ignored) && (!hide_hidden || !entry.is_hidden)
 }
 
 fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -> usize {
@@ -8232,6 +8278,9 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::collapse_selected_entry_and_children))
                 .on_action(cx.listener(Self::expand_selected_entry_and_children))
                 .on_action(cx.listener(Self::open))
+                .when(self.quick_look_entry(window, cx).is_some(), |el| {
+                    el.on_action(cx.listener(Self::quick_look))
+                })
                 .on_action(cx.listener(Self::open_permanent))
                 .on_action(cx.listener(Self::open_split_vertical))
                 .on_action(cx.listener(Self::open_split_horizontal))

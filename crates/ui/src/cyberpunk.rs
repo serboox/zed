@@ -691,7 +691,17 @@ where
         .when(edges_resize_it, |surface| {
             surface.children(dialog_grips(&name, pinned))
         })
-        .child(gpui::deferred(carry_strip(name, pinned)).with_priority(1))
+        .map(|surface| {
+            let strip = carry_strip(name, pinned);
+            // The host already draws such a surface deferred, at a priority of
+            // its own. Hit testing follows paint order, so a strip deferred at a
+            // lower priority would lie under the surface and never be pressed.
+            if placed_by_its_host {
+                surface.child(strip)
+            } else {
+                surface.child(gpui::deferred(strip).with_priority(1))
+            }
+        })
 }
 
 /// The width a dialog opens at:/// The width a dialog opens at: most of the editor's width rather than a fixed

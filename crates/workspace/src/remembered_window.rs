@@ -56,7 +56,7 @@ pub fn where_to_open(window: &str, cx: &mut App) -> WindowBounds {
 
     match left {
         Some(bounds) => WindowBounds::Windowed(bounds),
-        None => WindowBounds::centered(opening_size(cx), cx),
+        None => WindowBounds::centered(None, opening_size(cx), cx),
     }
 }
 
