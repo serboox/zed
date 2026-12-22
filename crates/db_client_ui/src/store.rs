@@ -1440,7 +1440,7 @@ impl DatabaseStore {
             }
             if let Some(tables_columns) = cache.columns.get(&db.name) {
                 for (table_name, columns) in tables_columns {
-                    for column in columns {
+                    for column in columns.iter() {
                         objects.push(SchemaObjectRef {
                             kind: SchemaObjectKind::Column,
                             database: db.name.clone(),

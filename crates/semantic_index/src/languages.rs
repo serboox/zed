@@ -363,7 +363,7 @@ impl Shipped {
             }
             languages.push(ShippedLanguage {
                 name,
-                first_line: matcher.first_line_pattern,
+                first_line: matcher.first_line_pattern.clone(),
                 compiled: OnceLock::new(),
             });
         }

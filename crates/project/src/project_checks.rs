@@ -195,7 +195,7 @@ mod tests {
     fn a_run_covers_what_the_runs_it_replaced_did_not_finish(cx: &mut TestAppContext) {
         let root = PathBuf::from("/project");
         let mut checks = ProjectChecks::new("tool");
-        let mut scope_after = |checks: &mut ProjectChecks, scope: CheckScope| {
+        let scope_after = |checks: &mut ProjectChecks, scope: CheckScope| {
             cx.update(|cx| checks.replace(root.clone(), scope, cx).scope)
         };
 

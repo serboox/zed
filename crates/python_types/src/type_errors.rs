@@ -351,7 +351,6 @@ mod tests {
             std::fs::write(directory.path().join(name), source).expect("a module");
         }
         let asked_about = |name: &str, source: &str, offset: usize| crate::Asked {
-            root: directory.path().to_path_buf(),
             path: SystemPathBuf::from_path_buf(directory.path().join(name)).expect("a UTF-8 path"),
             text: source.to_string(),
             offset: TextSize::try_from(offset).expect("an offset that fits"),

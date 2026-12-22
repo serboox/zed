@@ -304,7 +304,8 @@ fn a_read_starts_at_the_screen_and_not_at_the_top_of_the_scrollback() {
     tail.advance(grid(&numbered(0..9_000), 40));
 
     let mut asked_for = Vec::new();
-    let mut grown = grid(&numbered(0..9_003), 40);
+    let text = numbered(0..9_003);
+    let mut grown = grid(&text, 40);
     let (advance, provisional) = tail.advance(|row| {
         asked_for.push(row);
         grown(row)
@@ -317,7 +318,8 @@ fn a_read_starts_at_the_screen_and_not_at_the_top_of_the_scrollback() {
     assert_eq!(asked_for, vec![8_961], "one read, from the old screen down");
 
     asked_for.clear();
-    let mut scrolled = grid(&numbered(100..9_103), 40);
+    let text = numbered(100..9_103);
+    let mut scrolled = grid(&text, 40);
     let (advance, provisional) = tail.advance(|row| {
         asked_for.push(row);
         scrolled(row)

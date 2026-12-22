@@ -2093,7 +2093,7 @@ mod tests {
 
     #[gpui::test]
     fn only_the_columns_of_the_tables_in_scope_are_read(cx: &mut gpui::TestAppContext) {
-        let store = cx.new(DatabaseStore::new);
+        let store = gpui::AppContext::new(cx, DatabaseStore::new);
         let config = db_client::ConnectionConfig::default();
         let id = config.id;
         store.update(cx, |store, _| {
