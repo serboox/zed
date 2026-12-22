@@ -6,6 +6,7 @@ mod tests {
     use gpui::{Entity, TestAppContext};
     use language::Buffer;
     use project::Project;
+    use semantic_index::candidates::BroughtIn;
     use settings::SettingsStore;
     use text::ToOffset as _;
 
@@ -286,13 +287,13 @@ mod tests {
         index.read_with(cx, |index, _| {
             assert!(
                 !matches!(
-                    index.what_a_name_means("Symbol"),
+                    index.what_a_name_means("go", "Symbol"),
                     Some(semantic_index::resolution::WhatItMeans::TheseAre(_))
                 ),
                 "three declarations share this name, so the name alone means nothing"
             );
             assert_eq!(
-                index.where_declared("Symbol"),
+                index.where_declared("go", "Symbol"),
                 None,
                 "and there is no one place to send a reader to"
             );
@@ -350,19 +351,21 @@ mod tests {
         );
     }
 
-    /// A qualifier the file does not import is a value, and what type a value
-    /// has is the one thing nothing here knows. Answering anyway would send a
-    /// reader to a field of some unrelated struct.
+    /// A qualifier the file does not import is a value, and the parameter it
+    /// is says what type it has: neither package's `Symbol` is meant.
     #[gpui::test]
-    async fn a_qualifier_that_is_not_an_import_is_declined(cx: &mut TestAppContext) {
+    async fn a_field_is_found_on_the_type_its_value_is_declared_with(cx: &mut TestAppContext) {
         let (_project_at, _index_at, _project, _index, job, over) =
             a_project_of_two_packages_that_share_a_name(cx).await;
 
         let landed = where_a_click_lands(&over, &job, "result.Symbol", cx).await;
         assert_eq!(
-            landed, None,
-            "`result` is a value, so its `Symbol` is a field of whatever type it has -- \
-             and both packages' `Symbol` would be the wrong place to land"
+            landed,
+            Some((
+                "internal/models/result.go".to_string(),
+                "Symbol".to_string()
+            )),
+            "`result` is a `models.Result`, and this is the field of that struct"
         );
     }
 
@@ -377,7 +380,7 @@ mod tests {
 
         index.read_with(cx, |index, _| {
             assert!(
-                index.where_declared("Logger").is_some(),
+                index.where_declared("go", "Logger").is_some(),
                 "the project declares exactly one Logger, so the bare name would answer"
             );
         });
@@ -406,6 +409,22 @@ mod tests {
             )),
             "the project declares this method once, and `j` names no package"
         );
+    }
+
+    /// What ranks the declarations of an imported package ahead of the rest.
+    #[gpui::test]
+    async fn the_imports_of_a_file_name_the_directories_of_this_project(cx: &mut TestAppContext) {
+        let (_project_at, _index_at, _project, index, _job, _over) =
+            a_project_of_two_packages_that_share_a_name(cx).await;
+        index.read_with(cx, |index, _| {
+            assert_eq!(
+                index.brought_in_by("go", JOB),
+                vec![
+                    BroughtIn::Directory("internal/models".to_string()),
+                    BroughtIn::Directory("client/pkg/models".to_string()),
+                ]
+            );
+        });
     }
 
     /// The underline a reader sees before they click has to agree with where

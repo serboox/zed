@@ -2,17 +2,28 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task};
+use project::trusted_worktrees::TrustedWorktrees;
+use project::worktree_store::WorktreeStore;
 use project::{Event as ProjectEvent, PathChange, Project, WorktreeId};
+use semantic_index::candidates::{self, AskedFrom, BroughtIn};
 pub use semantic_index::definitions::Definition;
+use semantic_index::dependencies::{Asker, Dependencies, MemberAbroad, Toolchains};
 use semantic_index::go_packages::{self, GoModules};
+use semantic_index::implementations::Hierarchy;
+use semantic_index::includes::IncludeGraph;
 use semantic_index::inventory::Inventory;
+use semantic_index::meaning::{Meaning, Meant, constructors_of};
+use semantic_index::receivers::{
+    self, MeansTheMember, Members, ParsedText, Surroundings, WhoseMember,
+};
 use semantic_index::refresh;
-use semantic_index::resolution::WhatItMeans;
-use semantic_index::symbols::{Catalogue, Symbols};
+use semantic_index::resolution::{WhatItMeans, Where};
+use semantic_index::said::said_in_text;
+use semantic_index::symbols::{Catalogue, HowDeclared, Symbols};
 use util::ResultExt as _;
 use workspace::Workspace;
 
@@ -23,11 +34,15 @@ pub mod symbols_of_the_project;
 mod the_import_line;
 
 #[cfg(test)]
+mod against_a_real_server;
+#[cfg(test)]
 mod answering_without_a_server;
 #[cfg(test)]
 mod bringing_the_import_line;
 #[cfg(test)]
 mod going_to_a_qualified_name;
+#[cfg(test)]
+mod names_from_outside_the_project;
 #[cfg(test)]
 mod python_names_from_ty;
 
@@ -88,11 +103,27 @@ pub struct SymbolIndex {
     /// always handed back when it finishes, so two passes can never both hold
     /// a handle to the same files at once.
     stores: Option<(Symbols, Inventory)>,
+    /// The same store, opened a second time and never written through. Every
+    /// question is asked of this one, so that a pass holding `stores` -- which
+    /// on a large project is a minute of holding them -- leaves the reader the
+    /// answers the last finished pass gave rather than none.
+    reader: Option<Symbols>,
+    /// Where that store is kept, for a question too long to ask while a reader
+    /// waits: it opens the store once more, off the foreground thread.
+    kept_at: Option<PathBuf>,
     /// Which import path each directory of the project answers for, read from
     /// the `go.mod` files in the tree. Kept beside the catalogue rather than
     /// worked out per question: it takes a walk of the project, and the
     /// question it answers is asked while a reader holds a modifier key down.
     go_modules: Option<Arc<GoModules>>,
+    /// Which C and C++ file includes which, kept for the same reason.
+    includes: Option<Arc<IncludeGraph>>,
+    /// What the packages this project uses declare. `None` where nobody said
+    /// the index may read outside the project at all.
+    dependencies: Option<Arc<Dependencies>>,
+    /// Taken in the constructor, for asking whether the project is trusted
+    /// while the project itself is being updated.
+    worktree_store: Entity<WorktreeStore>,
     /// Set when a refresh was asked for while a pass was already running.
     /// Coalesced rather than queued in detail: whatever it was, a whole-
     /// project refresh is a safe superset of it, and is what runs once the
@@ -104,12 +135,6 @@ pub struct SymbolIndex {
     _task: Option<Task<()>>,
     _subscription: Subscription,
 }
-
-/// How many of the catalogue's fuzzy matches a hover looks through for an
-/// exact one. The catalogue answers by fuzzy score, so an exact match can sit
-/// below better-scoring longer names; a handful is enough to find it and
-/// cheap enough to ask for on every hover.
-const CANDIDATES_A_HOVER_LOOKS_AT: usize = 32;
 
 impl SymbolIndex {
     /// Opens (or creates) `project`'s symbol index and starts the first
@@ -139,6 +164,7 @@ impl SymbolIndex {
         // build passes this crate wraps -- see `semantic_index::measure`.
         let cores = cx.background_executor().num_cpus().saturating_sub(1).max(1);
         let subscription = cx.subscribe(&project, Self::handle_project_event);
+        let worktree_store = project.read(cx).worktree_store();
 
         let mut this = Self {
             root: PathBuf::new(),
@@ -147,7 +173,12 @@ impl SymbolIndex {
             state: State::NotBuilt,
             catalogue: None,
             stores: None,
+            reader: None,
+            kept_at: None,
             go_modules: None,
+            includes: None,
+            dependencies: None,
+            worktree_store,
             refresh_pending: false,
             _task: None,
             _subscription: subscription,
@@ -162,8 +193,10 @@ impl SymbolIndex {
         this.worktree_id = Some(worktree_id);
 
         match open_stores(&index_dir, &this.root) {
-            Ok(stores) => {
-                this.stores = Some(stores);
+            Ok(opened) => {
+                this.stores = Some((opened.symbols, opened.inventory));
+                this.reader = Some(opened.reader);
+                this.kept_at = Some(opened.kept_at);
                 this.start_pass(Pass::InitialBuild, cx);
             }
             Err(error) => {
@@ -199,32 +232,371 @@ impl SymbolIndex {
             .unwrap_or_default()
     }
 
+    /// The names a file of `language` could mean by `prefix`, at most `most` of
+    /// them, for a menu of names to write there.
+    pub fn names_to_write(&self, language: &str, prefix: &str, most: usize) -> Vec<Definition> {
+        self.catalogue
+            .as_ref()
+            .map(|catalogue| catalogue.names_to_write(language, prefix, most))
+            .unwrap_or_default()
+    }
+
+    /// The language of the file at `path`, spelled the way the index spells it:
+    /// the one it read the file as, or -- for a file it has not read -- the one
+    /// the file's name claims. `path` is absolute or relative to
+    /// [`Self::root`].
+    ///
+    /// Every question about a name takes one, because a name means what the
+    /// file it is written in can mean by it.
+    pub fn language_of(&self, path: &Path) -> Option<String> {
+        let relative = path
+            .strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        self.asked(|store| store.language_of(&relative))
+            .flatten()
+            .or_else(|| semantic_index::languages::claiming(&relative).map(str::to_string))
+    }
+
+    /// Puts `question` to the store as the last finished pass left it.
+    fn asked<Answer>(&self, question: impl FnOnce(&Symbols) -> Result<Answer>) -> Option<Answer> {
+        self.reader.as_ref()?.in_one_reading(question).log_err()
+    }
+
     /// The directory the index was built over, which is what the relative
     /// paths its rows hold are relative to.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Where the project declares `name`, when it declares it in exactly one
-    /// place, as an absolute path and the definition itself.
+    /// Where the project declares what a file of `language` means by `name`,
+    /// when it declares it in exactly one place, as an absolute path and the
+    /// definition itself.
     ///
     /// One place or none, on purpose. A name the project declares twice cannot
     /// be resolved by the name alone, and showing a reader the wrong one of the
     /// two is worse than showing nothing -- the same rule the rest of this
     /// index answers by.
-    pub fn where_declared(&self, name: &str) -> Option<(PathBuf, Definition)> {
-        let catalogue = self.catalogue.as_ref()?;
-        // Asked for more than one so that a second declaration of the same name
-        // is seen and refused, rather than silently taken for the only one.
-        let mut exact = catalogue
-            .candidates(name, CANDIDATES_A_HOVER_LOOKS_AT)
-            .into_iter()
-            .filter(|found| found.name == name);
-        let only = exact.next()?;
-        if exact.next().is_some() {
-            return None;
+    pub fn where_declared(&self, language: &str, name: &str) -> Option<(PathBuf, Definition)> {
+        match self.asked(|store| store.how_declared(language, name))? {
+            HowDeclared::Once(only) => Some((self.root.join(&only.path), only)),
+            HowDeclared::Nowhere | HowDeclared::Several => None,
         }
-        Some((self.root.join(&only.path), only))
+    }
+
+    /// The declarations a name may mean where [`Self::where_declared`] has no
+    /// answer, nearest first: several to choose from, or none.
+    ///
+    /// For showing to a reader and for nothing else. Whatever acts on an answer
+    /// by itself has to ask for the one place.
+    pub fn declarations_a_name_may_mean(
+        &self,
+        language: &str,
+        name: &str,
+        asked: AskedFrom,
+    ) -> Vec<(PathBuf, Definition)> {
+        self.asked(|store| candidates::candidates(store, language, name, asked))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|one| (self.root.join(&one.path), one))
+            .collect()
+    }
+
+    /// The same for the word starting at byte `start` of `text`, without what
+    /// cannot be written the way it is. One is left where nothing else can.
+    pub(crate) fn declarations_a_word_may_mean(
+        &self,
+        text: &ParsedText,
+        start: usize,
+        (language, name): (&str, &str),
+        asked: AskedFrom,
+        with_guesses: bool,
+    ) -> Vec<(PathBuf, Definition)> {
+        self.asked(|store| {
+            let surroundings = self.surroundings(Some((asked.path, text.text())));
+            let meaning = Meaning::new(store, &surroundings, asked.path, text);
+            candidates::declarations_a_word_may_mean(
+                store,
+                &meaning,
+                start,
+                (language, name),
+                asked,
+                with_guesses,
+            )
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|one| (self.root.join(&one.path), one))
+        .collect()
+    }
+
+    /// Whether the word starting at byte `start` of `text` can mean this
+    /// declaration by the way it is written.
+    pub(crate) fn can_be_meant(
+        &self,
+        path: &str,
+        text: &ParsedText,
+        start: usize,
+        one: &Definition,
+    ) -> bool {
+        self.asked(|store| {
+            let surroundings = self.surroundings(Some((path, text.text())));
+            let mut found = vec![one.clone()];
+            Meaning::new(store, &surroundings, path, text)
+                .keep_what_can_be_meant(start, &mut found)?;
+            Ok(!found.is_empty())
+        })
+        .unwrap_or(true)
+    }
+
+    /// Whether the word starting at byte `start` of `text` is a method called on
+    /// a value of Rust.
+    pub(crate) fn is_a_rust_method_call(
+        &self,
+        path: &str,
+        text: &ParsedText,
+        start: usize,
+    ) -> bool {
+        self.asked(|store| {
+            let surroundings = self.surroundings(Some((path, text.text())));
+            Ok(Meaning::new(store, &surroundings, path, text).is_called_on_a_value(start))
+        })
+        .flatten()
+            == Some(true)
+    }
+
+    /// The number of arguments the word starting at byte `start` of `text` is
+    /// given, where it means a constructor.
+    pub(crate) fn given_to_a_constructor(
+        &self,
+        path: &str,
+        text: &ParsedText,
+        start: usize,
+    ) -> Option<usize> {
+        self.asked(|store| {
+            let surroundings = self.surroundings(Some((path, text.text())));
+            Ok(Meaning::new(store, &surroundings, path, text).given_to_a_constructor(start))
+        })
+        .flatten()
+    }
+
+    /// The constructors of a class of the project that can be given this many
+    /// arguments, or none where `class` is something else or writes none.
+    pub(crate) fn constructors_of(
+        &self,
+        class: &Definition,
+        given: usize,
+    ) -> Vec<(PathBuf, Definition)> {
+        if !semantic_index::per_language::declares_a_type(&class.language, &class.kind) {
+            return Vec::new();
+        }
+        self.asked(|store| constructors_of(store, class, given))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|one| (self.root.join(&one.path), one))
+            .collect()
+    }
+
+    /// Whose member the word starting at byte `start` of `text` is, by the types
+    /// written around it. `path` is the file the text is of, relative to
+    /// [`Self::root`].
+    pub fn whose_member(&self, path: &str, text: &ParsedText, start: usize) -> WhoseMember {
+        self.asked(|store| {
+            let surroundings = self.surroundings(Some((path, text.text())));
+            Members::new(store, &surroundings, path, text).whose(start)
+        })
+        .unwrap_or(WhoseMember::NotSaid)
+    }
+
+    /// Every member that could be written at byte `start` of `text`, or `None`
+    /// where the type it would be a member of is not known.
+    pub fn members_to_write(
+        &self,
+        path: &str,
+        text: &ParsedText,
+        start: usize,
+    ) -> Option<Vec<Definition>> {
+        self.asked(|store| {
+            let surroundings = self.surroundings(Some((path, text.text())));
+            Members::new(store, &surroundings, path, text).all_at(start)
+        })
+        .flatten()
+    }
+
+    fn surroundings<'a>(&'a self, open: Option<(&'a str, &'a str)>) -> Surroundings<'a> {
+        Surroundings::new(&self.root, open, self.go_modules.as_deref())
+            .with_includes(self.includes.as_deref())
+    }
+
+    /// What the word starting at byte `start` of `text` means by what the file
+    /// says of its package and of what it uses. `path` is the file the text is
+    /// of, relative to [`Self::root`].
+    pub fn what_the_file_says(&self, path: &str, text: &ParsedText, start: usize) -> Meant {
+        self.asked(|store| {
+            let surroundings = self.surroundings(Some((path, text.text())));
+            Meaning::new(store, &surroundings, path, text).of(start)
+        })
+        .unwrap_or(Meant::CannotTell)
+    }
+
+    /// The member written at byte `start` where it is one of a type from outside
+    /// the project -- or, with `all`, every member that could be written there.
+    pub fn member_abroad(
+        &self,
+        path: &str,
+        text: &ParsedText,
+        start: usize,
+        all: bool,
+    ) -> Option<MemberAbroad> {
+        self.asked(|store| {
+            let surroundings = self.surroundings(Some((path, text.text())));
+            let members = Members::new(store, &surroundings, path, text);
+            match all {
+                true => members.all_abroad(start),
+                false => members.abroad(start),
+            }
+        })
+        .flatten()
+    }
+
+    /// Lets the index answer about what the project uses from outside itself.
+    pub fn use_dependencies(&mut self, dependencies: Arc<Dependencies>) {
+        self.dependencies = Some(dependencies);
+    }
+
+    /// Who asks [`Dependencies`] about a name written in the file at `path`.
+    pub(crate) fn asker(&self, path: &str, language: &str) -> Asker {
+        Asker {
+            root: self.root.clone(),
+            path: path.to_string(),
+            language: language.to_string(),
+            include_roots: self
+                .includes
+                .as_ref()
+                .map(|includes| includes.outside_roots().to_vec())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The files a C or C++ file with this head sees through its includes.
+    pub(crate) fn reached_by_includes(
+        &self,
+        language: &str,
+        path: &str,
+        head: &str,
+    ) -> Vec<BroughtIn> {
+        if !matches!(language, "c" | "cpp") {
+            return Vec::new();
+        }
+        self.includes
+            .as_ref()
+            .map(|includes| includes.brought_in_by(path, &said_in_text(language, head)))
+            .unwrap_or_default()
+    }
+
+    /// The declarations of `name` in one file.
+    pub fn declarations_in(&self, path: &str, name: &str) -> Vec<Definition> {
+        let mut found = self.asked(|store| store.in_file(path)).unwrap_or_default();
+        found.retain(|one| one.name == name);
+        found
+    }
+
+    /// The declaration of `name` that starts on this zero-based row of a file.
+    pub fn declaration_on(&self, path: &str, row: u32, name: &str) -> Option<Definition> {
+        self.declarations_in(path, name)
+            .into_iter()
+            .find(|one| one.line == row + 1)
+    }
+
+    /// The declaration a row of a hierarchy stands for.
+    fn declaration_of(&self, called: &call_hierarchy::Called) -> Option<Definition> {
+        let path = called.path.strip_prefix(&self.root).ok()?;
+        let path = path.to_string_lossy().replace('\\', "/");
+        self.declaration_on(&path, called.row, &called.name)
+    }
+
+    /// Everything it takes to find what implements a trait, an interface, a
+    /// base class or a method of one, to be done away from the foreground
+    /// thread: how much there is to go through is up to the project.
+    pub fn looking_for_implementations(
+        &self,
+        declared: Definition,
+    ) -> Option<LookingForImplementations> {
+        Some(LookingForImplementations {
+            kept_at: self.kept_at.clone()?,
+            root: self.root.clone(),
+            go_modules: self.go_modules.clone(),
+            includes: self.includes.clone(),
+            declared,
+        })
+    }
+
+    /// The types of the project a type says it is built on.
+    pub fn supertypes_of(&self, declared: &Definition) -> Vec<(PathBuf, Definition)> {
+        self.asked_of_the_hierarchy(declared, |hierarchy| hierarchy.supertypes_of(declared))
+    }
+
+    /// The types built on a type, one step down.
+    pub fn subtypes_of(&self, declared: &Definition) -> Vec<(PathBuf, Definition)> {
+        self.asked_of_the_hierarchy(declared, |hierarchy| hierarchy.subtypes_of(declared))
+    }
+
+    fn asked_of_the_hierarchy(
+        &self,
+        declared: &Definition,
+        question: impl FnOnce(&Hierarchy) -> Result<Vec<Definition>>,
+    ) -> Vec<(PathBuf, Definition)> {
+        self.asked(|store| {
+            let surroundings = self.surroundings(None);
+            question(&Hierarchy::new(store, &declared.language, &surroundings))
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|one| (self.root.join(&one.path), one))
+        .collect()
+    }
+
+    /// Everything it takes to tell which places mean one member, to be done
+    /// away from the foreground thread: every file among them is read.
+    pub fn telling_members_apart(&self, asked: Vec<Definition>) -> Option<TellingMembersApart> {
+        Some(TellingMembersApart {
+            kept_at: self.kept_at.clone()?,
+            root: self.root.clone(),
+            go_modules: self.go_modules.clone(),
+            asked,
+        })
+    }
+
+    /// Every place a name is written in files of `language`, whatever it means
+    /// there.
+    pub fn every_place_named(&self, language: &str, name: &str) -> Vec<Where> {
+        self.asked(|store| store.occurrences_named(language, name))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, occurrence)| Where {
+                path,
+                row: occurrence.row,
+                column: occurrence.column,
+            })
+            .collect()
+    }
+
+    /// The parts of the project a file of `language` with this head says it
+    /// uses, beyond what the store already holds of its imports.
+    pub fn brought_in_by(&self, language: &str, head: &str) -> Vec<BroughtIn> {
+        if language != "go" {
+            return candidates::brought_in_by(language, head);
+        }
+        let (Some(modules), Some(grammar)) = (self.go_modules.as_ref(), go_packages::grammar())
+        else {
+            return Vec::new();
+        };
+        go_packages::imports_of(head, grammar)
+            .iter()
+            .filter_map(|import| modules.directory_of(&import.path))
+            .map(BroughtIn::Directory)
+            .collect()
     }
 
     /// Where the project declares `name` as a name of the package that
@@ -305,25 +677,27 @@ impl SymbolIndex {
         WhatTheQualifierSays::DeclaredBy(self.root.join(&only.path), only)
     }
 
-    /// What the index says a name means, with no language server asked.
+    /// What the index says a name written in a file of `language` means, with
+    /// no language server asked.
     ///
-    /// `None` while a background pass holds the stores: the question needs the
-    /// store, and a pass has it. A caller that cannot be told is in the same
-    /// position as one asking about a name the index declines -- it asks the
-    /// server -- so the two are not worth telling apart here.
-    pub fn what_a_name_means(&self, name: &str) -> Option<WhatItMeans> {
-        self.what_a_symbol_means(None, name)
+    /// `None` where there is no store to ask. A caller that cannot be told is
+    /// in the same position as one asking about a name the index declines -- it
+    /// asks the server -- so the two are not worth telling apart here.
+    pub fn what_a_name_means(&self, language: &str, name: &str) -> Option<WhatItMeans> {
+        self.what_a_symbol_means(language, None, name)
     }
 
     /// The same, for a caller that knows which declaration it means -- which is
     /// what makes a name declared more than once answerable at all.
     pub fn what_a_symbol_means(
         &self,
+        language: &str,
         declared_in: Option<&str>,
         name: &str,
     ) -> Option<WhatItMeans> {
-        let (symbols, _) = self.stores.as_ref()?;
-        semantic_index::resolution::what_a_symbol_means(symbols, declared_in, name).log_err()
+        self.asked(|store| {
+            semantic_index::resolution::what_a_symbol_means(store, language, declared_in, name)
+        })
     }
 
     /// What the index can say about one file's place in the project: which
@@ -331,13 +705,9 @@ impl SymbolIndex {
     /// and what became of each of those.
     ///
     /// `path` is relative to [`Self::root`], with forward slashes, which is how
-    /// every row in the store is keyed. `None` while a background pass holds
-    /// the stores -- the same answer, and for the same reason, as
-    /// [`Self::what_a_name_means`]: the question needs the store, and a pass
-    /// has it.
+    /// every row in the store is keyed. `None` where there is no store to ask.
     pub fn relations_of(&self, path: &str) -> Option<semantic_index::relations::Relations> {
-        let (symbols, _) = self.stores.as_ref()?;
-        semantic_index::relations::relations_of(symbols, path).log_err()
+        self.asked(|store| semantic_index::relations::relations_of(store, path))
     }
 
     /// Reacts to what the project already emits, rather than polling.
@@ -448,11 +818,19 @@ impl SymbolIndex {
                 this.stores = Some((symbols, inventory));
                 this._task = None;
                 match result {
-                    Ok((files_parsed, catalogue, go_modules)) => {
+                    Ok(Passed {
+                        files_parsed,
+                        catalogue,
+                        go_modules,
+                        includes,
+                    }) => {
                         let symbols = catalogue.len();
                         this.catalogue = Some(catalogue);
                         if let Some(go_modules) = go_modules {
                             this.go_modules = Some(Arc::new(go_modules));
+                        }
+                        if let Some(includes) = includes {
+                            this.includes = Some(Arc::new(includes));
                         }
                         this.state = State::Ready {
                             symbols,
@@ -488,6 +866,57 @@ impl SymbolIndex {
             .log_err();
         });
         self._task = Some(task);
+    }
+}
+
+/// A question about the places one member is written at, with what it is asked
+/// of. See [`SymbolIndex::telling_members_apart`].
+pub struct TellingMembersApart {
+    kept_at: PathBuf,
+    root: PathBuf,
+    go_modules: Option<Arc<GoModules>>,
+    asked: Vec<Definition>,
+}
+
+impl TellingMembersApart {
+    /// Tells of each of `places` whether the member asked about is meant there.
+    pub fn told(&self, places: Vec<Where>) -> Result<Vec<(Where, MeansTheMember)>> {
+        let store = Symbols::open_for_reading(&self.kept_at)?;
+        store.in_one_reading(|store| {
+            receivers::which_mean(
+                store,
+                &self.root,
+                self.go_modules.as_deref(),
+                &self.asked,
+                places,
+            )
+        })
+    }
+}
+
+/// A question about what implements one declaration, with what it is asked of.
+/// See [`SymbolIndex::looking_for_implementations`].
+pub struct LookingForImplementations {
+    kept_at: PathBuf,
+    root: PathBuf,
+    go_modules: Option<Arc<GoModules>>,
+    includes: Option<Arc<IncludeGraph>>,
+    declared: Definition,
+}
+
+impl LookingForImplementations {
+    pub fn found(&self) -> Result<Vec<(PathBuf, Definition)>> {
+        let store = Symbols::open_for_reading(&self.kept_at)?;
+        let found = store.in_one_reading(|store| {
+            let surroundings = Surroundings::new(&self.root, None, self.go_modules.as_deref())
+                .with_includes(self.includes.as_deref());
+            Hierarchy::new(store, &self.declared.language, &surroundings)
+                .implementations_of(&self.declared)
+        })?;
+        Ok(found
+            .into_iter()
+            .map(|one| (self.root.join(&one.path), one))
+            .collect())
     }
 }
 
@@ -560,7 +989,45 @@ pub fn init(cx: &mut App) {
 /// project, which is the whole of what makes two windows over one project
 /// share one index.
 fn ensure_index(project: Entity<Project>, cx: &mut App) -> Entity<SymbolIndex> {
-    ensure_index_at(project, index_directory(), cx)
+    let index = ensure_index_at(project, index_directory(), cx);
+    index.update(cx, |index, _| index.use_dependencies(shared_dependencies()));
+    index
+}
+
+/// The one store of what dependencies declare, for every project there is.
+fn shared_dependencies() -> Arc<Dependencies> {
+    static SHARED: OnceLock<Arc<Dependencies>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            Arc::new(Dependencies::new(
+                index_directory().join("dependencies"),
+                Toolchains::of_this_machine(),
+            ))
+        })
+        .clone()
+}
+
+/// What answers about the packages this project uses, where the reader trusts
+/// the project: its manifests say which directories of this machine are read.
+///
+/// Never touches the project itself, which may be the one asking.
+pub(crate) fn dependencies_for(
+    index: &Entity<SymbolIndex>,
+    cx: &mut App,
+) -> Option<Arc<Dependencies>> {
+    let (dependencies, worktree_store, worktree_id) = {
+        let index = index.read(cx);
+        (
+            index.dependencies.clone()?,
+            index.worktree_store.clone(),
+            index.worktree_id?,
+        )
+    };
+    TrustedWorktrees::try_get_global(cx)?
+        .update(cx, |trusted_worktrees, cx| {
+            trusted_worktrees.can_trust(&worktree_store, worktree_id, cx)
+        })
+        .then_some(dependencies)
 }
 
 /// [`ensure_index`], with the index's own directory taken as a parameter
@@ -641,12 +1108,35 @@ fn index_file_path(index_dir: &Path, root: &Path) -> PathBuf {
 /// not to remember what a *previous* run looked like, so persisting it would
 /// buy nothing without also persisting enough to prove the previous run's
 /// idea of the disk is still accurate today.
-fn open_stores(index_dir: &Path, root: &Path) -> Result<(Symbols, Inventory)> {
+fn open_stores(index_dir: &Path, root: &Path) -> Result<Opened> {
     std::fs::create_dir_all(index_dir).context("creating the symbol index's directory")?;
-    let symbols =
-        Symbols::open(&index_file_path(index_dir, root)).context("opening the symbol index")?;
+    let kept_at = index_file_path(index_dir, root);
+    let symbols = Symbols::open(&kept_at).context("opening the symbol index")?;
+    let reader =
+        Symbols::open_for_reading(&kept_at).context("opening the symbol index for reading")?;
     let inventory = Inventory::open_in_memory().context("opening the file inventory")?;
-    Ok((symbols, inventory))
+    Ok(Opened {
+        symbols,
+        reader,
+        kept_at,
+        inventory,
+    })
+}
+
+struct Opened {
+    symbols: Symbols,
+    reader: Symbols,
+    kept_at: PathBuf,
+    inventory: Inventory,
+}
+
+/// What one pass leaves behind. What it had no reason to work out again is
+/// `None`.
+struct Passed {
+    files_parsed: usize,
+    catalogue: Catalogue,
+    go_modules: Option<GoModules>,
+    includes: Option<IncludeGraph>,
 }
 
 /// Runs one pass and reloads the catalogue from what it left behind,
@@ -660,15 +1150,24 @@ fn run_pass(
     cores: usize,
     symbols: &Symbols,
     inventory: &Inventory,
-) -> Result<(usize, Catalogue, Option<GoModules>)> {
+) -> Result<Passed> {
+    let read_from = |symbols: &Symbols| match pass {
+        Pass::OneFile(path) => IncludeGraph::is_read_from(root, path, symbols).map(Some),
+        Pass::InitialBuild | Pass::WholeProject => Ok(None),
+    };
+    let includes_were_read_from =
+        read_from(symbols).context("reading what a saved file included")?;
     let files_parsed = match pass {
         Pass::InitialBuild => {
-            let built = semantic_index::symbols::build(root, cores, symbols)
-                .context("building the symbol index")?;
+            // Before the build and not after it: a file changed while the build
+            // runs is then one the next refresh finds changed, where a stock
+            // taken afterwards would hold it as already read.
             inventory
                 .take_stock(root, cores)
-                .context("taking the first stock of the project, after the build")?;
-            built.files
+                .context("taking the first stock of the project")?;
+            semantic_index::symbols::build(root, cores, symbols)
+                .context("building the symbol index")?
+                .files
         }
         Pass::OneFile(path) => {
             refresh::refresh_one_file(root, path, symbols)
@@ -692,7 +1191,18 @@ fn run_pass(
             .is_some_and(|name| name == "go.mod")
             .then(|| GoModules::read(root)),
     };
-    Ok((files_parsed, catalogue, go_modules))
+    let includes_are_read_from =
+        read_from(symbols).context("reading what a saved file includes")?;
+    let includes = match (includes_were_read_from, includes_are_read_from) {
+        (Some(before), Some(after)) if before.is_still(&after) => None,
+        _ => Some(IncludeGraph::read(root, symbols).context("reading which file includes which")?),
+    };
+    Ok(Passed {
+        files_parsed,
+        catalogue,
+        go_modules,
+        includes,
+    })
 }
 
 #[cfg(test)]
@@ -849,6 +1359,44 @@ mod tests {
         assert_eq!(found[0].name, "added_later");
     }
 
+    /// Reading the graph takes every include of the project, so a save pays for
+    /// it only where it can come out different.
+    #[test]
+    fn a_save_reads_the_include_graph_again_only_where_the_includes_changed() {
+        let project = tempfile::tempdir().expect("a directory");
+        let root = project.path();
+        for (name, contents) in [
+            ("shelf.h", "int one(void);\n"),
+            ("uses.c", "#include \"shelf.h\"\n"),
+        ] {
+            std::fs::write(root.join(name), contents).expect("a file");
+        }
+        let symbols = Symbols::open_in_memory().expect("a store");
+        let inventory = Inventory::open_in_memory().expect("an inventory");
+        let is_read = |pass: &Pass| {
+            run_pass(pass, root, 1, &symbols, &inventory)
+                .expect("the pass")
+                .includes
+                .is_some()
+        };
+        assert!(is_read(&Pass::InitialBuild));
+        for (name, contents, expected) in [
+            ("shelf.h", "int one(void);\nint two(void);\n", false),
+            ("uses.c", "#include \"shelf.h\"\nint three;\n", false),
+            ("uses.c", "int three;\n", true),
+            ("new.h", "int four;\n", true),
+            ("compile_commands.json", "[]\n", true),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, contents).expect("the save");
+            assert_eq!(
+                is_read(&Pass::OneFile(path)),
+                expected,
+                "{name}: {contents}"
+            );
+        }
+    }
+
     #[gpui::test]
     async fn a_query_before_the_build_finishes_reports_building_not_empty(cx: &mut TestAppContext) {
         init_test(cx);
@@ -928,6 +1476,44 @@ mod tests {
             found.is_empty(),
             "a failed index answers empty rather than panicking"
         );
+    }
+
+    /// A pass over a large project takes long enough to be met: a reader who
+    /// asks while one runs gets what the last one found.
+    #[gpui::test]
+    async fn a_pass_that_is_running_does_not_silence_the_index(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_project_at, project) = a_project(
+            &[
+                ("one.rs", "pub fn first() {}\n"),
+                ("two.rs", "pub fn second() {\n    first();\n}\n"),
+            ],
+            cx,
+        )
+        .await;
+        let (_held, index_dir) = a_scratch_index_dir();
+        let index = open_index(project, index_dir, cx);
+        cx.run_until_parked();
+
+        for pass in [Pass::InitialBuild, Pass::WholeProject] {
+            index.update(cx, |index, cx| {
+                index.start_pass(pass, cx);
+                assert!(index.stores.is_none(), "the pass has taken the store");
+                assert_eq!(
+                    index
+                        .where_declared("rust", "first")
+                        .map(|(_, found)| (found.path, found.line)),
+                    Some(("one.rs".to_string(), 1))
+                );
+                let Some(WhatItMeans::TheseAre(places)) = index.what_a_name_means("rust", "first")
+                else {
+                    panic!("the last finished pass resolved this name");
+                };
+                assert_eq!(places.len(), 1, "{places:?}");
+                assert!(index.relations_of("one.rs").is_some());
+            });
+            cx.run_until_parked();
+        }
     }
 
     /// Two windows over the same project must not each build their own

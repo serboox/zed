@@ -252,7 +252,7 @@ pub const LIMIT: u32 = 10;
         let (_project_at, _index_at, _project, index) = a_project_with_no_server(cx).await;
 
         let callers = cx
-            .update(|cx| call_hierarchy::incoming(&index, "take_stock", cx))
+            .update(|cx| call_hierarchy::incoming(&index, "rust", "take_stock", cx))
             .expect("the index takes the question")
             .await;
         let named = named(&callers);
@@ -289,7 +289,7 @@ pub const LIMIT: u32 = 10;
         let (_project_at, _index_at, _project, index) = a_project_with_no_server(cx).await;
 
         let called = cx
-            .update(|cx| call_hierarchy::outgoing(&index, "open_up", cx))
+            .update(|cx| call_hierarchy::outgoing(&index, "rust", "open_up", cx))
             .expect("the index takes the question")
             .await;
         let named = named(&called);
@@ -320,7 +320,7 @@ pub const LIMIT: u32 = 10;
         let (_project_at, _index_at, _project, index) = a_project_with_no_server(cx).await;
 
         let called = cx
-            .update(|cx| call_hierarchy::outgoing(&index, "take_stock", cx))
+            .update(|cx| call_hierarchy::outgoing(&index, "rust", "take_stock", cx))
             .expect("the index takes the question")
             .await;
         assert!(
@@ -488,8 +488,7 @@ pub fn open_up() {
             "{said}"
         );
 
-        // An implementation is a relation the index does not record, for any
-        // name at all.
+        // Nothing is built on a plain struct.
         assert_eq!(
             where_a_goto_lands(
                 &over,
@@ -549,18 +548,18 @@ pub fn open_up() {
             "the whole name and nothing around it"
         );
 
-        // A local the index never declared: nothing is underlined, so nothing
-        // reads as navigable where clicking it would not move the reader.
-        let at_a_local = at_the_name(&using, "held", cx);
+        // A word nothing declares: nothing is underlined, so nothing reads as
+        // navigable where clicking it would not move the reader.
+        let at_a_keyword = at_the_name(&using, "let", cx);
         assert!(
-            cx.update(|cx| over.link_candidate_range(&using, at_a_local, cx))
+            cx.update(|cx| over.link_candidate_range(&using, at_a_keyword, cx))
                 .is_none(),
-            "a name the index has no declaration for is not underlined"
+            "a word the index has no declaration for is not underlined"
         );
     }
 
     #[gpui::test]
-    async fn a_name_the_project_declares_twice_is_neither_underlined_nor_gone_to(
+    async fn a_name_the_project_declares_twice_offers_both_and_acts_on_neither(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -590,20 +589,543 @@ pub fn open_up() {
 
         assert!(
             cx.update(|cx| over.link_candidate_range(&calling, position, cx))
-                .is_none(),
-            "an ambiguous name is not underlined"
+                .is_some(),
+            "a name with something to show for it is underlined"
         );
+        assert_eq!(
+            every_place_a_goto_offers(&over, &calling, position, cx).await,
+            vec![
+                ("one.rs".to_string(), 0, "hand_over".to_string()),
+                ("two.rs".to_string(), 0, "hand_over".to_string()),
+            ]
+        );
+
+        assert!(
+            shows_no_card(&over, &calling, position, cx).await,
+            "a card quotes one declaration, and one of the two would be a guess"
+        );
+        assert!(
+            cx.update(|cx| over.references(&calling, position, cx))
+                .is_none(),
+            "nor are the uses of one told from those of the other"
+        );
+        let inside_the_call = calling.read_with(cx, |buffer, _| {
+            let snapshot = buffer.snapshot();
+            let at = snapshot.text().find("over(").expect("the call");
+            snapshot.anchor_before(at + "over(".len())
+        });
+        assert!(
+            cx.update(|cx| over.signature_help(&calling, inside_the_call, cx))
+                .is_none(),
+            "nor is a signature picked"
+        );
+    }
+
+    async fn shows_no_card(
+        over: &IndexFirst,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        match cx.update(|cx| over.hover(buffer, position, cx)) {
+            Some(asked) => asked.await.is_none_or(|cards| cards.is_empty()),
+            None => true,
+        }
+    }
+
+    /// Every place a go-to-definition answers with, in the order given.
+    async fn every_place_a_goto_offers(
+        over: &IndexFirst,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        cx: &mut TestAppContext,
+    ) -> Vec<(String, u32, String)> {
+        let answered = cx
+            .update(|cx| over.definitions(buffer, position, editor::GotoDefinitionKind::Symbol, cx))
+            .expect("the provider always hands the question on")
+            .await
+            .expect("and it answers")
+            .unwrap_or_default();
+        answered
+            .iter()
+            .map(|link| row_and_words_of(&link.target, cx))
+            .collect()
+    }
+
+    /// Nothing says what type `held` has, and a member's name alone never says
+    /// whose it is.
+    #[gpui::test]
+    async fn a_method_several_types_declare_offers_them_nearest_first(cx: &mut TestAppContext) {
+        let far = "pub struct Far;\nimpl Far {\n    pub fn sweep(&self) {}\n}\n";
+        let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+            &[
+                ("a_far.rs", far),
+                (
+                    "uses.rs",
+                    "pub fn open_up() {\n    let held = near();\n    held.sweep();\n}\n\
+                     pub struct Near;\nimpl Near {\n    pub fn sweep(&self) {}\n}\n",
+                ),
+            ],
+            "uses.rs",
+            cx,
+        )
+        .await;
+        let position = at_the_name(&using, "sweep", cx);
+        assert_eq!(
+            every_place_a_goto_offers(&over, &using, position, cx).await,
+            vec![
+                ("uses.rs".to_string(), 6, "sweep".to_string()),
+                ("a_far.rs".to_string(), 2, "sweep".to_string()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn a_method_on_an_unknown_value_is_not_the_one_function_called_that(
+        cx: &mut TestAppContext,
+    ) {
+        let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+            &[
+                ("one.rs", "pub fn repeat() {}\n"),
+                (
+                    "uses.rs",
+                    "pub fn open_up() {\n    held().repeat(3);\n    repeat();\n}\n",
+                ),
+            ],
+            "uses.rs",
+            cx,
+        )
+        .await;
+        let position = at_the_name(&using, "repeat(3)", cx);
+        assert!(
+            every_place_a_goto_offers(&over, &using, position, cx)
+                .await
+                .is_empty()
+        );
+        assert!(shows_no_card(&over, &using, position, cx).await);
+        let position = at_the_name(&using, "repeat();", cx);
+        assert_eq!(
+            every_place_a_goto_offers(&over, &using, position, cx).await,
+            vec![("one.rs".to_string(), 0, "repeat".to_string())]
+        );
+    }
+
+    #[gpui::test]
+    async fn what_makes_a_java_value_leads_to_its_constructor_and_its_type_to_the_class(
+        cx: &mut TestAppContext,
+    ) {
+        let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+            &[
+                (
+                    "Shelf.java",
+                    "class Shelf {\n    Shelf() {}\n    Shelf(int deep) {}\n    \
+                     Shelf(String name) {}\n}\n",
+                ),
+                (
+                    "Uses.java",
+                    "class Uses {\n    Shelf one = new Shelf();\n    \
+                     Object two = new Shelf(2);\n}\n",
+                ),
+            ],
+            "Uses.java",
+            cx,
+        )
+        .await;
+        let shelf = |row: u32| ("Shelf.java".to_string(), row, "Shelf".to_string());
+        for (written, expected) in [
+            ("Shelf one", vec![shelf(0)]),
+            ("Shelf()", vec![shelf(1)]),
+            ("Shelf(2)", vec![shelf(2), shelf(3)]),
+        ] {
+            let position = at_the_name(&using, written, cx);
+            assert_eq!(
+                every_place_a_goto_offers(&over, &using, position, cx).await,
+                expected,
+                "{written}"
+            );
+        }
+        let position = at_the_name(&using, "Shelf()", cx);
         assert_eq!(
             where_a_goto_lands(
                 &over,
-                &calling,
+                &using,
                 position,
-                editor::GotoDefinitionKind::Symbol,
+                editor::GotoDefinitionKind::Type,
                 cx
             )
             .await,
-            None,
-            "and it is not gone to either: one of the two would be a guess"
+            Some(("Shelf.java".to_string(), "Shelf".to_string())),
+            "the type of what is made is the class"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_rust_module_leads_to_the_start_of_its_file(cx: &mut TestAppContext) {
+        let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"shop\"\n\n[lib]\npath = \"lib.rs\"\n",
+                ),
+                ("lib.rs", "mod shelf;\n"),
+                ("shelf.rs", "// The shelf is here.\npub fn sweep() {}\n"),
+            ],
+            "lib.rs",
+            cx,
+        )
+        .await;
+        let position = at_the_name(&using, "shelf", cx);
+        assert_eq!(
+            every_place_a_goto_offers(&over, &using, position, cx).await,
+            vec![("shelf.rs".to_string(), 0, String::new())]
+        );
+    }
+
+    const TWO_SHELVES: &str = "\
+pub trait Sweeps { fn sweep(&self, deep: u8); }
+pub struct Near;
+impl Sweeps for Near {
+    fn sweep(&self, deep: u8) {}
+}
+pub struct Far;
+impl Far {
+    pub fn sweep(&self) {}
+    pub fn dust(&self) {}
+}
+";
+
+    #[gpui::test]
+    async fn a_member_is_the_one_of_the_type_its_receiver_is_declared_with(
+        cx: &mut TestAppContext,
+    ) {
+        let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+            &[
+                ("shelf.rs", TWO_SHELVES),
+                (
+                    "uses.rs",
+                    "pub fn open_up(held: &Near) {\n    held.sweep(1);\n    held.dust();\n}\n",
+                ),
+            ],
+            "uses.rs",
+            cx,
+        )
+        .await;
+        let position = at_the_name(&using, "sweep", cx);
+        assert_eq!(
+            every_place_a_goto_offers(&over, &using, position, cx).await,
+            vec![("shelf.rs".to_string(), 3, "sweep".to_string())]
+        );
+        assert!(
+            !shows_no_card(&over, &using, position, cx).await,
+            "one declaration is meant, so it is quoted"
+        );
+        let inside_the_call = using.read_with(cx, |buffer, _| {
+            let snapshot = buffer.snapshot();
+            let at = snapshot.text().find("sweep(").expect("the call");
+            snapshot.anchor_before(at + "sweep(".len())
+        });
+        assert!(
+            cx.update(|cx| over.signature_help(&using, inside_the_call, cx))
+                .expect("the index takes the question")
+                .await
+                .is_some()
+        );
+
+        let position = at_the_name(&using, "dust", cx);
+        assert!(
+            cx.update(|cx| over.link_candidate_range(&using, position, cx))
+                .is_none(),
+            "the one `dust` of the project is a method of the other type"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_references_of_a_member_leave_out_those_on_another_type(cx: &mut TestAppContext) {
+        for (last_line, expected) in [
+            (
+                "fn three(held: &Near) { held.sweep(3); }\n",
+                Some(vec![0, 2]),
+            ),
+            // One place that does not say whose member it writes is enough:
+            // the name is declared more than once.
+            ("fn three() { held().sweep(3); }\n", None),
+        ] {
+            let uses = format!(
+                "fn one(held: &Near) {{ held.sweep(1); }}\n\
+                 fn two(held: &Far) {{ held.sweep(); }}\n\
+                 {last_line}"
+            );
+            let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+                &[("shelf.rs", TWO_SHELVES), ("uses.rs", &uses)],
+                "uses.rs",
+                cx,
+            )
+            .await;
+            let position = at_the_name(&using, "sweep", cx);
+            let answered = cx
+                .update(|cx| over.references(&using, position, cx))
+                .expect("the index takes the question")
+                .await
+                .expect("and does not fail");
+            let rows: Option<Vec<u32>> = answered.map(|places| {
+                places
+                    .iter()
+                    .map(|location| row_and_words_of(location, cx).1)
+                    .collect()
+            });
+            assert_eq!(rows, expected, "{last_line}");
+        }
+    }
+
+    #[gpui::test]
+    async fn an_implementation_is_found_below_the_annotation_it_starts_with(
+        cx: &mut TestAppContext,
+    ) {
+        let (_project_at, _index_at, _project, declaring, over) = a_project_open_at(
+            &[
+                ("Sweeps.java", "interface Sweeps {\n    void sweep();\n}\n"),
+                (
+                    "Near.java",
+                    "class Near implements Sweeps {\n    @Override\n    public void sweep() {}\n}\n",
+                ),
+                (
+                    "Far.java",
+                    "class Far implements Sweeps {\n    @Override\n    public void sweep() {}\n}\n",
+                ),
+            ],
+            "Sweeps.java",
+            cx,
+        )
+        .await;
+        let position = at_the_name(&declaring, "sweep", cx);
+        let answered = cx
+            .update(|cx| {
+                over.definitions(
+                    &declaring,
+                    position,
+                    editor::GotoDefinitionKind::Implementation,
+                    cx,
+                )
+            })
+            .expect("the provider always hands the question on")
+            .await
+            .expect("and it answers")
+            .unwrap_or_default();
+        let landed: Vec<_> = answered
+            .iter()
+            .map(|link| row_and_words_of(&link.target, cx))
+            .collect();
+        assert_eq!(
+            landed,
+            vec![
+                ("Far.java".to_string(), 2, "sweep".to_string()),
+                ("Near.java".to_string(), 2, "sweep".to_string()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn go_to_implementation_leads_from_a_trait_to_its_types_and_methods(
+        cx: &mut TestAppContext,
+    ) {
+        let (_project_at, _index_at, _project, declaring, over) =
+            a_project_open_at(&[("shelf.rs", TWO_SHELVES)], "shelf.rs", cx).await;
+        for (name, expected) in [
+            (
+                "Sweeps",
+                Some(("shelf.rs".to_string(), 1, "Near".to_string())),
+            ),
+            (
+                "sweep",
+                Some(("shelf.rs".to_string(), 3, "sweep".to_string())),
+            ),
+            ("Far", None),
+        ] {
+            let position = at_the_name(&declaring, name, cx);
+            let answered = cx
+                .update(|cx| {
+                    over.definitions(
+                        &declaring,
+                        position,
+                        editor::GotoDefinitionKind::Implementation,
+                        cx,
+                    )
+                })
+                .expect("the provider always hands the question on")
+                .await
+                .expect("and it answers")
+                .unwrap_or_default();
+            let landed: Vec<_> = answered
+                .iter()
+                .map(|link| row_and_words_of(&link.target, cx))
+                .collect();
+            assert_eq!(landed, Vec::from_iter(expected), "{name}");
+        }
+    }
+
+    /// What the store no longer holds by the time the background gets to it is
+    /// not in the answer, which it would be had the foreground asked.
+    #[gpui::test]
+    async fn implementations_are_looked_for_away_from_the_foreground(cx: &mut TestAppContext) {
+        let (_project_at, index_at, _project, declaring, over) = a_project_open_at(
+            &[
+                ("Sweeps.java", "interface Sweeps {}\n"),
+                ("Near.java", "class Near implements Sweeps {}\n"),
+            ],
+            "Sweeps.java",
+            cx,
+        )
+        .await;
+        let position = at_the_name(&declaring, "Sweeps", cx);
+        let ask = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                over.definitions(
+                    &declaring,
+                    position,
+                    editor::GotoDefinitionKind::Implementation,
+                    cx,
+                )
+            })
+            .expect("the provider always hands the question on")
+        };
+        let found = ask(cx).await.expect("an answer").unwrap_or_default();
+        assert_eq!(found.len(), 1, "{found:?}");
+
+        let answer = ask(cx);
+        let store = std::fs::read_dir(index_at.path().join("symbol_index"))
+            .expect("the directory of the index")
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .find(|path| path.extension().is_some_and(|extension| extension == "db"))
+            .expect("the store");
+        semantic_index::symbols::Symbols::open(&store)
+            .expect("the store opens")
+            .forget("Near.java")
+            .expect("forgetting the file");
+        assert_eq!(
+            answer.await.expect("an answer").unwrap_or_default().len(),
+            0
+        );
+    }
+
+    /// One project per language, each with the only declaration of `client` in
+    /// one file and a local of that name in the other. The first `client` of
+    /// the second file is the binding, the last is a use of it.
+    #[gpui::test]
+    async fn a_local_leads_to_its_binding_and_not_to_the_one_thing_the_project_calls_that(
+        cx: &mut TestAppContext,
+    ) {
+        for (declares, uses) in [
+            (
+                ("one.go", "package shop\n\nvar client = 1\n"),
+                (
+                    "two.go",
+                    "package shop\n\nfunc open(client int) int {\n\treturn client\n}\n",
+                ),
+            ),
+            (
+                ("one.c", "int client(void) { return 1; }\n"),
+                (
+                    "two.c",
+                    "int open_up(int client) {\n    return client;\n}\n",
+                ),
+            ),
+            (
+                ("one.cpp", "int client = 1;\n"),
+                (
+                    "two.cpp",
+                    "int open_up() {\n    auto client = 2;\n    return client;\n}\n",
+                ),
+            ),
+            (
+                ("one.rs", "pub fn client() {}\n"),
+                (
+                    "two.rs",
+                    "pub fn open_up(client: u8) -> u8 {\n    client\n}\n",
+                ),
+            ),
+            (
+                ("One.java", "class One {\n    int client;\n}\n"),
+                (
+                    "Two.java",
+                    "class Two {\n    int open(int client) {\n        return client;\n    }\n}\n",
+                ),
+            ),
+        ] {
+            let (_project_at, _index_at, _project, using, over) =
+                a_project_open_at(&[declares, uses], uses.0, cx).await;
+            let (binding, used) = using.read_with(cx, |buffer, _| {
+                let snapshot = buffer.snapshot();
+                let text = snapshot.text();
+                let first = text.find("client").expect("the binding");
+                let last = text.rfind("client").expect("the use");
+                (
+                    (snapshot.offset_to_point(first).row, first),
+                    (
+                        snapshot.offset_to_point(last).row,
+                        snapshot.anchor_before(last + 1),
+                    ),
+                )
+            });
+            let here = |row: u32| (uses.0.to_string(), row, "client".to_string());
+
+            assert_eq!(
+                every_place_a_goto_offers(&over, &using, used.1, cx).await,
+                vec![here(binding.0)],
+                "{}",
+                uses.0
+            );
+            let answered = cx
+                .update(|cx| over.references(&using, used.1, cx))
+                .expect("a local is answered about")
+                .await
+                .expect("and answered")
+                .expect("with places");
+            let places: Vec<_> = answered
+                .iter()
+                .map(|location| row_and_words_of(location, cx))
+                .collect();
+            assert_eq!(places, vec![here(binding.0), here(used.0)], "{}", uses.0);
+            let highlighted = cx
+                .update(|cx| over.document_highlights(&using, used.1, cx))
+                .expect("a local is underlined")
+                .await
+                .expect("and answered");
+            assert_eq!(highlighted.len(), 2, "{}", uses.0);
+            assert!(
+                shows_no_card(&over, &using, used.1, cx).await,
+                "{}: a card about the project's `client` is a card about something else",
+                uses.0
+            );
+        }
+    }
+
+    /// The buffer is what the reader sees, saved or not.
+    #[gpui::test]
+    async fn a_local_that_has_not_been_saved_yet_is_answered_about(cx: &mut TestAppContext) {
+        let (_project_at, _index_at, _project, using, over) =
+            a_project_open_at(&[("one.go", "package shop\n")], "one.go", cx).await;
+        let before = at_the_name(&using, "shop", cx);
+        assert!(
+            every_place_a_goto_offers(&over, &using, before, cx)
+                .await
+                .is_empty()
+        );
+        using.update(cx, |buffer, cx| {
+            let end = buffer.len();
+            buffer.edit(
+                [(end..end, "\nfunc open(held int) int { return held }\n")],
+                None,
+                cx,
+            );
+        });
+        let used = using.read_with(cx, |buffer, _| {
+            let snapshot = buffer.snapshot();
+            let at = snapshot.text().rfind("held").expect("the use");
+            snapshot.anchor_before(at + 1)
+        });
+        assert_eq!(
+            every_place_a_goto_offers(&over, &using, used, cx).await,
+            vec![("one.go".to_string(), 2, "held".to_string())]
         );
     }
 
@@ -691,6 +1213,84 @@ pub fn open_up() {
         assert!(
             places.iter().all(|(_, _, words)| words == "take_stock"),
             "every place given is the name itself, so no position is stale: {places:?}"
+        );
+    }
+
+    /// The buffer of `opened` in a project of these files, with the provider
+    /// built over the project's index.
+    async fn a_project_open_at(
+        files: &[(&str, &str)],
+        opened: &str,
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Entity<Project>,
+        Entity<Buffer>,
+        IndexFirst,
+    ) {
+        init_test(cx);
+        let (project_at, project) = a_project(files, cx).await;
+        let index_at = tempfile::tempdir().expect("a directory for the index's own files");
+        let index = cx.update(|cx| {
+            crate::ensure_index_at(project.clone(), index_at.path().join("symbol_index"), cx)
+        });
+        cx.run_until_parked();
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(project_at.path().join(opened), cx)
+            })
+            .await
+            .expect("the file opens");
+        let over = IndexFirst::over(&project, &index);
+        (project_at, index_at, project, buffer, over)
+    }
+
+    #[gpui::test]
+    async fn go_to_definition_lands_on_the_body_and_not_on_the_prototype(cx: &mut TestAppContext) {
+        let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+            &[
+                ("shelf.h", "int take_stock(void);\n"),
+                ("shelf.c", "int take_stock(void) { return 1; }\n"),
+                ("uses.c", "int open_up(void) { return take_stock(); }\n"),
+            ],
+            "uses.c",
+            cx,
+        )
+        .await;
+        let position = at_the_name(&using, "take_stock", cx);
+        assert_eq!(
+            where_a_goto_lands(
+                &over,
+                &using,
+                position,
+                editor::GotoDefinitionKind::Symbol,
+                cx
+            )
+            .await,
+            Some(("shelf.c".to_string(), "take_stock".to_string()))
+        );
+    }
+
+    #[gpui::test]
+    async fn a_name_only_another_language_declares_leads_nowhere(cx: &mut TestAppContext) {
+        let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+            &[
+                ("one.rs", DECLARES),
+                (
+                    "two.go",
+                    "package shop\n\nfunc openUp() {\n\ttake_stock()\n}\n",
+                ),
+            ],
+            "two.go",
+            cx,
+        )
+        .await;
+        let position = at_the_name(&using, "take_stock", cx);
+        assert!(
+            cx.update(|cx| over.link_candidate_range(&using, position, cx))
+                .is_none(),
+            "the Rust function is not what a Go file calls"
         );
     }
 }

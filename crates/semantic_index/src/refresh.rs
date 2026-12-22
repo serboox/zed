@@ -6,12 +6,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use rayon::prelude::*;
 
-use crate::definitions::{self, Definition};
 use crate::inventory::Inventory;
 use crate::languages::{self, Readable};
 use crate::measure;
-use crate::symbols::{self, Symbols};
-use util::ResultExt as _;
+use crate::symbols::{self, Read, Symbols};
+use crate::targets::{self, Manifests};
 
 /// What one refresh did.
 ///
@@ -29,7 +28,7 @@ pub struct Refreshed {
 
 /// Brings `symbols` in line with the disk under `root`, reparsing only the
 /// files whose contents changed since `inventory` last looked, and dropping
-/// the symbols of files that are gone.
+/// everything held about files that are gone.
 ///
 /// `inventory.take_stock` names the files whose contents changed and the files
 /// that are gone, as part of the pass it already makes. Because it fingerprints
@@ -65,20 +64,19 @@ pub fn refresh(
 
     // Only files of a language the index actually reads are worth reparsing;
     // a changed file of any other kind never had symbols to begin with.
-    let to_parse: Vec<(String, PathBuf, usize)> = stocktake
+    let to_parse: Vec<(PathBuf, usize)> = stocktake
         .changed
         .iter()
-        .cloned()
         .filter_map(|relative| {
-            let name = Path::new(&relative).file_name()?.to_str()?;
-            let full = root.join(&relative);
+            let name = Path::new(relative).file_name()?.to_str()?;
+            let full = root.join(relative);
             let language = match languages::claimant(name, &claimed) {
                 Some(language) => language,
                 None => {
                     languages::claimant_by_first_line(&languages::first_line_of(&full)?, &readable)?
                 }
             };
-            Some((relative, full, language))
+            Some((full, language))
         })
         .collect();
 
@@ -86,28 +84,24 @@ pub fn refresh(
         .num_threads(cores)
         .build()
         .context("building the pool the refresh runs on")?;
-    let read: Vec<(String, Vec<Definition>)> = pool.install(|| {
+    let read: Vec<Read> = pool.install(|| {
         to_parse
             .par_iter()
-            .filter_map(|(relative, full, language)| {
-                let mut parser = tree_sitter::Parser::new();
-                let found = definitions::in_file_on_disk(
-                    root,
-                    full,
-                    readable.get(*language)?,
-                    &mut parser,
-                )?;
-                Some((relative.clone(), found))
-            })
+            .filter_map(|(full, language)| symbols::read_one(root, full, readable.get(*language)?))
             .collect()
     });
 
-    // One transaction for the whole refresh. Three hundred files written one at a
-    // time is three hundred transactions, and a branch switch has two seconds.
-    // An empty `found` still replaces whatever was recorded before -- a file
-    // caught mid-edit parses to nothing; see the module doc for why that is the
-    // chosen behaviour rather than an oversight.
-    let files_forgotten = symbols.record_all(&read, &stocktake.dropped)?;
+    // A file that parsed to nothing still replaces whatever was recorded for it
+    // before: that is what a file caught mid-edit says, and a rebuild of the
+    // same disk would say it too.
+    let files_forgotten = targets::bring_in_line(
+        root,
+        arranged_by_modules(&readable),
+        symbols,
+        &read,
+        &stocktake.dropped,
+        Manifests::MayHaveChanged,
+    )?;
     let files_parsed = read.len();
 
     Ok(Refreshed {
@@ -128,12 +122,14 @@ pub fn refresh(
 /// a promise about how it happens to be called. A buffer with edits still
 /// pending has not been saved, so it is not a file this function has any way
 /// to see; only the last saved version on disk is ever read, by
-/// [`definitions::in_file_on_disk`], which itself only ever opens `path`.
+/// [`symbols::read_one`], which itself only ever opens `path`.
 ///
-/// Costs one parse and one small write, never a walk of the project -- this
-/// is the function the plan's fifty-millisecond save gate is measured
-/// against, and a directory walk alone would put that budget at risk on a
-/// large tree. It deliberately does not touch an [`Inventory`]: a save is an
+/// Costs one parse and one small write, and a walk of the project only where
+/// the save added or removed a `mod` line, or is of a new file some `mod` line
+/// was waiting for: those move files about the module tree, and only the walk
+/// says where to. Every other save is what the plan's fifty-millisecond gate is
+/// measured against, and a directory walk alone would put that budget at risk
+/// on a large tree. It deliberately does not touch an [`Inventory`]: a save is an
 /// event the editor already knows happened to a specific, named file, so
 /// there is nothing here to detect, only something to redo. The consequence
 /// is that the inventory's own record of this file is left stale until a
@@ -151,9 +147,6 @@ pub fn refresh_one_file(root: &Path, path: &Path, symbols: &Symbols) -> Result<R
         took: started.elapsed(),
     };
 
-    let Some(relative) = relative_path(root, path) else {
-        return Ok(unrefreshed());
-    };
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return Ok(unrefreshed());
     };
@@ -167,47 +160,19 @@ pub fn refresh_one_file(root: &Path, path: &Path, symbols: &Symbols) -> Result<R
         return Ok(unrefreshed());
     };
 
-    let Ok(contents) = std::fs::read(path) else {
+    let Some(read) = symbols::read_one(root, path, language) else {
         // Could not even be read: nothing was parsed, so nothing already
         // recorded for it is disturbed.
         return Ok(unrefreshed());
     };
-    let mut parser = tree_sitter::Parser::new();
-    let Ok(found) = definitions::in_file(&relative, &contents, language, &mut parser) else {
-        return Ok(unrefreshed());
-    };
-    // `found` can be empty -- see the doc on `refresh` for why an empty
-    // result still replaces what was recorded.
-    symbols.record(&relative, &found)?;
-
-    // What the file's names resolve to is replaced with the file, not left to
-    // go stale beside it: a save that updated the definitions and not the
-    // occurrences would leave the index answering about a line that has moved.
-    if let Some(resolution) = crate::references::resolution_in_file(&relative, &contents)
-        .log_err()
-        .flatten()
-    {
-        symbols.record_facts(
-            &relative,
-            &crate::symbols::FileFacts {
-                occurrences: resolution
-                    .occurrences
-                    .iter()
-                    .map(|found| crate::symbols::Occurrence {
-                        name: found.name.clone(),
-                        row: found.row,
-                        column: found.column,
-                        resolves_to: None,
-                    })
-                    .collect(),
-                locals: resolution.locals.clone(),
-                imports: resolution.imports.clone(),
-                gated: resolution.gated.clone(),
-                members: resolution.members.clone(),
-                ..Default::default()
-            },
-        )?;
-    }
+    targets::bring_in_line(
+        root,
+        arranged_by_modules(&readable),
+        symbols,
+        &[read],
+        &[],
+        Manifests::AreAsTheyWere,
+    )?;
 
     Ok(Refreshed {
         files_parsed: 1,
@@ -230,11 +195,11 @@ fn readable_language<'a>(
     readable.get(at)
 }
 
-/// `path`, relative to `root`, with forward slashes -- the shape every table
-/// in this crate keys its rows by.
-fn relative_path(root: &Path, path: &Path) -> Option<String> {
-    let inside = path.strip_prefix(root).ok()?;
-    Some(inside.to_string_lossy().replace('\\', "/"))
+/// The language whose files a module tree arranges, where the editor ships it.
+fn arranged_by_modules(readable: &[Readable]) -> Option<&Readable> {
+    readable
+        .iter()
+        .find(|language| language.name == targets::ARRANGED_BY_MODULES)
 }
 
 /// The plan's ceiling for saving a file this large.
@@ -442,6 +407,56 @@ mod tests {
         );
     }
 
+    /// What a type is built on, what a member gives and whose it is are all read
+    /// from the one file that says so, and replaced with it.
+    #[test]
+    fn saving_a_file_replaces_what_it_says_of_its_types() {
+        let project = tempfile::tempdir().expect("a directory");
+        let at = project.path();
+        std::fs::write(
+            at.join("one.rs"),
+            "impl Sweeps for Near {\n    fn sweep(&self) -> Bin {}\n}\n",
+        )
+        .expect("a file");
+        let (inventory, symbols) = baseline(at, 2).expect("the baseline");
+        let said = |of: &str| {
+            let bases: Vec<String> = symbols
+                .bases_of("rust", of)
+                .expect("the bases")
+                .into_iter()
+                .map(|(_, base)| base.written)
+                .collect();
+            let gives: Vec<Option<String>> = symbols
+                .members_of("rust", of, Some("sweep"), 9)
+                .expect("the members")
+                .into_iter()
+                .map(|one| one.signature.gives)
+                .collect();
+            (bases, gives)
+        };
+        let nothing = (Vec::new(), Vec::new());
+        assert_eq!(
+            said("Near"),
+            (vec!["Sweeps".to_string()], vec![Some("Bin".to_string())])
+        );
+
+        std::fs::write(
+            at.join("one.rs"),
+            "impl Dusts for Far {\n    fn sweep(&self) -> Near {}\n}\n",
+        )
+        .expect("the save");
+        refresh_one_file(at, &at.join("one.rs"), &symbols).expect("the one-file refresh");
+        assert_eq!(said("Near"), nothing);
+        assert_eq!(
+            said("Far"),
+            (vec!["Dusts".to_string()], vec![Some("Near".to_string())])
+        );
+
+        std::fs::remove_file(at.join("one.rs")).expect("deleting the file");
+        refresh(at, 2, &inventory, &symbols).expect("the refresh");
+        assert_eq!(said("Far"), nothing);
+    }
+
     #[test]
     fn a_deleted_file_has_its_symbols_forgotten_and_nothing_else_touched() {
         let project = tempfile::tempdir().expect("a directory");
@@ -629,5 +644,232 @@ mod tests {
             symbols.in_file("half.rs").expect("after").is_empty(),
             "the chosen behaviour: an unparseable file's symbols are wiped, not kept"
         );
+    }
+
+    /// Two crates, one of which imports from the other -- once under the name
+    /// it is declared by and once under an alias -- and has a module of its own
+    /// declaring the same name.
+    fn two_crates_sharing_a_name() -> tempfile::TempDir {
+        let project = tempfile::tempdir().expect("a directory");
+        write_into(
+            &project,
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\n    \"crates/first\",\n    \"crates/second\",\n]\n",
+                ),
+                ("crates/first/Cargo.toml", "[package]\nname = \"first\"\n"),
+                (
+                    "crates/first/src/lib.rs",
+                    "pub fn shared() {}\npub fn kept() {}\n",
+                ),
+                ("crates/second/Cargo.toml", "[package]\nname = \"second\"\n"),
+                (
+                    USES,
+                    "mod inner;\nuse first::shared;\nuse first::kept as held;\n\
+                     pub fn caller() {\n    shared();\n    held();\n}\n",
+                ),
+                (
+                    "crates/second/src/inner.rs",
+                    "pub fn shared() {}\npub fn own() {\n    shared();\n}\n",
+                ),
+            ],
+        );
+        project
+    }
+
+    const FIRST: &str = "crates/first/src/lib.rs";
+    const USES: &str = "crates/second/src/lib.rs";
+
+    fn write_into(project: &tempfile::TempDir, files: &[(&str, &str)]) {
+        for (name, contents) in files {
+            let path = project.path().join(name);
+            if let Some(directory) = path.parent() {
+                std::fs::create_dir_all(directory).expect("the file's directory");
+            }
+            std::fs::write(path, contents).expect("a file");
+        }
+    }
+
+    /// What `name` was resolved to in one file, each answer once: every place a
+    /// file writes a name means the same thing by it, the `use` line included.
+    fn targets_of(store: &Symbols, path: &str, name: &str) -> Vec<Option<String>> {
+        let mut targets: Vec<Option<String>> = store
+            .occurrences_in(path)
+            .expect("the file's occurrences")
+            .into_iter()
+            .filter(|one| one.name == name)
+            .map(|one| one.resolves_to)
+            .collect();
+        targets.dedup();
+        targets
+    }
+
+    /// The one claim an incremental pass has to keep: it leaves the store
+    /// saying what a build from nothing would say about the same disk.
+    fn assert_says_what_a_build_would(root: &Path, store: &Symbols) {
+        let built = Symbols::open_in_memory().expect("a store");
+        symbols::build(root, 2, &built).expect("a build from nothing");
+        let mut held = store.file_paths().expect("the files held");
+        let mut there = built.file_paths().expect("the files there are");
+        held.sort();
+        there.sort();
+        assert_eq!(held, there);
+        for path in &there {
+            assert_eq!(
+                store.in_file(path).expect("definitions"),
+                built.in_file(path).expect("definitions"),
+                "what {path} declares"
+            );
+            assert_eq!(
+                store.occurrences_in(path).expect("occurrences"),
+                built.occurrences_in(path).expect("occurrences"),
+                "what is written in {path}, and what it was resolved to"
+            );
+            assert_eq!(
+                store.imports_in(path).expect("imports"),
+                built.imports_in(path).expect("imports"),
+                "what {path} imports"
+            );
+            assert_eq!(
+                store.members_in(path).expect("members"),
+                built.members_in(path).expect("members"),
+                "the members {path} declares"
+            );
+            assert_eq!(
+                store.placement_of(path).expect("placement"),
+                built.placement_of(path).expect("placement"),
+                "where {path} sits"
+            );
+        }
+    }
+
+    #[test]
+    fn saving_a_file_keeps_what_its_names_were_resolved_to() {
+        let project = two_crates_sharing_a_name();
+        let (_inventory, symbols) = baseline(project.path(), 2).expect("the baseline");
+        assert_eq!(
+            targets_of(&symbols, USES, "shared"),
+            vec![Some(FIRST.to_string())],
+            "what the build resolved the imported name to"
+        );
+        assert_eq!(
+            targets_of(&symbols, USES, "held"),
+            vec![Some(FIRST.to_string())]
+        );
+
+        write_into(
+            &project,
+            &[(
+                USES,
+                "mod inner;\nuse first::shared;\nuse first::kept as held;\n\
+                 pub fn caller() {\n\n    shared();\n    held();\n}\n",
+            )],
+        );
+        refresh_one_file(project.path(), &project.path().join(USES), &symbols).expect("the save");
+
+        assert_eq!(
+            targets_of(&symbols, USES, "shared"),
+            vec![Some(FIRST.to_string())]
+        );
+        assert_says_what_a_build_would(project.path(), &symbols);
+    }
+
+    /// The files that import a name are not read again when the file declaring
+    /// it is saved, and what they mean by it changes all the same.
+    #[test]
+    fn saving_a_declaration_away_unresolves_the_names_that_meant_it() {
+        let project = two_crates_sharing_a_name();
+        let (_inventory, symbols) = baseline(project.path(), 2).expect("the baseline");
+
+        write_into(&project, &[(FIRST, "pub fn renamed() {}\n")]);
+        let refreshed = refresh_one_file(project.path(), &project.path().join(FIRST), &symbols)
+            .expect("the save");
+
+        assert_eq!(refreshed.files_parsed, 1);
+        assert_eq!(targets_of(&symbols, USES, "shared"), vec![None]);
+        assert_eq!(
+            targets_of(&symbols, USES, "held"),
+            vec![None],
+            "an alias means what it stands for, whatever it is spelled"
+        );
+        assert_says_what_a_build_would(project.path(), &symbols);
+    }
+
+    #[test]
+    fn a_new_module_file_is_placed_once_something_declares_it() {
+        let project = two_crates_sharing_a_name();
+        let (_inventory, symbols) = baseline(project.path(), 2).expect("the baseline");
+        let late = "crates/first/src/late.rs";
+
+        write_into(
+            &project,
+            &[(FIRST, "mod late;\npub fn shared() {}\npub fn kept() {}\n")],
+        );
+        refresh_one_file(project.path(), &project.path().join(FIRST), &symbols)
+            .expect("saving the `mod` line");
+        write_into(
+            &project,
+            &[(late, "fn shared() {}\nfn uses() {\n    shared();\n}\n")],
+        );
+        refresh_one_file(project.path(), &project.path().join(late), &symbols)
+            .expect("saving the file it names");
+
+        assert_eq!(
+            targets_of(&symbols, late, "shared"),
+            vec![Some(late.to_string())]
+        );
+        assert_says_what_a_build_would(project.path(), &symbols);
+    }
+
+    #[test]
+    fn a_branch_switch_leaves_occurrences_imports_and_targets_as_a_build_would() {
+        let project = two_crates_sharing_a_name();
+        let (inventory, symbols) = baseline(project.path(), 2).expect("the baseline");
+
+        write_into(
+            &project,
+            &[
+                (
+                    FIRST,
+                    "pub mod added;\npub fn renamed() {}\n\npub fn kept() {}\n",
+                ),
+                (
+                    "crates/first/src/added.rs",
+                    "pub fn shared() {}\npub fn uses() {\n    shared();\n}\n",
+                ),
+                (
+                    "crates/second/src/lib.rs",
+                    "use first::added::shared;\npub fn caller() {\n\n    shared();\n}\n",
+                ),
+            ],
+        );
+        std::fs::remove_file(project.path().join("crates/second/src/inner.rs"))
+            .expect("a file the other branch does not have");
+        let refreshed = refresh(project.path(), 2, &inventory, &symbols).expect("the refresh");
+
+        assert_eq!(refreshed.files_parsed, 3);
+        assert_eq!(refreshed.files_forgotten, 1);
+        assert_eq!(
+            targets_of(&symbols, USES, "shared"),
+            vec![Some("crates/first/src/added.rs".to_string())]
+        );
+        assert_says_what_a_build_would(project.path(), &symbols);
+    }
+
+    #[test]
+    fn a_branch_switch_that_changes_no_file_a_name_is_written_in_still_moves_its_target() {
+        let project = two_crates_sharing_a_name();
+        let (inventory, symbols) = baseline(project.path(), 2).expect("the baseline");
+
+        write_into(&project, &[(FIRST, "pub fn kept() {}\n")]);
+        refresh(project.path(), 2, &inventory, &symbols).expect("the refresh");
+
+        assert_eq!(targets_of(&symbols, USES, "shared"), vec![None]);
+        assert_eq!(
+            targets_of(&symbols, USES, "held"),
+            vec![Some(FIRST.to_string())]
+        );
+        assert_says_what_a_build_would(project.path(), &symbols);
     }
 }

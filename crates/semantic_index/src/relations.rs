@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
 
 use anyhow::Result;
 
@@ -7,7 +6,7 @@ use crate::definitions::Definition;
 use crate::languages;
 use crate::per_language;
 use crate::resolution::{self, WhatItMeans, WhyNot};
-use crate::symbols::{Placement, Symbols};
+use crate::symbols::{HowDeclared, Placement, Symbols};
 
 /// How long either of the lists below may get.
 ///
@@ -164,7 +163,12 @@ fn what_became_of(
     name: &str,
     language: Option<&str>,
 ) -> Result<Usage> {
-    let answer = resolution::what_a_symbol_means(store, Some(path), name)?;
+    let Some(language) = language else {
+        return Ok(Usage::CannotTell(WhyNotUsage::TheName(
+            WhyNot::NothingIsIndexed,
+        )));
+    };
+    let answer = resolution::what_a_symbol_means(store, language, Some(path), name)?;
     let places = match answer {
         WhatItMeans::TheseAre(places) => places,
         WhatItMeans::AskTheServer(why) => return Ok(Usage::CannotTell(WhyNotUsage::TheName(why))),
@@ -173,22 +177,19 @@ fn what_became_of(
     if elsewhere > 0 {
         return Ok(Usage::Used { elsewhere });
     }
-    if store.declarations_named(name)? > 1 {
+    if store.how_declared(language, name)? == HowDeclared::Several {
         return Ok(Usage::CannotTell(WhyNotUsage::TheName(
             WhyNot::DeclaredMoreThanOnce,
         )));
     }
-    if !store.locals_named(name)?.is_empty() {
+    if !store.locals_named(language, name)?.is_empty() {
         return Ok(Usage::CannotTell(WhyNotUsage::AlsoBoundLocally));
     }
-    match language {
-        Some(language) if per_language::imports_are_read(language) => Ok(Usage::UsedNowhere),
-        Some(language) => Ok(Usage::CannotTell(WhyNotUsage::ImportsAreNotRead {
+    match per_language::imports_are_read(language) {
+        true => Ok(Usage::UsedNowhere),
+        false => Ok(Usage::CannotTell(WhyNotUsage::ImportsAreNotRead {
             language: language.to_string(),
         })),
-        None => Ok(Usage::CannotTell(WhyNotUsage::TheName(
-            WhyNot::NothingIsIndexed,
-        ))),
     }
 }
 
@@ -221,10 +222,10 @@ fn who_brings_in(
     let mut brought_in: BTreeMap<String, (Vec<String>, u32)> = BTreeMap::new();
     for export in exports {
         let name = export.declaration.name.as_str();
-        if store.declarations_named(name)? != 1 {
+        if !matches!(store.how_declared(language, name)?, HowDeclared::Once(_)) {
             continue;
         }
-        for (importer, import) in store.imports_named(name)? {
+        for (importer, import) in store.imports_named(language, name)? {
             if importer == path {
                 continue;
             }
@@ -261,10 +262,7 @@ fn language_of(path: &str, declared: &[Definition]) -> Option<String> {
     if let Some(first) = declared.first() {
         return Some(first.language.clone());
     }
-    static CLAIMED: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
-    let claimed = CLAIMED.get_or_init(languages::by_suffix);
-    let name = path.rsplit('/').next().unwrap_or(path);
-    languages::of_file(name, claimed).map(str::to_string)
+    languages::claiming(path).map(str::to_string)
 }
 
 /// What every answer here rests on, in the words a reader needs before acting
@@ -298,6 +296,7 @@ fn a_list_of(names: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::definitions::Standing;
     use crate::symbols::{FileFacts, Import, Local, Occurrence};
 
     fn definition(path: &str, name: &str, line: u32) -> Definition {
@@ -307,6 +306,9 @@ mod tests {
             kind: "function_item".to_string(),
             line,
             language: "rust".to_string(),
+            standing: Standing::Defines,
+            owner: None,
+            signature: Default::default(),
         }
     }
 
@@ -316,6 +318,7 @@ mod tests {
             means: means.to_string(),
             row,
             column: 8,
+            binds: true,
         }
     }
 

@@ -357,7 +357,7 @@ fn import_spec(node: tree_sitter::Node, contents: &[u8]) -> Option<GoImport> {
 /// The name a Go file binds for an import it does not rename: the last element
 /// of the path, except that a major-version element is not a name -- the
 /// package of `github.com/thing/parser/v4` is written `parser`.
-fn package_name_of(path: &str) -> Option<&str> {
+pub(crate) fn package_name_of(path: &str) -> Option<&str> {
     let mut parts = path.rsplit('/');
     let last = parts.next()?;
     if is_a_major_version(last) {

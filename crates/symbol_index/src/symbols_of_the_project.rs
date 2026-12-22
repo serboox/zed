@@ -170,6 +170,9 @@ mod tests {
             kind: kind.to_string(),
             line,
             language: "rust".to_string(),
+            standing: Default::default(),
+            owner: None,
+            signature: Default::default(),
         }
     }
 

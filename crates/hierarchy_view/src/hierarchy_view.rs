@@ -168,11 +168,11 @@ struct HierarchyRow {
 enum RowSource {
     Call(CallHierarchyItem),
     Type(TypeHierarchyItem),
-    /// A row the project's own index worked out, with no server asked. The
-    /// name is all it takes to ask again, since that is how the index is
-    /// asked in the first place; `None` for a call written at file scope,
-    /// which names no declaration to ask about.
-    Indexed(Option<SharedString>),
+    /// A row the project's own index worked out, with no server asked. Its name
+    /// and the file it is in are all it takes to ask again, since that is how
+    /// the index is asked in the first place; `None` for a call written at file
+    /// scope, which names no declaration to ask about.
+    Indexed(Option<Called>),
     /// A type the compiler's own front end named, with no server asked. The
     /// place its declaration is written at is all it takes to ask again, and
     /// it is a place in some file the translation unit reaches rather than in
@@ -355,11 +355,11 @@ impl HierarchyPanel {
             // The server first and unchanged. Anything else answers only into
             // its silence, which is what `Unsupported` means -- no reachable
             // server offers this for this file. Which source that is follows
-            // from the question: the index records declarations and the places
-            // names occur, so it answers about calls, and nothing it holds is
-            // an edge between two types; the compiler's own front end holds
-            // the class graph, and answers about types for the two languages
-            // it is a front end for.
+            // from the question: the index answers about calls, out of the
+            // places names occur; about types the compiler's own front end is
+            // asked first, for the two languages it is a front end for, and
+            // the index -- which holds what each declaration says it is built
+            // on -- where that has nothing to say.
             let mut clang_origin = None;
             if let Ok(HierarchyOutcome::Unsupported) = &result {
                 if direction.is_call() {
@@ -372,6 +372,9 @@ impl HierarchyPanel {
                 {
                     clang_origin = Some(buffer.clone());
                     result = Ok(outcome);
+                } else if let Some(index) = index {
+                    result =
+                        Ok(root_type_from_the_index(&project, &index, &buffer, position, cx).await);
                 }
             }
             this.update(cx, |this, cx| {
@@ -867,8 +870,11 @@ async fn fetch_children(
         // A call written inside no declaration names none to ask about, and
         // saying so is the whole reason it is a row of its own.
         (_, RowSource::Indexed(None)) => Ok(HierarchyOutcome::NoResults),
-        (Direction::IncomingCalls | Direction::OutgoingCalls, RowSource::Indexed(Some(name))) => {
-            children_from_the_index(project, index, direction, name, cx).await
+        (Direction::IncomingCalls | Direction::OutgoingCalls, RowSource::Indexed(Some(called))) => {
+            children_from_the_index(project, index, direction, called, cx).await
+        }
+        (Direction::Supertypes | Direction::Subtypes, RowSource::Indexed(Some(called))) => {
+            types_from_the_index(project, index, direction, called, cx).await
         }
         (Direction::Supertypes | Direction::Subtypes, RowSource::Clang(at)) => {
             Ok(children_from_clang(project, clang_origin, at, direction, cx).await)
@@ -954,6 +960,29 @@ async fn root_from_the_index(
         let index = index.upgrade()?;
         call_hierarchy::declaration_under(&index, buffer, position, cx)
     });
+    only_root(project, asked, cx).await
+}
+
+/// The same for a tree of types.
+async fn root_type_from_the_index(
+    project: &WeakEntity<Project>,
+    index: &WeakEntity<SymbolIndex>,
+    buffer: &Entity<language::Buffer>,
+    position: PointUtf16,
+    cx: &mut AsyncApp,
+) -> HierarchyOutcome<Node> {
+    let asked = cx.update(|cx| {
+        let index = index.upgrade()?;
+        call_hierarchy::type_under(&index, buffer, position, cx)
+    });
+    only_root(project, asked, cx).await
+}
+
+async fn only_root(
+    project: &WeakEntity<Project>,
+    asked: Option<Called>,
+    cx: &mut AsyncApp,
+) -> HierarchyOutcome<Node> {
     let Some(called) = asked else {
         return HierarchyOutcome::Unsupported;
     };
@@ -963,25 +992,56 @@ async fn root_from_the_index(
     }
 }
 
-/// One row's children, out of the index. Type directions never reach here:
-/// only a call direction ever produces an indexed row to expand.
-async fn children_from_the_index(
+/// The types one step up or down from an indexed row.
+async fn types_from_the_index(
     project: &WeakEntity<Project>,
     index: &Option<WeakEntity<SymbolIndex>>,
     direction: Direction,
-    name: &str,
+    called: &Called,
     cx: &mut AsyncApp,
 ) -> Result<HierarchyOutcome<Node>> {
     let Some(index) = index.as_ref().and_then(|index| index.upgrade()) else {
         return Ok(HierarchyOutcome::Unsupported);
     };
-    let asked = cx.update(|cx| match direction {
-        Direction::IncomingCalls => call_hierarchy::incoming(&index, name, cx),
-        Direction::OutgoingCalls => call_hierarchy::outgoing(&index, name, cx),
-        // The index records declarations and the places names occur, not edges
-        // between types, so it has nothing to say about a type hierarchy and
-        // says nothing rather than approximating one by name.
-        Direction::Supertypes | Direction::Subtypes => None,
+    let related = cx.update(|cx| match direction {
+        Direction::Supertypes => call_hierarchy::supertypes(&index, called, cx),
+        Direction::Subtypes => call_hierarchy::subtypes(&index, called, cx),
+        Direction::IncomingCalls | Direction::OutgoingCalls => None,
+    });
+    let Some(related) = related else {
+        return Ok(HierarchyOutcome::Unsupported);
+    };
+    let mut nodes = Vec::new();
+    for called in related {
+        if let Some(node) = node_from_the_index(project, &called, cx).await {
+            nodes.push(node);
+        }
+    }
+    Ok(found_or_nothing(nodes))
+}
+
+/// One row's callers or callees, out of the index.
+async fn children_from_the_index(
+    project: &WeakEntity<Project>,
+    index: &Option<WeakEntity<SymbolIndex>>,
+    direction: Direction,
+    called: &Called,
+    cx: &mut AsyncApp,
+) -> Result<HierarchyOutcome<Node>> {
+    let Some(index) = index.as_ref().and_then(|index| index.upgrade()) else {
+        return Ok(HierarchyOutcome::Unsupported);
+    };
+    let asked = cx.update(|cx| {
+        let language = index.read(cx).language_of(&called.path)?;
+        match direction {
+            Direction::IncomingCalls => {
+                call_hierarchy::incoming(&index, &language, &called.name, cx)
+            }
+            Direction::OutgoingCalls => {
+                call_hierarchy::outgoing(&index, &language, &called.name, cx)
+            }
+            Direction::Supertypes | Direction::Subtypes => None,
+        }
     });
     let Some(asked) = asked else {
         return Ok(HierarchyOutcome::Unsupported);
@@ -1159,7 +1219,7 @@ async fn node_from_the_index(
     let source = if called.at_file_scope() {
         RowSource::Indexed(None)
     } else {
-        RowSource::Indexed(Some(name.clone()))
+        RowSource::Indexed(Some(called.clone()))
     };
     Some(Node::new(HierarchyRow {
         name,
@@ -1803,6 +1863,8 @@ mod tests {
 
     const SHOP: &str = "pub fn take_stock() -> u32 {\n    1\n}\n";
     const STORE: &str = "pub fn open_up() {\n    take_stock();\n}\n";
+    const SHELVES: &str =
+        "pub trait Sweeps {}\npub struct Shelf;\nimpl Sweeps for Shelf {}\npub struct Other;\n";
 
     struct RealProject {
         project_at: tempfile::TempDir,
@@ -1830,7 +1892,11 @@ mod tests {
     ) -> RealProject {
         let project_at = tempfile::tempdir().expect("a directory to put a project in");
         let mut tree = serde_json::Map::new();
-        for (name, contents) in [("shop.rs", SHOP), ("store.rs", STORE)] {
+        for (name, contents) in [
+            ("shop.rs", SHOP),
+            ("store.rs", STORE),
+            ("shelves.rs", SHELVES),
+        ] {
             std::fs::write(project_at.path().join(name), contents).expect("a project file on disk");
             tree.insert(
                 name.to_string(),
@@ -1913,9 +1979,20 @@ mod tests {
         at: &std::path::Path,
         cx: &mut VisualTestContext,
     ) {
+        // Column 9 lands inside "take_stock" on the first line.
+        open_at(workspace, project, &at.join("shop.rs"), (0, 9), cx).await;
+    }
+
+    async fn open_at(
+        workspace: &Entity<Workspace>,
+        project: &Entity<Project>,
+        file: &std::path::Path,
+        (row, column): (u32, u32),
+        cx: &mut VisualTestContext,
+    ) {
         let (buffer, _handle) = project
             .update(cx, |project, cx| {
-                project.open_local_buffer_with_lsp(at.join("shop.rs"), cx)
+                project.open_local_buffer_with_lsp(file, cx)
             })
             .await
             .unwrap();
@@ -1933,11 +2010,53 @@ mod tests {
             );
             editor.update(cx, |editor, cx| {
                 editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                    // Column 9 lands inside "take_stock" on the first line.
-                    s.select_ranges([language::Point::new(0, 9)..language::Point::new(0, 9)]);
+                    let at = language::Point::new(row, column);
+                    s.select_ranges([at..at]);
                 });
             });
         });
+    }
+
+    #[gpui::test]
+    async fn the_index_answers_a_type_hierarchy_where_no_server_does(cx: &mut TestAppContext) {
+        init_test(cx);
+        let held = open_workspace_over_a_real_project(None, cx).await;
+        let (workspace, panel, project) = (
+            held.workspace.clone(),
+            held.panel.clone(),
+            held.project.clone(),
+        );
+        let shelves = held.project_at.path().join("shelves.rs");
+        let cx = &mut VisualTestContext::from_window(held.window.into(), cx);
+
+        // The cursor is in the name of the trait, then in that of the struct.
+        for (direction, at, root, expected) in [
+            (Direction::Subtypes, (0, 11), "Sweeps", "Shelf"),
+            (Direction::Supertypes, (1, 12), "Shelf", "Sweeps"),
+        ] {
+            open_at(&workspace, &project, &shelves, at, cx).await;
+            workspace.update_in(cx, |workspace, window, cx| {
+                HierarchyPanel::start(workspace, direction, window, cx);
+            });
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(root_of(panel).row.name.as_ref(), root);
+            });
+            panel.update(cx, |panel, cx| panel.toggle_expand(vec![0], cx));
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, _| {
+                let Expansion::Loaded(HierarchyOutcome::Found(children)) =
+                    &root_of(panel).expansion
+                else {
+                    panic!("expected the related types of {root} to be loaded");
+                };
+                let named: Vec<&str> = children
+                    .iter()
+                    .map(|child| child.row.name.as_ref())
+                    .collect();
+                assert_eq!(named, vec![expected]);
+            });
+        }
     }
 
     fn root_of(panel: &HierarchyPanel) -> &Node {

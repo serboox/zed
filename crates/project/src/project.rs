@@ -649,6 +649,10 @@ pub enum CompletionSource {
         sort_text: String,
     },
     Custom,
+    /// A name the project declares, found without a language server. It says
+    /// nothing about what is in scope, so it is no reason to leave out the words
+    /// of the buffer the way a server's answer is.
+    ProjectIndex,
     BufferWord {
         word_range: Range<Anchor>,
         resolved: bool,

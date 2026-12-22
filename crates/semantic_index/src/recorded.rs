@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::definitions::Definition;
+use crate::definitions::{Definition, Signature, Standing};
 
 /// What a language server answered, kept in a file so a later run can be
 /// measured without starting the server again.
@@ -109,6 +109,9 @@ impl From<&Reference> for Definition {
             kind: reference.kind.clone(),
             line: reference.line,
             language: reference.language.clone(),
+            standing: Standing::default(),
+            owner: None,
+            signature: Signature::default(),
         }
     }
 }

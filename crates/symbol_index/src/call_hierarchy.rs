@@ -5,12 +5,16 @@ use collections::HashSet;
 use gpui::{App, AppContext as _, Entity, Task, WeakEntity};
 use language::{Buffer, Location, PointUtf16};
 use project::Project;
+use semantic_index::per_language::declares_a_type;
 use semantic_index::references::references_and_what_encloses_them;
 use semantic_index::resolution::{WhatItMeans, Where};
+use semantic_index::scopes::InScope;
 use text::ToOffset as _;
 use util::ResultExt as _;
 
-use crate::index_semantics::{MOST_PLACES_WORTH_OPENING, name_on_line, point_of, word_at};
+use crate::index_semantics::{
+    MOST_PLACES_WORTH_OPENING, language_of, name_from_line, names_bound_in, point_of, word_at,
+};
 use crate::{Definition, SymbolIndex};
 
 /// One end of a call the index worked out with no language server asked.
@@ -61,8 +65,16 @@ pub fn declaration_under(
 ) -> Option<Called> {
     let snapshot = buffer.read(cx).snapshot();
     let offset = position.to_offset(&snapshot);
-    let (_, name) = word_at(&snapshot, offset)?;
-    let (path, declared) = index.read(cx).where_declared(&name)?;
+    let (range, name) = word_at(&snapshot, offset)?;
+    let (path, declared) = {
+        let index = index.read(cx);
+        let language = language_of(index, buffer, cx)?;
+        let names = names_bound_in(&language, &snapshot);
+        if matches!(names.meaning_of(&name, range.start), InScope::Local(_)) {
+            return None;
+        }
+        index.where_declared(&language, &name)?
+    };
 
     // The store holds what each file said when it was last read from disk, so
     // an unsaved edit above the declaration has moved the row this would point
@@ -78,8 +90,43 @@ pub fn declaration_under(
     Some(called_from(path, &declared))
 }
 
-/// Who calls `name`: every place the index holds for it, each attributed to the
-/// declaration the grammar of its own file says it is written inside.
+/// The type the cursor is on, as the root of a hierarchy of types the index
+/// answers, by the same rule as [`declaration_under`].
+pub fn type_under(
+    index: &Entity<SymbolIndex>,
+    buffer: &Entity<Buffer>,
+    position: PointUtf16,
+    cx: &App,
+) -> Option<Called> {
+    let called = declaration_under(index, buffer, position, cx)?;
+    let language = language_of(index.read(cx), buffer, cx)?;
+    declares_a_type(&language, &called.kind).then_some(called)
+}
+
+/// The types `called` is built on, one step up.
+pub fn supertypes(index: &Entity<SymbolIndex>, called: &Called, cx: &App) -> Option<Vec<Called>> {
+    let index = index.read(cx);
+    let declared = index.declaration_of(called)?;
+    Some(as_called(index.supertypes_of(&declared)))
+}
+
+/// The types built on `called`, one step down.
+pub fn subtypes(index: &Entity<SymbolIndex>, called: &Called, cx: &App) -> Option<Vec<Called>> {
+    let index = index.read(cx);
+    let declared = index.declaration_of(called)?;
+    Some(as_called(index.subtypes_of(&declared)))
+}
+
+fn as_called(found: Vec<(PathBuf, Definition)>) -> Vec<Called> {
+    found
+        .into_iter()
+        .map(|(path, declared)| called_from(path, &declared))
+        .collect()
+}
+
+/// Who calls what a file of `language` means by `name`: every place the index
+/// holds for it, each attributed to the declaration the grammar of its own file
+/// says it is written inside.
 ///
 /// `None` where the index will not say -- an ambiguous name, a member of a
 /// type, an index that has not been built, or more places than a reader would
@@ -88,12 +135,13 @@ pub fn declaration_under(
 /// that calls it.
 pub fn incoming(
     index: &Entity<SymbolIndex>,
+    language: &str,
     name: &str,
     cx: &mut App,
 ) -> Option<Task<Vec<Called>>> {
     let (root, places) = {
         let index = index.read(cx);
-        let WhatItMeans::TheseAre(places) = index.what_a_name_means(name)? else {
+        let WhatItMeans::TheseAre(places) = index.what_a_name_means(language, name)? else {
             return None;
         };
         if places.len() > MOST_PLACES_WORTH_OPENING {
@@ -112,10 +160,12 @@ pub fn incoming(
 /// A callee the index declines is simply absent, rather than guessed at.
 pub fn outgoing(
     index: &Entity<SymbolIndex>,
+    language: &str,
     name: &str,
     cx: &mut App,
 ) -> Option<Task<Vec<Called>>> {
-    let (path, declared) = index.read(cx).where_declared(name)?;
+    let (path, declared) = index.read(cx).where_declared(language, name)?;
+    let language = language.to_string();
     let index = index.downgrade();
     Some(cx.spawn(async move |cx| {
         let called = cx
@@ -126,7 +176,7 @@ pub fn outgoing(
                 called
                     .iter()
                     .filter_map(|name| {
-                        let (path, declared) = index.where_declared(name)?;
+                        let (path, declared) = index.where_declared(&language, name)?;
                         Some(called_from(path, &declared))
                     })
                     .collect::<Vec<Called>>()
@@ -153,7 +203,7 @@ pub async fn locate(
         .log_err()?;
     let range = opened.read_with(cx, |opened, _| {
         let snapshot = opened.snapshot();
-        let at = name_on_line(&snapshot, called.row, &called.name)
+        let at = name_from_line(&snapshot, called.row, &called.name)
             .or_else(|| point_of(&snapshot, called.row, 0).map(|start| start..start))?;
         Some(snapshot.anchor_before(at.start)..snapshot.anchor_after(at.end))
     })?;

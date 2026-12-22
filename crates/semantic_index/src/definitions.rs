@@ -1,9 +1,11 @@
-use std::path::Path;
+use std::collections::HashSet;
 
 use anyhow::Result;
 use streaming_iterator::StreamingIterator as _;
 
-use crate::languages::Readable;
+use crate::languages::{self, Readable};
+use crate::per_language;
+use crate::written_types;
 
 /// One definition, as the index records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,81 @@ pub struct Definition {
     /// One-based, as a reader counts lines.
     pub line: u32,
     pub language: String,
+    pub standing: Standing,
+    /// The type a declaration is a member of, by its last name: `Widget` both
+    /// for a method declared inside a C++ class and for the `ns::Widget::draw`
+    /// that gives it a body. It is what pairs the two, and what keeps one type's
+    /// method apart from another's of the same name. In C++ a namespace is one
+    /// as well.
+    pub owner: Option<String>,
+    pub signature: Signature,
+}
+
+/// What a declaration says about itself besides its name, as far as it takes to
+/// follow `one.two().three`. Only a store holds it: a
+/// [`crate::symbols::Catalogue`] answers without.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Signature {
+    /// The type a field has, a function returns or an alias stands for, as it
+    /// is written there. `None` where there is none, and where it is a type
+    /// parameter or left to be inferred.
+    pub gives: Option<String>,
+    /// What a Go method takes and gives, all of it, which is what tells the
+    /// types that satisfy an interface. `None` where the text does not say.
+    pub of_a_go_method: Option<String>,
+    /// How many arguments a Java or a C++ function takes, which is most of what
+    /// tells its overloads apart.
+    pub takes: Option<Takes>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Takes {
+    pub least: u16,
+    /// `None` where there is no end to them.
+    pub most: Option<u16>,
+}
+
+impl Takes {
+    pub fn can_be_given(&self, arguments: usize) -> bool {
+        usize::from(self.least) <= arguments
+            && self.most.is_none_or(|most| arguments <= usize::from(most))
+    }
+}
+
+/// The kind of a definition that is a whole file, as the module a Rust
+/// `mod shelf;` announces is.
+pub const A_WHOLE_FILE: &str = "source_file";
+
+/// Whether a declaration is the thing itself, or only speaks of a thing that is
+/// declared in full somewhere else.
+///
+/// The outline of one file wants all of them. The question "how many things of
+/// this name does the project hold" does not: counting a prototype beside its
+/// body, or `impl Thing` beside `Thing`, makes a name that means one thing look
+/// ambiguous.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Standing {
+    /// The declaration itself.
+    #[default]
+    Defines,
+    /// Says the thing exists and leaves the body to another declaration. It is
+    /// the place to go only where that body is not in the project.
+    Announces(Announced),
+    /// Adds to a declaration, or is a part of it, under that declaration's own
+    /// name: an `impl` block, a constructor.
+    Attaches,
+}
+
+/// What an announcement announces, which decides what may stand for it: a
+/// variable is not the body of a prototype that happens to share its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Announced {
+    Type,
+    Function,
+    /// A function announced inside its class.
+    Method,
+    /// A static data member, whose storage is written outside the class.
+    Value,
 }
 
 /// The definitions in one file, found by running the language's outline query
@@ -36,7 +113,7 @@ pub fn in_file(
     parser: &mut tree_sitter::Parser,
 ) -> Result<Vec<Definition>> {
     parser.set_language(&language.grammar)?;
-    let Some(tree) = parser.parse(contents, None) else {
+    let Some(tree) = languages::parsed(parser, &language.name, contents) else {
         return Ok(Vec::new());
     };
 
@@ -49,6 +126,7 @@ pub fn in_file(
     };
 
     let mut found = Vec::new();
+    let mut named_at: HashSet<usize> = HashSet::new();
     let mut cursor = tree_sitter::QueryCursor::new();
     let mut matches = cursor.matches(&language.outline, tree.root_node(), contents);
     while let Some(matched) = matches.next() {
@@ -66,24 +144,69 @@ pub fn in_file(
         // declarations at all -- an object literal's entries, a `let` nested in
         // a function, a test runner's wrapper -- because the editor wants them
         // in its outline. An index of definitions does not.
-        if !crate::per_language::is_declaration(&language.name, defined) {
+        if !per_language::is_declaration(&language.name, defined) {
             continue;
         }
         let named: Vec<&str> = matched
             .captures()
             .iter()
             .filter(|capture| capture.index == name)
-            .filter_map(|capture| capture.node.utf8_text(contents).ok())
+            .filter_map(|capture| {
+                per_language::the_declared_name(&language.name, capture.node)
+                    .utf8_text(contents)
+                    .ok()
+            })
             .collect();
+        let Some(first) = matched
+            .captures()
+            .iter()
+            .find(|capture| capture.index == name)
+            .map(|capture| capture.node)
+        else {
+            continue;
+        };
         if named.is_empty() {
             continue;
         }
+        named_at.insert(per_language::the_declared_name(&language.name, first).start_byte());
+        found.push(declared(
+            path,
+            named.join(" "),
+            &language.name,
+            defined,
+            first,
+            contents,
+        ));
+    }
+    for (defined, captured) in
+        per_language::declared_beside_the_outline(&language.name, tree.root_node())
+    {
+        let name = per_language::the_declared_name(&language.name, captured);
+        if let Ok(text) = name.utf8_text(contents)
+            && !text.is_empty()
+            && named_at.insert(name.start_byte())
+        {
+            found.push(declared(
+                path,
+                text.to_string(),
+                &language.name,
+                defined,
+                captured,
+                contents,
+            ));
+        }
+    }
+    for (name, line) in per_language::rust_macros_the_grammar_cannot_read(&language.name, contents)
+    {
         found.push(Definition {
             path: path.to_string(),
-            name: named.join(" "),
-            kind: defined.kind().to_string(),
-            line: defined.start_position().row as u32 + 1,
+            name,
+            kind: "macro_definition".to_string(),
+            line,
             language: language.name.clone(),
+            standing: Standing::Defines,
+            owner: None,
+            signature: Signature::default(),
         });
     }
 
@@ -92,9 +215,7 @@ pub fn in_file(
     // and on this project they were most of what the index was missing.
     let mut walking = vec![tree.root_node()];
     while let Some(node) = walking.pop() {
-        for (name, line) in
-            crate::per_language::names_a_macro_declares(&language.name, node, contents)
-        {
+        for (name, line) in per_language::names_a_macro_declares(&language.name, node, contents) {
             found.push(Definition {
                 path: path.to_string(),
                 name,
@@ -105,6 +226,9 @@ pub fn in_file(
                 kind: "struct_item".to_string(),
                 line,
                 language: language.name.clone(),
+                standing: Standing::Defines,
+                owner: None,
+                signature: Signature::default(),
             });
         }
         for at in 0..node.named_child_count() as u32 {
@@ -114,6 +238,27 @@ pub fn in_file(
         }
     }
     Ok(found)
+}
+
+fn declared(
+    path: &str,
+    name: String,
+    language: &str,
+    defined: tree_sitter::Node,
+    captured: tree_sitter::Node,
+    contents: &[u8],
+) -> Definition {
+    let owner = per_language::owner_of(language, defined, captured, contents);
+    Definition {
+        path: path.to_string(),
+        name,
+        kind: defined.kind().to_string(),
+        line: defined.start_position().row as u32 + 1,
+        language: language.to_string(),
+        standing: per_language::standing(language, defined, captured, owner.as_deref(), contents),
+        owner,
+        signature: written_types::signature_of(language, defined, captured, contents),
+    }
 }
 
 /// The index of a capture by name, or `None` where the query has no such
@@ -126,36 +271,44 @@ fn capture_named(query: &tree_sitter::Query, name: &str) -> Option<u32> {
         .map(|at| at as u32)
 }
 
-/// Reads one file from disk and finds its definitions. `None` for a file that
-/// cannot be read: one file fewer, not a reason to abandon the pass.
-pub fn in_file_on_disk(
-    root: &Path,
-    path: &Path,
-    language: &Readable,
-    parser: &mut tree_sitter::Parser,
-) -> Option<Vec<Definition>> {
-    let contents = std::fs::read(path).ok()?;
-    let inside = path.strip_prefix(root).ok()?;
-    let named = inside.to_string_lossy().replace('\\', "/");
-    in_file(&named, &contents, language, parser).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::languages;
 
-    fn rust() -> Readable {
+    fn language_named(name: &str) -> Readable {
         let (readable, _) = languages::readable();
         readable
             .into_iter()
-            .find(|language| language.name == "rust")
-            .expect("Rust is one of the languages the editor ships")
+            .find(|language| language.name == name)
+            .expect("one of the languages the editor ships")
     }
 
     fn found_in(source: &str) -> Vec<Definition> {
+        found_in_language("rust", "src/one.rs", source)
+    }
+
+    fn found_in_language(language: &str, path: &str, source: &str) -> Vec<Definition> {
         let mut parser = tree_sitter::Parser::new();
-        in_file("src/one.rs", source.as_bytes(), &rust(), &mut parser).expect("the file parses")
+        in_file(
+            path,
+            source.as_bytes(),
+            &language_named(language),
+            &mut parser,
+        )
+        .expect("the file parses")
+    }
+
+    /// Every declaration of `name`, by its line, its standing and its owner.
+    fn declared_as<'a>(
+        found: &'a [Definition],
+        name: &str,
+    ) -> Vec<(u32, Standing, Option<&'a str>)> {
+        found
+            .iter()
+            .filter(|one| one.name == name)
+            .map(|one| (one.line, one.standing, one.owner.as_deref()))
+            .collect()
     }
 
     #[test]
@@ -352,6 +505,300 @@ mod tests {
                 .map(|one| one.name.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn an_impl_block_attaches_to_the_type_it_names() {
+        let found = found_in("pub struct Thing;\nimpl Thing {\n    pub fn work(&self) {}\n}\n");
+        assert_eq!(
+            declared_as(&found, "Thing"),
+            vec![(1, Standing::Defines, None), (2, Standing::Attaches, None)]
+        );
+    }
+
+    #[test]
+    fn a_java_constructor_attaches_to_its_class() {
+        let found = found_in_language(
+            "java",
+            "Shelf.java",
+            "class Shelf {\n    Shelf() {}\n    void sweep() {}\n}\n",
+        );
+        assert_eq!(
+            declared_as(&found, "Shelf"),
+            vec![
+                (1, Standing::Defines, None),
+                (2, Standing::Attaches, Some("Shelf")),
+            ]
+        );
+        assert_eq!(
+            declared_as(&found, "sweep"),
+            vec![(3, Standing::Defines, Some("Shelf"))]
+        );
+    }
+
+    #[test]
+    fn a_c_prototype_announces_and_the_body_defines() {
+        let found = found_in_language(
+            "c",
+            "shelf.c",
+            "int sweep(int given);\nint *held(void);\nint sweep(int given) { return given; }\n",
+        );
+        assert_eq!(
+            declared_as(&found, "sweep"),
+            vec![
+                (1, Standing::Announces(Announced::Function), None),
+                (3, Standing::Defines, None),
+            ]
+        );
+        assert_eq!(
+            declared_as(&found, "held"),
+            vec![(2, Standing::Announces(Announced::Function), None)],
+            "a pointer returned does not make it anything but a prototype"
+        );
+    }
+
+    /// The outline query asks for no body, so every `struct shelf *` in a
+    /// signature is a match of it.
+    #[test]
+    fn a_c_struct_is_declared_where_it_is_written_out_and_not_where_it_is_used() {
+        let found = found_in_language(
+            "c",
+            "shelf.c",
+            "struct shelf;\n\
+             struct shelf { int depth; };\n\
+             int sweep(struct shelf *given) { struct shelf held = *given; return held.depth; }\n\
+             typedef struct shelf shelf;\n",
+        );
+        assert_eq!(
+            declared_as(&found, "shelf"),
+            vec![
+                (1, Standing::Announces(Announced::Type), None),
+                (2, Standing::Defines, None),
+                (4, Standing::Announces(Announced::Type), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cpp_method_written_outside_its_class_is_found_by_its_own_name() {
+        let found = found_in_language(
+            "cpp",
+            "shelf.cpp",
+            "namespace shop {\n\
+             class Shelf {\n\
+             \x20   Shelf(int depth);\n\
+             \x20   void sweep();\n\
+             \x20   static int counted;\n\
+             };\n\
+             }\n\
+             shop::Shelf::Shelf(int depth) {}\n\
+             void shop::Shelf::sweep() {}\n\
+             int shop::Shelf::counted = 0;\n\
+             template <typename T> void Box<T>::open() {}\n",
+        );
+        assert_eq!(
+            declared_as(&found, "sweep"),
+            vec![
+                (4, Standing::Announces(Announced::Method), Some("Shelf")),
+                (9, Standing::Defines, Some("Shelf")),
+            ]
+        );
+        assert_eq!(
+            declared_as(&found, "Shelf"),
+            vec![
+                (2, Standing::Defines, Some("shop")),
+                (3, Standing::Attaches, Some("Shelf")),
+                (8, Standing::Attaches, Some("Shelf")),
+            ],
+            "a constructor is a part of the class it shares its name with"
+        );
+        assert_eq!(
+            declared_as(&found, "counted"),
+            vec![
+                (5, Standing::Announces(Announced::Value), Some("Shelf")),
+                (10, Standing::Defines, Some("Shelf")),
+            ]
+        );
+        assert_eq!(
+            declared_as(&found, "open"),
+            vec![(11, Standing::Defines, Some("Box"))],
+            "the arguments of a template are not a part of its name"
+        );
+    }
+
+    /// `Widget made(size);` in a function body reads as a prototype to the
+    /// grammar, and is a variable like the ones around it.
+    #[test]
+    fn what_a_cpp_function_body_declares_is_not_a_declaration_of_the_project() {
+        let found = found_in_language(
+            "cpp",
+            "shelf.cpp",
+            "int counted = 0;\n\
+             void work() {\n\
+             \x20   int held = 1;\n\
+             \x20   int empty;\n\
+             \x20   Widget made(size);\n\
+             \x20   for (int step = 0; step < held; step++) {}\n\
+             \x20   struct Inner { int depth; };\n\
+             }\n",
+        );
+        for local in ["held", "empty", "made", "step"] {
+            assert!(declared_as(&found, local).is_empty(), "{local}");
+        }
+        assert_eq!(
+            declared_as(&found, "counted"),
+            vec![(1, Standing::Defines, None)]
+        );
+        assert_eq!(
+            declared_as(&found, "Inner"),
+            vec![(7, Standing::Defines, None)]
+        );
+    }
+
+    #[test]
+    fn a_c_prototype_inside_a_function_is_not_a_second_declaration() {
+        let found = found_in_language(
+            "c",
+            "shelf.c",
+            "int work(void) {\n    int sweep(int given);\n    return sweep(1);\n}\n",
+        );
+        assert!(declared_as(&found, "sweep").is_empty());
+    }
+
+    #[test]
+    fn a_cpp_class_behind_a_macro_is_a_class_with_its_members() {
+        let found = found_in_language(
+            "cpp",
+            "shelf.h",
+            "namespace shop {\n\
+             class SHOP_API Shelf {\n\
+             \x20public:\n\
+             \x20   Shelf();\n\
+             \x20   virtual void sweep() = 0;\n\
+             };\n\
+             class SHOP_API Bin;\n\
+             }\n",
+        );
+        assert_eq!(
+            declared_as(&found, "Shelf"),
+            vec![
+                (2, Standing::Defines, Some("shop")),
+                (4, Standing::Attaches, Some("Shelf")),
+            ]
+        );
+        assert_eq!(
+            declared_as(&found, "sweep"),
+            vec![(5, Standing::Announces(Announced::Method), Some("Shelf"))]
+        );
+        assert!(declared_as(&found, "SHOP_API").is_empty());
+    }
+
+    #[test]
+    fn the_variables_of_a_c_file_are_declared_and_an_extern_only_announces() {
+        let found = found_in_language(
+            "c",
+            "shelf.c",
+            "extern struct shelf held;\n\
+             struct shelf held;\n\
+             static struct bin *first = 0, *second;\n\
+             int many[3];\n\
+             void (*swept)(int deep);\n\
+             int work(void) { int inner = 1; static int *kept; return inner; }\n",
+        );
+        assert_eq!(
+            declared_as(&found, "held"),
+            vec![
+                (1, Standing::Announces(Announced::Value), None),
+                (2, Standing::Defines, None),
+            ]
+        );
+        for (name, line) in [("first", 3), ("second", 3), ("many", 4), ("swept", 5)] {
+            assert_eq!(
+                declared_as(&found, name),
+                vec![(line, Standing::Defines, None)],
+                "{name}"
+            );
+        }
+        for local in ["inner", "kept", "deep"] {
+            assert!(declared_as(&found, local).is_empty(), "{local}");
+        }
+    }
+
+    #[test]
+    fn a_c_or_cpp_field_is_found_through_whatever_is_around_its_name() {
+        for (language, path) in [("c", "shelf.c"), ("cpp", "shelf.cpp")] {
+            let found = found_in_language(
+                language,
+                path,
+                "struct shelf {\n\
+                 \x20   int plain, *second;\n\
+                 \x20   struct bin *pointer;\n\
+                 \x20   int many[3];\n\
+                 \x20   void (*swept)(int deep);\n\
+                 };\n",
+            );
+            for (name, line) in [
+                ("plain", 2),
+                ("second", 2),
+                ("pointer", 3),
+                ("many", 4),
+                ("swept", 5),
+            ] {
+                let declared = declared_as(&found, name);
+                assert_eq!(
+                    declared,
+                    vec![(line, Standing::Defines, Some("shelf"))],
+                    "{language}: {name}"
+                );
+            }
+        }
+        let found = found_in_language(
+            "cpp",
+            "shelf.cpp",
+            "struct Shelf {\n    const Bin &held;\n    using kept = Bin;\n};\nusing Other = Shelf;\n",
+        );
+        assert_eq!(
+            declared_as(&found, "held"),
+            vec![(2, Standing::Defines, Some("Shelf"))]
+        );
+        assert_eq!(
+            declared_as(&found, "kept"),
+            vec![(3, Standing::Defines, Some("Shelf"))]
+        );
+        assert_eq!(
+            declared_as(&found, "Other"),
+            vec![(5, Standing::Defines, None)]
+        );
+    }
+
+    #[test]
+    fn a_rust_macro_of_the_form_the_grammar_lacks_is_a_macro_on_its_line() {
+        let found = found_in(
+            "pub trait Debug {}\n\npub(crate) mod macros {\n    pub macro Debug($item:item) {\n    }\n}\n\
+             pub fn macro_free() {}\n// pub macro Other() {}\n",
+        );
+        let macros: Vec<(&str, u32)> = found
+            .iter()
+            .filter(|one| one.kind == "macro_definition")
+            .map(|one| (one.name.as_str(), one.line))
+            .collect();
+        assert_eq!(macros, vec![("Debug", 4)]);
+    }
+
+    #[test]
+    fn what_a_go_function_body_declares_is_not_a_declaration_of_the_project() {
+        let found = found_in_language(
+            "go",
+            "shelf.go",
+            "package shop\n\n\
+             const limit = 1\n\n\
+             type Shelf struct{}\n\n\
+             func work() {\n\tconst inner = 2\n\ttype held struct{}\n}\n",
+        );
+        assert_eq!(declared_as(&found, "limit").len(), 1);
+        assert_eq!(declared_as(&found, "Shelf").len(), 1);
+        assert!(declared_as(&found, "inner").is_empty());
+        assert!(declared_as(&found, "held").is_empty());
     }
 
     #[test]

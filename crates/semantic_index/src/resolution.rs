@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::symbols::Symbols;
+use crate::symbols::{HowDeclared, Symbols};
 
 /// What the index is prepared to say about a name, with no language server
 /// running.
@@ -63,8 +63,11 @@ pub enum WhyNot {
 /// resolution a question needs was worked out when each file was last read, so
 /// asking is a few indexed lookups and not a pass over every file. A pass per
 /// question is the appetite this store exists to remove.
-pub fn what_a_name_means(store: &Symbols, name: &str) -> Result<WhatItMeans> {
-    what_a_symbol_means(store, None, name)
+///
+/// `language` is that of the file asking. A name another language declares is
+/// another name, however it is spelled.
+pub fn what_a_name_means(store: &Symbols, language: &str, name: &str) -> Result<WhatItMeans> {
+    what_a_symbol_means(store, language, None, name)
 }
 
 /// What the index says about one symbol: the name, and the file that declares
@@ -76,30 +79,31 @@ pub fn what_a_name_means(store: &Symbols, name: &str) -> Result<WhatItMeans> {
 /// because "which of the two" has no answer.
 pub fn what_a_symbol_means(
     store: &Symbols,
+    language: &str,
     declared_in: Option<&str>,
     name: &str,
 ) -> Result<WhatItMeans> {
-    let declared = store.declarations_named(name)?;
-    if declared == 0 {
+    let declared = store.how_declared(language, name)?;
+    if declared == HowDeclared::Nowhere {
         return Ok(WhatItMeans::AskTheServer(WhyNot::NothingIsIndexed));
     }
-    if store.is_a_member_name(name)? {
+    if store.is_a_member_name(language, name)? {
         return Ok(WhatItMeans::AskTheServer(WhyNot::AMemberOfAType));
     }
-    if declared > 1 {
+    if declared == HowDeclared::Several {
         let Some(declared_in) = declared_in else {
             return Ok(WhatItMeans::AskTheServer(WhyNot::DeclaredMoreThanOnce));
         };
-        return what_one_of_several_means(store, declared_in, name);
+        return what_one_of_several_means(store, language, declared_in, name);
     }
 
     // A name that is also somebody's local is ambiguous only where that local
     // is in scope. Declining it everywhere -- which is what a store of bare
     // names forces -- is what costs the index two names in three, and the rows
     // are held precisely so that this can be a filter instead of a refusal.
-    let bound = store.locals_named(name)?;
+    let bound = store.locals_named(language, name)?;
     let mut places: Vec<Where> = store
-        .occurrences_named(name)?
+        .occurrences_named(language, name)?
         .into_iter()
         .filter(|(path, occurrence)| {
             !bound.iter().any(|(bound_in, local)| {
@@ -121,7 +125,7 @@ pub fn what_a_symbol_means(
     // added from what each file was recorded as importing. A rename that
     // changed every use and left the `use` line spelling the old name does not
     // compile.
-    for (path, import) in store.imports_named(name)? {
+    for (path, import) in store.imports_named(language, name)? {
         places.push(Where {
             path,
             row: import.row,
@@ -146,10 +150,11 @@ pub fn what_a_symbol_means(
 /// resolved to when its file was last read.
 fn what_one_of_several_means(
     store: &Symbols,
+    language: &str,
     declared_in: &str,
     name: &str,
 ) -> Result<WhatItMeans> {
-    let occurrences = store.occurrences_named(name)?;
+    let occurrences = store.occurrences_named(language, name)?;
     // One occurrence nothing resolved is enough to withhold the whole answer.
     // The alternative -- answer with what was resolved -- was measured: 75 of
     // 110 shared names answered with an empty list, and per-symbol recall came
@@ -166,11 +171,11 @@ fn what_one_of_several_means(
     // compiler resolves it. Until that is recorded beside the import, a name
     // imported anywhere is declined rather than renamed halfway -- the `use`
     // line left spelling the old name is a build failure, not a cosmetic miss.
-    if !store.imports_named(name)?.is_empty() {
+    if !store.imports_named(language, name)?.is_empty() {
         return Ok(WhatItMeans::AskTheServer(WhyNot::NotEverythingIsExplained));
     }
 
-    let bound = store.locals_named(name)?;
+    let bound = store.locals_named(language, name)?;
     let mut places: Vec<Where> = occurrences
         .into_iter()
         .filter(|(_, occurrence)| occurrence.resolves_to.as_deref() == Some(declared_in))
@@ -200,7 +205,7 @@ fn what_one_of_several_means(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::definitions::Definition;
+    use crate::definitions::{Announced, Definition, Standing};
     use crate::symbols::{FileFacts, Local, Occurrence};
 
     fn definition(path: &str, name: &str, line: u32) -> Definition {
@@ -210,6 +215,9 @@ mod tests {
             kind: "function_item".to_string(),
             line,
             language: "rust".to_string(),
+            standing: Standing::Defines,
+            owner: None,
+            signature: Default::default(),
         }
     }
 
@@ -242,7 +250,7 @@ mod tests {
     #[test]
     fn a_name_declared_once_is_answered_about() {
         let store = a_store_with_one_declaration();
-        let answer = what_a_name_means(&store, "thing").expect("an answer");
+        let answer = what_a_name_means(&store, "rust", "thing").expect("an answer");
         assert_eq!(
             answer,
             WhatItMeans::TheseAre(vec![
@@ -267,7 +275,7 @@ mod tests {
             .record("src/second.rs", &[definition("src/second.rs", "thing", 8)])
             .expect("a second declaration");
         assert_eq!(
-            what_a_name_means(&store, "thing").expect("an answer"),
+            what_a_name_means(&store, "rust", "thing").expect("an answer"),
             WhatItMeans::AskTheServer(WhyNot::DeclaredMoreThanOnce)
         );
     }
@@ -295,7 +303,7 @@ mod tests {
             )
             .expect("recording a local beside the occurrences");
         assert_eq!(
-            what_a_name_means(&store, "thing").expect("an answer"),
+            what_a_name_means(&store, "rust", "thing").expect("an answer"),
             WhatItMeans::TheseAre(vec![Where {
                 path: "src/other.rs".to_string(),
                 row: 9,
@@ -318,12 +326,13 @@ mod tests {
                         means: "crate::lib::thing".to_string(),
                         row: 2,
                         column: 16,
+                        binds: true,
                     }],
                     ..Default::default()
                 },
             )
             .expect("recording an import");
-        let answer = what_a_name_means(&store, "thing").expect("an answer");
+        let answer = what_a_name_means(&store, "rust", "thing").expect("an answer");
         let WhatItMeans::TheseAre(places) = answer else {
             panic!("a name declared once is answered about");
         };
@@ -358,7 +367,7 @@ mod tests {
             )
             .expect("recording a local over everything");
         assert_eq!(
-            what_a_name_means(&store, "thing").expect("an answer"),
+            what_a_name_means(&store, "rust", "thing").expect("an answer"),
             WhatItMeans::TheseAre(Vec::new())
         );
     }
@@ -373,7 +382,7 @@ mod tests {
             .record_members("src/lib.rs", &["thing".to_string()])
             .expect("marking");
         assert_eq!(
-            what_a_name_means(&store, "thing").expect("an answer"),
+            what_a_name_means(&store, "rust", "thing").expect("an answer"),
             WhatItMeans::AskTheServer(WhyNot::AMemberOfAType)
         );
     }
@@ -413,7 +422,7 @@ mod tests {
             .expect("recording occurrences");
 
         assert_eq!(
-            what_a_symbol_means(&store, Some("src/first.rs"), "thing").expect("an answer"),
+            what_a_symbol_means(&store, "rust", Some("src/first.rs"), "thing").expect("an answer"),
             WhatItMeans::TheseAre(vec![Where {
                 path: "src/uses.rs".to_string(),
                 row: 5,
@@ -433,7 +442,7 @@ mod tests {
             .record("src/second.rs", &[definition("src/second.rs", "thing", 3)])
             .expect("the second declaration");
         assert_eq!(
-            what_a_name_means(&store, "thing").expect("an answer"),
+            what_a_name_means(&store, "rust", "thing").expect("an answer"),
             WhatItMeans::AskTheServer(WhyNot::DeclaredMoreThanOnce)
         );
     }
@@ -466,16 +475,85 @@ mod tests {
             )
             .expect("recording occurrences");
         assert_eq!(
-            what_a_symbol_means(&store, Some("src/first.rs"), "thing").expect("an answer"),
+            what_a_symbol_means(&store, "rust", Some("src/first.rs"), "thing").expect("an answer"),
             WhatItMeans::AskTheServer(WhyNot::NotEverythingIsExplained)
         );
+    }
+
+    #[test]
+    fn an_announcement_beside_the_declaration_does_not_make_two_of_them() {
+        let store = a_store_with_one_declaration();
+        store
+            .record(
+                "src/second.rs",
+                &[Definition {
+                    standing: Standing::Attaches,
+                    ..definition("src/second.rs", "thing", 8)
+                }],
+            )
+            .expect("something attached to it");
+        assert!(matches!(
+            what_a_name_means(&store, "rust", "thing").expect("an answer"),
+            WhatItMeans::TheseAre(_)
+        ));
+
+        store
+            .record(
+                "src/third.rs",
+                &[Definition {
+                    standing: Standing::Announces(Announced::Type),
+                    ..definition("src/third.rs", "thing", 8)
+                }],
+            )
+            .expect("a type of the same name, announced");
+        assert_eq!(
+            what_a_name_means(&store, "rust", "thing").expect("an answer"),
+            WhatItMeans::AskTheServer(WhyNot::DeclaredMoreThanOnce),
+            "a function is not what a type was announced as"
+        );
+    }
+
+    // Two languages in one project are two sets of names: a member, a local or
+    // a second declaration in one of them says nothing about the other.
+    #[test]
+    fn what_another_language_says_of_a_name_changes_nothing() {
+        let store = a_store_with_one_declaration();
+        store
+            .record(
+                "web/thing.go",
+                &[Definition {
+                    language: "go".to_string(),
+                    ..definition("web/thing.go", "thing", 8)
+                }],
+            )
+            .expect("another language's declaration");
+        store
+            .record_facts(
+                "web/thing.go",
+                &FileFacts {
+                    language: Some("go".to_string()),
+                    occurrences: vec![occurrence("thing", 30)],
+                    members: vec!["thing".to_string()],
+                    ..Default::default()
+                },
+            )
+            .expect("and its uses");
+        let answer = what_a_name_means(&store, "rust", "thing").expect("an answer");
+        let WhatItMeans::TheseAre(places) = answer else {
+            panic!("declared once in Rust, found {answer:?}");
+        };
+        assert!(
+            places.iter().all(|place| place.path == "src/other.rs"),
+            "{places:?}"
+        );
+        assert_eq!(places.len(), 2);
     }
 
     #[test]
     fn a_name_the_store_never_heard_of_is_left_to_the_server() {
         let store = a_store_with_one_declaration();
         assert_eq!(
-            what_a_name_means(&store, "nothing_like_this").expect("an answer"),
+            what_a_name_means(&store, "rust", "nothing_like_this").expect("an answer"),
             WhatItMeans::AskTheServer(WhyNot::NothingIsIndexed)
         );
     }

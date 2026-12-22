@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -8,10 +9,15 @@ use rayon::prelude::*;
 use sqlez::connection::Connection;
 use sqlez::statement::Statement;
 
-use crate::definitions::{self, Definition};
+use crate::definitions::{self, Announced, Definition, Signature, Standing, Takes};
 use crate::languages::{self, Readable};
 use crate::measure;
+use crate::per_language;
+use crate::said::{Said, What};
+use crate::targets;
 use crate::walk;
+use crate::written_types::{Base, last_of};
+use util::ResultExt as _;
 
 /// How many files one round of the build pass parses before its symbols are
 /// written and dropped.
@@ -29,8 +35,14 @@ const A_ROUND: usize = 256;
 /// of them would spend the whole space the plan allows on the paths alone, and a
 /// second index over the file column would spend a fifth of it.
 pub struct Symbols {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
+
+/// How far the write-ahead log beside a store is let grow before the space is
+/// given back. A build rewrites every row in one transaction, and without a
+/// bound the log keeps the size of the largest one for as long as the store is
+/// open.
+const LOG_KEPT_ON_DISK: u32 = 16 * 1024 * 1024;
 
 /// What one build pass did.
 #[derive(Debug, Clone, Default)]
@@ -57,6 +69,10 @@ pub struct Built {
 /// work per keystroke, which is the appetite this whole store exists to avoid.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileFacts {
+    /// The language the file was read as, which every question asked by name is
+    /// narrowed by. `None` where whoever recorded the file did not say; such a
+    /// file is left out of nothing.
+    pub language: Option<String>,
     pub occurrences: Vec<Occurrence>,
     pub locals: Vec<Local>,
     /// Row ranges the language's build switches off, zero-based and inclusive
@@ -73,6 +89,12 @@ pub struct FileFacts {
     /// occurrences were replaced while its members were not is a file the index
     /// answers about wrongly -- it would offer a member's name as a plain one.
     pub members: Vec<String>,
+    /// What the types this file declares are built on: the traits its `impl`
+    /// blocks are of, base classes, interfaces, embedded structs.
+    pub bases: Vec<Base>,
+    /// What the file says it is a part of and what it uses, where the language
+    /// says so in lines of its own.
+    pub said: Vec<Said>,
 }
 
 /// One place a name is written, and what the index resolved it to.
@@ -127,18 +149,188 @@ pub struct Import {
     pub means: String,
     pub row: u32,
     pub column: u32,
+    /// Whether the name stands for that path throughout the file. Not so for
+    /// `thing` in `use a::thing as other`, which is only written there, nor for
+    /// a `use` inside one function, nor for a name two `use` lines spell
+    /// differently -- each is a place a rename has to change and none says what
+    /// the bare name means elsewhere in the file.
+    pub binds: bool,
+}
+
+/// How the project declares a name, once what only announces a declaration or
+/// attaches to one is told from the declaration itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HowDeclared {
+    Nowhere,
+    /// The one place it is declared: its body where the project holds one, and
+    /// otherwise the one line that announces it.
+    Once(Definition),
+    /// More than one thing has this name, and the name alone cannot say which.
+    Several,
+}
+
+/// Every announcement of one name that says the same thing, counted.
+struct Announcements {
+    what: Announced,
+    owner: Option<String>,
+    times: usize,
+    files: usize,
+}
+
+impl Announcements {
+    /// Whether all of these announce `definition` and nothing else.
+    ///
+    /// C and C++ overload by parameters, which nothing here compares, so a file
+    /// announcing one function twice may be announcing two. The same prototype
+    /// in several files is only the ordinary way to share it.
+    fn are_of(&self, definition: &Definition) -> bool {
+        if self.owner != definition.owner {
+            return false;
+        }
+        let is_a_function = definition.kind == "function_definition";
+        match self.what {
+            Announced::Type => {
+                per_language::declares_a_type(&definition.language, &definition.kind)
+            }
+            Announced::Function => is_a_function && self.times == self.files,
+            Announced::Method => is_a_function && self.times == 1,
+            // What is no function is not overloaded.
+            Announced::Value => {
+                matches!(definition.kind.as_str(), "init_declarator" | "identifier")
+            }
+        }
+    }
+}
+
+const DEFINES: i64 = 0;
+const ANNOUNCES: [Announced; 4] = [
+    Announced::Type,
+    Announced::Function,
+    Announced::Method,
+    Announced::Value,
+];
+const FIRST_ANNOUNCED: i64 = 1;
+const LAST_ANNOUNCED: i64 = ANNOUNCES.len() as i64;
+const ATTACHES: i64 = LAST_ANNOUNCED + 1;
+
+fn number_of(standing: Standing) -> i64 {
+    match standing {
+        Standing::Defines => DEFINES,
+        Standing::Announces(what) => ANNOUNCES
+            .iter()
+            .position(|one| *one == what)
+            .map_or(DEFINES, |at| at as i64 + FIRST_ANNOUNCED),
+        Standing::Attaches => ATTACHES,
+    }
+}
+
+fn standing_of(number: i64) -> Standing {
+    if number == ATTACHES {
+        return Standing::Attaches;
+    }
+    usize::try_from(number - FIRST_ANNOUNCED)
+        .ok()
+        .and_then(|at| ANNOUNCES.get(at))
+        .map_or(Standing::Defines, |what| Standing::Announces(*what))
+}
+
+const WITHOUT_AN_END: i64 = 0xffff;
+
+/// Both bounds in one number, and never zero, which is how sqlite reads a null.
+fn number_of_what_it_takes(takes: Takes) -> i64 {
+    let most = takes.most.map_or(WITHOUT_AN_END, i64::from);
+    ((i64::from(takes.least) << 16) | most) + 1
+}
+
+fn what_it_takes_of(number: i64) -> Option<Takes> {
+    let bounds = number.checked_sub(1).filter(|bounds| *bounds >= 0)?;
+    let most = bounds & 0xffff;
+    Some(Takes {
+        least: u16::try_from(bounds >> 16).ok()?,
+        most: match most {
+            WITHOUT_AN_END => None,
+            most => Some(u16::try_from(most).ok()?),
+        },
+    })
+}
+
+/// What [`read_definition`] reads, in the order it reads it.
+const EVERY_DEFINITION: &str = "SELECT files.path, symbols.name, kinds.name, symbols.line,
+            languages.name, symbols.standing, owners.name, given.name, of_a_go_method.name,
+            symbols.takes
+     FROM symbols
+     JOIN files ON files.id = symbols.file
+     JOIN kinds ON kinds.id = symbols.kind
+     JOIN languages ON languages.id = symbols.language
+     LEFT JOIN type_names AS owners ON owners.id = symbols.owner
+     LEFT JOIN type_names AS given ON given.id = symbols.gives
+     LEFT JOIN type_names AS of_a_go_method ON of_a_go_method.id = symbols.of_a_go_method";
+
+/// The same without the signatures, which a search never shows: it is read again
+/// on every save, and for every declaration of the project.
+const EVERY_DEFINITION_TO_SEARCH: &str = "SELECT files.path, symbols.name, kinds.name,
+            symbols.line, languages.name, symbols.standing, owners.name, NULL, NULL, NULL
+     FROM symbols
+     JOIN files ON files.id = symbols.file
+     JOIN kinds ON kinds.id = symbols.kind
+     JOIN languages ON languages.id = symbols.language
+     LEFT JOIN type_names AS owners ON owners.id = symbols.owner";
+
+/// The languages [`per_language::family_of`] names, for [`bind_family`] to fill.
+const THE_FAMILY: &str = "(SELECT id FROM languages WHERE name IN (?, ?, ?))";
+const _: () = assert!(per_language::MOST_IN_A_FAMILY == 3);
+
+fn bind_family(statement: &Statement, first_place: i32, language: &str) -> Result<()> {
+    for (place, name) in (first_place..).zip(per_language::family_of(language)) {
+        statement.bind_text(place, name)?;
+    }
+    Ok(())
+}
+
+/// Leaves out what is written in files of another family.
+fn written_in_the_family() -> String {
+    format!("(files.language IS NULL OR files.language IN {THE_FAMILY})")
 }
 
 /// Which arrangement of tables this version reads. Raised whenever a column
 /// changes meaning or leaves, so a store written before the change is rebuilt
 /// from the files rather than read as though it agreed.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 7;
 
 impl Symbols {
     /// Opens the symbols kept at `path`, creating them if there are none.
     pub fn open(path: &Path) -> Result<Self> {
         let uri = path.to_str().context("the store's own path is not text")?;
-        Self::of(Connection::open_file(uri))
+        let connection = Connection::open_file(uri);
+        // What lets [`Symbols::open_for_reading`] answer while this one writes.
+        // A disk that cannot hold such a log still holds a store that works; it
+        // is only that a reader then waits for the writer.
+        for pragma in [
+            "PRAGMA journal_mode = WAL".to_string(),
+            format!("PRAGMA journal_size_limit = {LOG_KEPT_ON_DISK}"),
+        ] {
+            run(&connection, &pragma)
+                .context("letting the store be read while it is written")
+                .log_err();
+        }
+        Self::of(connection)
+    }
+
+    /// Opens a store another [`Symbols`] writes, to be asked questions of while
+    /// it does. A question is answered from the last pass that finished: a pass
+    /// is one transaction, and until it is committed nothing of it is seen here.
+    ///
+    /// The store has to have been opened by its writer first, which is what
+    /// makes its tables.
+    pub fn open_for_reading(path: &Path) -> Result<Self> {
+        let uri = path.to_str().context("the store's own path is not text")?;
+        let connection = Connection::open_file(uri);
+        anyhow::ensure!(
+            connection.persistent(),
+            "the store could not be opened a second time for reading"
+        );
+        run(&connection, "PRAGMA query_only = ON").context("opening the store for reading")?;
+        Ok(Self { connection })
     }
 
     /// Symbols that live only as long as the process, for tests.
@@ -164,13 +356,22 @@ impl Symbols {
         for statement in [
             "CREATE TABLE IF NOT EXISTS files (
                  id INTEGER PRIMARY KEY,
-                 path TEXT NOT NULL UNIQUE
+                 path TEXT NOT NULL UNIQUE,
+                 language INTEGER
              ) STRICT;",
             "CREATE TABLE IF NOT EXISTS kinds (
                  id INTEGER PRIMARY KEY,
                  name TEXT NOT NULL UNIQUE
              ) STRICT;",
             "CREATE TABLE IF NOT EXISTS languages (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE
+             ) STRICT;",
+            // The names types are written by, wherever a declaration writes
+            // one: as the type a member is of, as what a field or a function
+            // gives, as a base. The whole signatures of Go methods are held
+            // here too, being written over and over just the same.
+            "CREATE TABLE IF NOT EXISTS type_names (
                  id INTEGER PRIMARY KEY,
                  name TEXT NOT NULL UNIQUE
              ) STRICT;",
@@ -190,6 +391,11 @@ impl Symbols {
                  kind INTEGER NOT NULL,
                  language INTEGER NOT NULL,
                  line INTEGER NOT NULL,
+                 standing INTEGER NOT NULL,
+                 owner INTEGER,
+                 gives INTEGER,
+                 of_a_go_method INTEGER,
+                 takes INTEGER,
                  PRIMARY KEY (file, place)
              ) STRICT, WITHOUT ROWID;",
             // What a file's reference query recognised, and what each
@@ -261,7 +467,39 @@ impl Symbols {
                  means TEXT NOT NULL,
                  row INTEGER NOT NULL,
                  column INTEGER NOT NULL,
+                 binds INTEGER NOT NULL,
                  PRIMARY KEY (file, place)
+             ) STRICT, WITHOUT ROWID;",
+            // Which type is built on which, as the declaration says it. `base`
+            // is the last name alone, which is what the types built on one are
+            // asked for by, and `written` is all of it.
+            "CREATE TABLE IF NOT EXISTS bases (
+                 file INTEGER NOT NULL,
+                 place INTEGER NOT NULL,
+                 type INTEGER NOT NULL,
+                 base INTEGER NOT NULL,
+                 written INTEGER NOT NULL,
+                 line INTEGER NOT NULL,
+                 last_line INTEGER NOT NULL,
+                 PRIMARY KEY (file, place)
+             ) STRICT, WITHOUT ROWID;",
+            // What a file says of its package and of what it uses. Apart from
+            // `imports`, which only holds Rust, and where every row is a place
+            // a rename has to change.
+            "CREATE TABLE IF NOT EXISTS said (
+                 file INTEGER NOT NULL,
+                 place INTEGER NOT NULL,
+                 what INTEGER NOT NULL,
+                 name TEXT NOT NULL,
+                 means TEXT NOT NULL,
+                 PRIMARY KEY (file, place)
+             ) STRICT, WITHOUT ROWID;",
+            // What the files of a dependency looked like when they were read,
+            // under whatever name their reader gave them. Empty for a project,
+            // whose files are watched.
+            "CREATE TABLE IF NOT EXISTS fingerprints (
+                 name TEXT PRIMARY KEY,
+                 fingerprint TEXT NOT NULL
              ) STRICT, WITHOUT ROWID;",
         ] {
             run(&self.connection, statement).context("preparing the symbol tables")?;
@@ -275,11 +513,17 @@ impl Symbols {
         // answered while the reader is still moving the cursor and one that
         // arrives after.
         for statement in [
-            "CREATE INDEX IF NOT EXISTS symbols_by_name ON symbols (name)",
+            "CREATE INDEX IF NOT EXISTS symbols_by_name ON symbols (name, standing)",
             "CREATE INDEX IF NOT EXISTS occurrences_by_name ON occurrences (name)",
             "CREATE INDEX IF NOT EXISTS locals_by_name ON locals (name)",
             "CREATE INDEX IF NOT EXISTS members_by_name ON members (name)",
             "CREATE INDEX IF NOT EXISTS imports_by_name ON imports (name)",
+            "CREATE INDEX IF NOT EXISTS symbols_by_owner ON symbols (owner)
+             WHERE owner IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS bases_by_type ON bases (type)",
+            "CREATE INDEX IF NOT EXISTS bases_by_base ON bases (base)",
+            "CREATE INDEX IF NOT EXISTS placement_by_unit ON placement (unit)",
+            "CREATE INDEX IF NOT EXISTS said_by_means ON said (means)",
         ] {
             run(&self.connection, statement).context("indexing what is asked for by name")?;
         }
@@ -312,17 +556,24 @@ impl Symbols {
         // too, and dropping tables it does not have yet costs nothing --
         // migration runs before they are made.
         //
-        // Only the tables resolution added. The symbol tables a version-zero
-        // store already has are compatible by construction: nothing has
-        // changed a column of theirs, and throwing them away would mean
-        // reading every file again to learn what the store already knew.
+        // Every table, because they refer to one another by number: a file's
+        // rows kept while the numbers they point at are handed out afresh would
+        // be read as some other file's.
         for statement in [
+            "DROP TABLE IF EXISTS symbols",
+            "DROP TABLE IF EXISTS files",
+            "DROP TABLE IF EXISTS kinds",
+            "DROP TABLE IF EXISTS languages",
             "DROP TABLE IF EXISTS occurrences",
             "DROP TABLE IF EXISTS locals",
             "DROP TABLE IF EXISTS gated",
             "DROP TABLE IF EXISTS placement",
             "DROP TABLE IF EXISTS imports",
             "DROP TABLE IF EXISTS members",
+            "DROP TABLE IF EXISTS bases",
+            "DROP TABLE IF EXISTS said",
+            "DROP TABLE IF EXISTS type_names",
+            "DROP TABLE IF EXISTS fingerprints",
         ] {
             run(&self.connection, statement).context("clearing what an older store held")?;
         }
@@ -341,6 +592,63 @@ impl Symbols {
         Ok(held.unwrap_or_default() as u32)
     }
 
+    pub(crate) fn fingerprint_of(&self, name: &str) -> Result<Option<String>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT fingerprint FROM fingerprints WHERE name = ?",
+        )?;
+        statement.bind_text(1, name)?;
+        statement.maybe(|row| Ok(row.column_text(0)?.to_string()))
+    }
+
+    pub(crate) fn record_fingerprint(&self, name: &str, fingerprint: &str) -> Result<()> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "INSERT INTO fingerprints (name, fingerprint) VALUES (?, ?)
+             ON CONFLICT (name) DO UPDATE SET fingerprint = excluded.fingerprint",
+        )?;
+        statement.bind_text(1, name)?;
+        statement.bind_text(2, fingerprint)?;
+        statement.exec()
+    }
+
+    /// The store as though these files alone declared anything in it. It can no
+    /// longer be written through.
+    pub(crate) fn narrowed_to<'a>(
+        self,
+        paths: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Self> {
+        run(
+            &self.connection,
+            "CREATE TEMP TABLE within (file INTEGER PRIMARY KEY)",
+        )
+        .context("narrowing the store to some of its files")?;
+        {
+            let mut within = Statement::prepare(
+                &self.connection,
+                "INSERT OR IGNORE INTO within SELECT id FROM files WHERE path = ?",
+            )?;
+            for path in paths {
+                within.reset();
+                within.bind_text(1, path)?;
+                within.exec()?;
+            }
+        }
+        // sqlite looks among what a connection holds for itself first, so every
+        // question asked of the table is asked of the view named after it.
+        for table in ["symbols", "bases"] {
+            run(
+                &self.connection,
+                &format!(
+                    "CREATE TEMP VIEW {table} AS SELECT * FROM main.{table}
+                     WHERE file IN (SELECT file FROM within)"
+                ),
+            )
+            .context("narrowing the store to some of its files")?;
+        }
+        Ok(self)
+    }
+
     /// Replaces everything recorded for one file.
     ///
     /// An empty list is not the same as never having read the file: it records
@@ -350,31 +658,6 @@ impl Symbols {
         self.in_one_transaction(|store| {
             let mut writing = Writing::on(&store.connection)?;
             writing.replace(path, found)
-        })
-    }
-
-    /// Replaces everything recorded for each of these files, in one transaction.
-    ///
-    /// The whole point of taking a list: three hundred files written one at a
-    /// time is three hundred transactions, and a branch switch has two seconds
-    /// to finish. Files that are gone are named separately from files that were
-    /// read, because the two are different things -- one has no symbols, the
-    /// other is no longer part of the project.
-    /// Returns how many of `gone` the store actually held, so a caller counting
-    /// what it dropped does not have to read the whole table to find out.
-    pub fn record_all(&self, read: &[(String, Vec<Definition>)], gone: &[String]) -> Result<usize> {
-        self.in_one_transaction(|store| {
-            let mut writing = Writing::on(&store.connection)?;
-            for (path, found) in read {
-                writing.replace(path, found)?;
-            }
-            let mut forgotten = 0;
-            for path in gone {
-                if writing.forget(path)? {
-                    forgotten += 1;
-                }
-            }
-            Ok(forgotten)
         })
     }
 
@@ -409,16 +692,10 @@ impl Symbols {
         statement.map(|row| Ok(row.column_text(0)?.to_string()))
     }
 
-    /// Everything the store holds, which is what a search is built from.
+    /// Everything the store holds, which is what a search is built from. What a
+    /// declaration gives is left out.
     pub fn everything(&self) -> Result<Vec<Definition>> {
-        let mut statement = Statement::prepare(
-            &self.connection,
-            "SELECT files.path, symbols.name, kinds.name, symbols.line, languages.name
-             FROM symbols
-             JOIN files ON files.id = symbols.file
-             JOIN kinds ON kinds.id = symbols.kind
-             JOIN languages ON languages.id = symbols.language",
-        )?;
+        let mut statement = Statement::prepare(&self.connection, EVERY_DEFINITION_TO_SEARCH)?;
         statement.map(read_definition)
     }
 
@@ -426,72 +703,69 @@ impl Symbols {
     pub fn in_file(&self, path: &str) -> Result<Vec<Definition>> {
         let mut statement = Statement::prepare(
             &self.connection,
-            "SELECT files.path, symbols.name, kinds.name, symbols.line, languages.name
-             FROM symbols
-             JOIN files ON files.id = symbols.file
-             JOIN kinds ON kinds.id = symbols.kind
-             JOIN languages ON languages.id = symbols.language
-             WHERE files.path = ?
-             ORDER BY symbols.place",
+            format!("{EVERY_DEFINITION} WHERE files.path = ? ORDER BY symbols.place"),
         )?;
         statement.bind_text(1, path)?;
         statement.map(read_definition)
     }
 
-    /// Says what each of a file's occurrences resolves to, in the order the
-    /// occurrences were recorded.
-    ///
-    /// Written in a pass of its own because what an occurrence resolves to
-    /// needs the whole project: which module every file belongs to is not
-    /// knowable while the files are still being read one at a time.
-    pub fn record_resolutions(&self, path: &str, targets: &[Option<String>]) -> Result<()> {
-        self.in_one_transaction(|store| {
-            let mut files = Dictionary::on(&store.connection, "files", "path")?;
-            let file = files.of(path)?;
-            let mut write = Statement::prepare(
-                &store.connection,
-                "UPDATE occurrences SET resolves_to = ? WHERE file = ? AND place = ?",
-            )?;
-            for (place, target) in targets.iter().enumerate() {
-                let target = match target {
-                    Some(target) => Some(files.of(target)?),
-                    None => None,
-                };
-                write.reset();
-                match target {
-                    Some(target) => write.bind_int64(1, target)?,
-                    None => write.bind_null(1)?,
-                }
-                write.bind_int64(2, file)?;
-                write.bind_int64(3, place as i64)?;
-                write.exec()?;
-            }
-            Ok(())
-        })
+    /// What one file itself declares under one name, and not what only speaks of
+    /// it.
+    pub(crate) fn defined_in_file(&self, path: &str, name: &str) -> Result<Vec<Definition>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "{EVERY_DEFINITION}
+                 WHERE symbols.file = (SELECT id FROM files WHERE path = ?)
+                   AND symbols.name = ? AND symbols.standing = ?
+                 ORDER BY symbols.place"
+            ),
+        )?;
+        statement.bind_text(1, path)?;
+        statement.bind_text(2, name)?;
+        statement.bind_int64(3, DEFINES)?;
+        statement.map(read_definition)
     }
 
     /// Where a file sits in the language's arrangement of code, as a module
     /// tree worked it out.
     pub fn record_placement(&self, path: &str, placement: Option<&Placement>) -> Result<()> {
         self.in_one_transaction(|store| {
-            let mut files = Dictionary::on(&store.connection, "files", "path")?;
-            let file = files.of(path)?;
-            let mut clear =
-                Statement::prepare(&store.connection, "DELETE FROM placement WHERE file = ?")?;
-            clear.bind_int64(1, file)?;
-            clear.exec()?;
-            if let Some(placement) = placement {
-                let mut write = Statement::prepare(
-                    &store.connection,
-                    "INSERT INTO placement (file, unit, path) VALUES (?, ?, ?)",
-                )?;
-                write.bind_int64(1, file)?;
-                write.bind_text(2, &placement.unit)?;
-                write.bind_text(3, &placement.path)?;
-                write.exec()?;
-            }
-            Ok(())
+            let mut writing = FactWriting::on(&store.connection)?;
+            writing.replace_placement(path, placement)
         })
+    }
+
+    /// Where every file the module tree reaches sits.
+    pub(crate) fn placements(&self) -> Result<Vec<(String, Placement)>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT files.path, placement.unit, placement.path
+             FROM placement
+             JOIN files ON files.id = placement.file",
+        )?;
+        statement.map(|row| {
+            Ok((
+                row.column_text(0)?.to_string(),
+                Placement {
+                    unit: row.column_text(1)?.to_string(),
+                    path: row.column_text(2)?.to_string(),
+                },
+            ))
+        })
+    }
+
+    /// The language a file was read as, or `None` for one never read.
+    pub fn language_of(&self, path: &str) -> Result<Option<String>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT languages.name
+             FROM files
+             JOIN languages ON languages.id = files.language
+             WHERE files.path = ?",
+        )?;
+        statement.bind_text(1, path)?;
+        statement.maybe(|row| Ok(row.column_text(0)?.to_string()))
     }
 
     /// Marks which of a file's definitions are members of a type. Replaces what
@@ -513,8 +787,7 @@ impl Symbols {
     pub fn record_facts(&self, path: &str, facts: &FileFacts) -> Result<()> {
         self.in_one_transaction(|store| {
             let mut writing = FactWriting::on(&store.connection)?;
-            writing.replace(path, facts)?;
-            writing.replace_members(path, &facts.members)
+            writing.replace(path, facts)
         })
     }
 
@@ -634,7 +907,7 @@ impl Symbols {
     pub fn imports_in(&self, path: &str) -> Result<Vec<Import>> {
         let mut statement = Statement::prepare(
             &self.connection,
-            "SELECT imports.name, imports.means, imports.row, imports.column
+            "SELECT imports.name, imports.means, imports.row, imports.column, imports.binds
              FROM imports
              JOIN files ON files.id = imports.file
              WHERE files.path = ?
@@ -647,50 +920,359 @@ impl Symbols {
                 means: row.column_text(1)?.to_string(),
                 row: row.column_int64(2)? as u32,
                 column: row.column_int64(3)? as u32,
+                binds: row.column_int64(4)? == 1,
             })
         })
     }
 
-    /// How many definitions in the project carry this name.
+    /// How a file of `language` finds this name declared.
     ///
     /// The first question any resolution asks: a name declared once means one
     /// thing, and a name declared twice means the index has to say which -- or
     /// say nothing.
-    pub fn declarations_named(&self, name: &str) -> Result<usize> {
-        let mut statement = Statement::prepare(
-            &self.connection,
-            "SELECT COUNT(*) FROM symbols WHERE name = ?",
-        )?;
-        statement.bind_text(1, name)?;
-        let counted = statement.maybe(|row| row.column_int64(0))?;
-        Ok(counted.unwrap_or_default() as usize)
+    pub fn how_declared(&self, language: &str, name: &str) -> Result<HowDeclared> {
+        let mut defining = self.declared_as(language, name, DEFINES..=DEFINES, 2)?;
+        if let Some(only) = defining.pop() {
+            let nothing_else = defining.is_empty()
+                && self
+                    .announcements_of(language, name)?
+                    .iter()
+                    .all(|announced| announced.are_of(&only));
+            return Ok(match nothing_else {
+                true => HowDeclared::Once(only),
+                false => HowDeclared::Several,
+            });
+        }
+        // What declares it in full is outside the project, or was written by a
+        // macro. The one line that speaks of it is then the nearest there is.
+        for standings in [FIRST_ANNOUNCED..=LAST_ANNOUNCED, ATTACHES..=ATTACHES] {
+            let mut found = self.declared_as(language, name, standings, 2)?;
+            if let Some(only) = found.pop() {
+                return Ok(match found.is_empty() {
+                    true => HowDeclared::Once(only),
+                    false => HowDeclared::Several,
+                });
+            }
+        }
+        Ok(HowDeclared::Nowhere)
     }
 
-    /// Whether the project declares this name as a member of a type anywhere.
-    pub fn is_a_member_name(&self, name: &str) -> Result<bool> {
-        let mut statement = Statement::prepare(
-            &self.connection,
-            "SELECT COUNT(*) FROM members WHERE name = ?",
-        )?;
-        statement.bind_text(1, name)?;
-        let counted = statement.maybe(|row| row.column_int64(0))?;
-        Ok(counted.unwrap_or_default() as usize > 0)
+    /// Every declaration [`Self::how_declared`] tells apart under this name, at
+    /// most `most` of them: the bodies and whatever announces something no body
+    /// here answers for, or what is left where the project holds no body.
+    pub fn every_declaration(
+        &self,
+        language: &str,
+        name: &str,
+        most: usize,
+    ) -> Result<Vec<Definition>> {
+        let mut found = self.declared_as(language, name, DEFINES..=DEFINES, most)?;
+        let owners: HashSet<Option<String>> = found.iter().map(|one| one.owner.clone()).collect();
+        found.extend(
+            self.declared_as(language, name, FIRST_ANNOUNCED..=LAST_ANNOUNCED, most)?
+                .into_iter()
+                .filter(|announced| !owners.contains(&announced.owner)),
+        );
+        if found.is_empty() {
+            found = self.declared_as(language, name, ATTACHES..=ATTACHES, most)?;
+        }
+        found.truncate(most);
+        Ok(found)
     }
 
-    /// Every place this name is written, across the project, with the file it
-    /// is written in.
-    pub fn occurrences_named(&self, name: &str) -> Result<Vec<(String, Occurrence)>> {
+    /// The declarations of a name that have one of these standings, at most
+    /// `most` of them. Two are as many as it takes to know there is not one.
+    fn declared_as(
+        &self,
+        language: &str,
+        name: &str,
+        standings: RangeInclusive<i64>,
+        most: usize,
+    ) -> Result<Vec<Definition>> {
         let mut statement = Statement::prepare(
             &self.connection,
-            "SELECT files.path, occurrences.name, occurrences.row, occurrences.column,
-                    resolved.path, occurrences.resolves_to IS NULL
-             FROM occurrences
-             JOIN files ON files.id = occurrences.file
-             LEFT JOIN files AS resolved ON resolved.id = occurrences.resolves_to
-             WHERE occurrences.name = ?
-             ORDER BY files.path, occurrences.place",
+            format!(
+                "{EVERY_DEFINITION}
+                 WHERE symbols.name = ? AND symbols.standing BETWEEN ? AND ?
+                   AND symbols.language IN {THE_FAMILY}
+                 LIMIT ?"
+            ),
         )?;
         statement.bind_text(1, name)?;
+        statement.bind_int64(2, *standings.start())?;
+        statement.bind_int64(3, *standings.end())?;
+        bind_family(&statement, 4, language)?;
+        statement.bind_int64(4 + per_language::MOST_IN_A_FAMILY as i32, most as i64)?;
+        statement.map(read_definition)
+    }
+
+    fn announcements_of(&self, language: &str, name: &str) -> Result<Vec<Announcements>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "SELECT symbols.standing, owners.name, COUNT(*), COUNT(DISTINCT symbols.file)
+                 FROM symbols
+                 LEFT JOIN type_names AS owners ON owners.id = symbols.owner
+                 WHERE symbols.name = ? AND symbols.standing BETWEEN ? AND ?
+                   AND symbols.language IN {THE_FAMILY}
+                 GROUP BY symbols.standing, symbols.owner"
+            ),
+        )?;
+        statement.bind_text(1, name)?;
+        statement.bind_int64(2, FIRST_ANNOUNCED)?;
+        statement.bind_int64(3, LAST_ANNOUNCED)?;
+        bind_family(&statement, 4, language)?;
+        let counted = statement.map(|row| {
+            let Standing::Announces(what) = standing_of(row.column_int64(0)?) else {
+                return Ok(None);
+            };
+            Ok(Some(Announcements {
+                what,
+                owner: read_type_name(row, 1)?,
+                times: row.column_int64(2)? as usize,
+                files: row.column_int64(3)? as usize,
+            }))
+        })?;
+        Ok(counted.into_iter().flatten().collect())
+    }
+
+    /// The declarations that define a type of this name, at most `most` of them.
+    pub(crate) fn types_named(
+        &self,
+        language: &str,
+        name: &str,
+        most: usize,
+    ) -> Result<Vec<Definition>> {
+        let mut found = self.declared_as(language, name, DEFINES..=DEFINES, most)?;
+        found.retain(|one| per_language::declares_a_type(&one.language, &one.kind));
+        Ok(found)
+    }
+
+    /// What files of `language` declare as a member of a type of this name --
+    /// of any type of it, where there are several -- and only what is called
+    /// `name` where one is given.
+    pub(crate) fn members_of(
+        &self,
+        language: &str,
+        owner: &str,
+        name: Option<&str>,
+        most: usize,
+    ) -> Result<Vec<Definition>> {
+        // The unary plus keeps sqlite from walking every declaration called
+        // `new` to find the one a type has.
+        let narrowed = match name {
+            Some(_) => "AND +symbols.name = ?",
+            None => "",
+        };
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "{EVERY_DEFINITION}
+                 WHERE symbols.owner = (SELECT id FROM type_names WHERE name = ?)
+                   AND +symbols.language IN {THE_FAMILY} {narrowed}
+                 LIMIT ?"
+            ),
+        )?;
+        statement.bind_text(1, owner)?;
+        bind_family(&statement, 2, language)?;
+        let mut next = 2 + per_language::MOST_IN_A_FAMILY as i32;
+        if let Some(name) = name {
+            statement.bind_text(next, name)?;
+            next += 1;
+        }
+        statement.bind_int64(next, most as i64)?;
+        statement.map(read_definition)
+    }
+
+    /// What the types of this name say they are built on, with the file each
+    /// says it in.
+    pub(crate) fn bases_of(&self, language: &str, name: &str) -> Result<Vec<(String, Base)>> {
+        self.bases_where("type", language, name)
+    }
+
+    /// The types that say they are built on something of this name, whatever it
+    /// is qualified by.
+    pub(crate) fn built_on(&self, language: &str, name: &str) -> Result<Vec<(String, Base)>> {
+        self.bases_where("base", language, name)
+    }
+
+    fn bases_where(&self, column: &str, language: &str, name: &str) -> Result<Vec<(String, Base)>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "SELECT files.path, types.name, written.name, bases.line, bases.last_line
+                 FROM bases
+                 JOIN files ON files.id = bases.file
+                 JOIN type_names AS types ON types.id = bases.type
+                 JOIN type_names AS written ON written.id = bases.written
+                 WHERE bases.{column} = (SELECT id FROM type_names WHERE name = ?) AND {}
+                 ORDER BY files.path, bases.place",
+                written_in_the_family()
+            ),
+        )?;
+        statement.bind_text(1, name)?;
+        bind_family(&statement, 2, language)?;
+        statement.map(|row| {
+            Ok((
+                row.column_text(0)?.to_string(),
+                Base {
+                    of: row.column_text(1)?.to_string(),
+                    written: row.column_text(2)?.to_string(),
+                    line: row.column_int64(3)? as u32,
+                    last_line: row.column_int64(4)? as u32,
+                },
+            ))
+        })
+    }
+
+    /// What a file says of its package and of what it uses, in the order it says
+    /// it.
+    pub(crate) fn said_by(&self, path: &str) -> Result<Vec<Said>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT said.what, said.name, said.means
+             FROM said
+             JOIN files ON files.id = said.file
+             WHERE files.path = ?
+             ORDER BY said.place",
+        )?;
+        statement.bind_text(1, path)?;
+        let read = statement.map(read_said)?;
+        Ok(read.into_iter().flatten().collect())
+    }
+
+    /// Whether some file of the project says it is of this package.
+    pub(crate) fn holds_the_package(&self, package: &str) -> Result<bool> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "SELECT 1 FROM said WHERE what = {} AND means = ? LIMIT 1",
+                What::Package.number()
+            ),
+        )?;
+        statement.bind_text(1, package)?;
+        Ok(statement.maybe(|row| row.column_int64(0))?.is_some())
+    }
+
+    /// Every file of `language` and of those that share its names.
+    pub(crate) fn files_of_the_family(&self, language: &str) -> Result<Vec<String>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!("SELECT path FROM files WHERE language IN {THE_FAMILY}"),
+        )?;
+        bind_family(&statement, 1, language)?;
+        statement.map(|row| Ok(row.column_text(0)?.to_string()))
+    }
+
+    /// Every `#include` of the project, with the file it is written in.
+    pub(crate) fn every_include(&self) -> Result<Vec<(String, Said)>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT said.what, said.name, said.means, files.path
+             FROM said
+             JOIN files ON files.id = said.file
+             WHERE said.what IN (?, ?)
+             ORDER BY said.file, said.place",
+        )?;
+        statement.bind_int64(1, What::IncludesFromHere.number())?;
+        statement.bind_int64(2, What::Includes.number())?;
+        let read = statement.map(|row| {
+            let path = row.column_text(3)?.to_string();
+            Ok(read_said(row)?.map(|said| (path, said)))
+        })?;
+        Ok(read.into_iter().flatten().collect())
+    }
+
+    /// The files that are the module `path` of a crate.
+    pub(crate) fn files_placed_at(&self, unit: &str, path: &str) -> Result<Vec<String>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT files.path
+             FROM placement
+             JOIN files ON files.id = placement.file
+             WHERE placement.unit = ? AND placement.path = ?",
+        )?;
+        statement.bind_text(1, unit)?;
+        statement.bind_text(2, path)?;
+        statement.map(|row| Ok(row.column_text(0)?.to_string()))
+    }
+
+    /// Every declaration of a name, bodies and announcements alike, at most
+    /// `most` of them.
+    pub(crate) fn declared_or_announced(
+        &self,
+        language: &str,
+        name: &str,
+        most: usize,
+    ) -> Result<Vec<Definition>> {
+        self.declared_as(language, name, DEFINES..=LAST_ANNOUNCED, most)
+    }
+
+    /// Whether some file of the project sits in this crate.
+    pub(crate) fn holds_the_unit(&self, unit: &str) -> Result<bool> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT 1 FROM placement WHERE unit = ? LIMIT 1",
+        )?;
+        statement.bind_text(1, unit)?;
+        Ok(statement.maybe(|row| row.column_int64(0))?.is_some())
+    }
+
+    /// Whether some Rust file says `mod name`, which is what makes a file of
+    /// that name a part of the project.
+    pub(crate) fn declares_a_module(&self, name: &str) -> Result<bool> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT 1
+             FROM symbols
+             JOIN kinds ON kinds.id = symbols.kind
+             WHERE symbols.name = ? AND kinds.name = 'mod_item'
+             LIMIT 1",
+        )?;
+        statement.bind_text(1, name)?;
+        Ok(statement.maybe(|row| row.column_int64(0))?.is_some())
+    }
+
+    /// Whether a file of `language` may meet this name as a member of a type.
+    pub fn is_a_member_name(&self, language: &str, name: &str) -> Result<bool> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "SELECT 1
+                 FROM members
+                 JOIN files ON files.id = members.file
+                 WHERE members.name = ? AND {}
+                 LIMIT 1",
+                written_in_the_family()
+            ),
+        )?;
+        statement.bind_text(1, name)?;
+        bind_family(&statement, 2, language)?;
+        Ok(statement.maybe(|row| row.column_int64(0))?.is_some())
+    }
+
+    /// Every place this name is written, across the files of `language` and of
+    /// those that share its names, with the file it is written in.
+    pub fn occurrences_named(
+        &self,
+        language: &str,
+        name: &str,
+    ) -> Result<Vec<(String, Occurrence)>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "SELECT files.path, occurrences.name, occurrences.row, occurrences.column,
+                        resolved.path, occurrences.resolves_to IS NULL
+                 FROM occurrences
+                 JOIN files ON files.id = occurrences.file
+                 LEFT JOIN files AS resolved ON resolved.id = occurrences.resolves_to
+                 WHERE occurrences.name = ? AND {}
+                 ORDER BY files.path, occurrences.place",
+                written_in_the_family()
+            ),
+        )?;
+        statement.bind_text(1, name)?;
+        bind_family(&statement, 2, language)?;
         statement.map(|row| {
             Ok((
                 row.column_text(0)?.to_string(),
@@ -708,18 +1290,41 @@ impl Symbols {
         })
     }
 
-    /// Every file that brings this name in, and where the line that does it is
-    /// written.
-    pub fn imports_named(&self, name: &str) -> Result<Vec<(String, Import)>> {
+    /// The files of `language` a name is written in, with the place each
+    /// occurrence of it is kept at.
+    pub(crate) fn places_named(&self, language: &str, name: &str) -> Result<Vec<(String, i64)>> {
         let mut statement = Statement::prepare(
             &self.connection,
-            "SELECT files.path, imports.name, imports.means, imports.row, imports.column
-             FROM imports
-             JOIN files ON files.id = imports.file
-             WHERE imports.name = ?
-             ORDER BY files.path, imports.place",
+            format!(
+                "SELECT files.path, occurrences.place
+                 FROM occurrences
+                 JOIN files ON files.id = occurrences.file
+                 WHERE occurrences.name = ? AND {}",
+                written_in_the_family()
+            ),
         )?;
         statement.bind_text(1, name)?;
+        bind_family(&statement, 2, language)?;
+        statement.map(|row| Ok((row.column_text(0)?.to_string(), row.column_int64(1)?)))
+    }
+
+    /// Every file that brings this name in, and where the line that does it is
+    /// written.
+    pub fn imports_named(&self, language: &str, name: &str) -> Result<Vec<(String, Import)>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "SELECT files.path, imports.name, imports.means, imports.row, imports.column,
+                        imports.binds
+                 FROM imports
+                 JOIN files ON files.id = imports.file
+                 WHERE imports.name = ? AND {}
+                 ORDER BY files.path, imports.place",
+                written_in_the_family()
+            ),
+        )?;
+        statement.bind_text(1, name)?;
+        bind_family(&statement, 2, language)?;
         statement.map(|row| {
             Ok((
                 row.column_text(0)?.to_string(),
@@ -728,6 +1333,7 @@ impl Symbols {
                     means: row.column_text(2)?.to_string(),
                     row: row.column_int64(3)? as u32,
                     column: row.column_int64(4)? as u32,
+                    binds: row.column_int64(5)? == 1,
                 },
             ))
         })
@@ -735,16 +1341,20 @@ impl Symbols {
 
     /// Every place this name is bound locally, with the file and the rows it is
     /// bound across.
-    pub fn locals_named(&self, name: &str) -> Result<Vec<(String, Local)>> {
+    pub fn locals_named(&self, language: &str, name: &str) -> Result<Vec<(String, Local)>> {
         let mut statement = Statement::prepare(
             &self.connection,
-            "SELECT files.path, locals.name, locals.from_row, locals.to_row
-             FROM locals
-             JOIN files ON files.id = locals.file
-             WHERE locals.name = ?
-             ORDER BY files.path, locals.place",
+            format!(
+                "SELECT files.path, locals.name, locals.from_row, locals.to_row
+                 FROM locals
+                 JOIN files ON files.id = locals.file
+                 WHERE locals.name = ? AND {}
+                 ORDER BY files.path, locals.place",
+                written_in_the_family()
+            ),
         )?;
         statement.bind_text(1, name)?;
+        bind_family(&statement, 2, language)?;
         statement.map(|row| {
             Ok((
                 row.column_text(0)?.to_string(),
@@ -760,7 +1370,10 @@ impl Symbols {
     /// Gives back the room that deleted rows left behind, so the size on disk is
     /// the size of what is held rather than of what has ever been held.
     pub fn compact(&self) -> Result<()> {
-        run(&self.connection, "VACUUM").context("compacting")
+        run(&self.connection, "VACUUM").context("compacting")?;
+        // The compacted store is written to the log first, and the file keeps
+        // its old size until the log is folded into it.
+        run(&self.connection, "PRAGMA wal_checkpoint(TRUNCATE)").context("compacting")
     }
 
     /// How much room the store takes.
@@ -771,11 +1384,22 @@ impl Symbols {
     /// Runs `work` with the store's tables locked, committing what it did or
     /// undoing all of it. A half-written store is worse than an unwritten one,
     /// because the next pass would believe it.
-    fn in_one_transaction<R>(&self, work: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
+    pub(crate) fn in_one_transaction<R>(&self, work: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
         run(&self.connection, "BEGIN IMMEDIATE").context("beginning to write")?;
+        self.finishing(work)
+    }
+
+    /// Runs `questions` against the store as one pass left it, however many of
+    /// them there are and whatever a writer commits meanwhile.
+    pub fn in_one_reading<R>(&self, questions: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
+        run(&self.connection, "BEGIN DEFERRED").context("beginning to read")?;
+        self.finishing(questions)
+    }
+
+    fn finishing<R>(&self, work: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
         match work(self) {
             Ok(done) => {
-                run(&self.connection, "COMMIT").context("finishing the write")?;
+                run(&self.connection, "COMMIT").context("finishing with the store")?;
                 Ok(done)
             }
             Err(trouble) => {
@@ -783,7 +1407,7 @@ impl Symbols {
                 // leaves the store locked, and whoever comes next has to know
                 // why.
                 if let Err(and_then) = run(&self.connection, "ROLLBACK") {
-                    log::error!("could not undo a failed write to the symbol store: {and_then}");
+                    log::error!("could not undo failed work on the symbol store: {and_then}");
                 }
                 Err(trouble)
             }
@@ -804,35 +1428,93 @@ fn read_definition(row: &mut Statement) -> Result<Definition> {
         kind: row.column_text(2)?.to_string(),
         line: row.column_int64(3)? as u32,
         language: row.column_text(4)?.to_string(),
+        standing: standing_of(row.column_int64(5)?),
+        owner: read_type_name(row, 6)?,
+        signature: Signature {
+            gives: read_type_name(row, 7)?,
+            of_a_go_method: read_type_name(row, 8)?,
+            takes: what_it_takes_of(row.column_int64(9)?),
+        },
     })
 }
 
+/// Reads `what`, `name` and `means`, the first three columns.
+fn read_said(row: &mut Statement) -> Result<Option<Said>> {
+    let Some(what) = What::numbered(row.column_int64(0)?) else {
+        return Ok(None);
+    };
+    Ok(Some(Said {
+        what,
+        name: row.column_text(1)?.to_string(),
+        means: row.column_text(2)?.to_string(),
+    }))
+}
+
+/// sqlite hands a null text column back as an empty string, and no type has an
+/// empty name.
+fn read_type_name(row: &mut Statement, column: i32) -> Result<Option<String>> {
+    let name = row.column_text(column)?;
+    Ok((!name.is_empty()).then(|| name.to_string()))
+}
+
+/// Every table that holds rows of a file, by the file's number.
+const TABLES_KEPT_PER_FILE: [&str; 9] = [
+    "symbols",
+    "occurrences",
+    "locals",
+    "gated",
+    "placement",
+    "members",
+    "imports",
+    "bases",
+    "said",
+];
+
 /// The prepared statements one write needs, so nothing is looked up twice.
-struct Writing<'a> {
+pub(crate) struct Writing<'a> {
     files: Dictionary<'a>,
     kinds: Dictionary<'a>,
     languages: Dictionary<'a>,
+    type_names: Dictionary<'a>,
     clear: Statement<'a>,
     write: Statement<'a>,
+    unresolve: Statement<'a>,
+    clear_everything: Vec<Statement<'a>>,
 }
 
 impl<'a> Writing<'a> {
-    fn on(connection: &'a Connection) -> Result<Self> {
+    pub(crate) fn on(connection: &'a Connection) -> Result<Self> {
         Ok(Self {
             files: Dictionary::on(connection, "files", "path")?,
             kinds: Dictionary::on(connection, "kinds", "name")?,
             languages: Dictionary::on(connection, "languages", "name")?,
+            type_names: Dictionary::on(connection, "type_names", "name")?,
             clear: Statement::prepare(connection, "DELETE FROM symbols WHERE file = ?")?,
             write: Statement::prepare(
                 connection,
-                "INSERT INTO symbols (file, place, name, kind, language, line)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO symbols
+                     (file, place, name, kind, language, line, standing, owner, gives,
+                      of_a_go_method, takes)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )?,
+            // Only what a file declares can have been resolved to it, so its
+            // own names are all there is to look under.
+            unresolve: Statement::prepare(
+                connection,
+                "UPDATE occurrences SET resolves_to = NULL
+                 WHERE name IN (SELECT name FROM symbols WHERE file = ?1) AND resolves_to = ?1",
+            )?,
+            clear_everything: TABLES_KEPT_PER_FILE
+                .iter()
+                .map(|table| {
+                    Statement::prepare(connection, format!("DELETE FROM {table} WHERE file = ?"))
+                })
+                .collect::<Result<_>>()?,
         })
     }
 
     /// Replaces one file's symbols with these.
-    fn replace(&mut self, path: &str, found: &[Definition]) -> Result<()> {
+    pub(crate) fn replace(&mut self, path: &str, found: &[Definition]) -> Result<()> {
         let file = self.files.of(path)?;
         self.clear.reset();
         self.clear.bind_int64(1, file)?;
@@ -847,19 +1529,43 @@ impl<'a> Writing<'a> {
             self.write.bind_int64(4, kind)?;
             self.write.bind_int64(5, language)?;
             self.write.bind_int64(6, one.line as i64)?;
+            self.write.bind_int64(7, number_of(one.standing))?;
+            for (column, written) in [
+                (8, &one.owner),
+                (9, &one.signature.gives),
+                (10, &one.signature.of_a_go_method),
+            ] {
+                match written {
+                    Some(name) => {
+                        let number = self.type_names.of(name)?;
+                        self.write.bind_int64(column, number)?;
+                    }
+                    None => self.write.bind_null(column)?,
+                }
+            }
+            match one.signature.takes {
+                Some(takes) => self.write.bind_int64(11, number_of_what_it_takes(takes))?,
+                None => self.write.bind_null(11)?,
+            }
             self.write.exec()?;
         }
         Ok(())
     }
 
-    /// Drops a file and its symbols, and says whether it was there at all.
-    fn forget(&mut self, path: &str) -> Result<bool> {
+    /// Drops a file and everything held about it, and says whether it was there
+    /// at all.
+    ///
+    /// Nothing may be left under the file's number: the number is handed out
+    /// again, and the next file to get it would inherit what was left.
+    pub(crate) fn forget(&mut self, path: &str) -> Result<bool> {
         let Some(file) = self.files.known(path)? else {
             return Ok(false);
         };
-        self.clear.reset();
-        self.clear.bind_int64(1, file)?;
-        self.clear.exec()?;
+        for clearing in std::iter::once(&mut self.unresolve).chain(&mut self.clear_everything) {
+            clearing.reset();
+            clearing.bind_int64(1, file)?;
+            clearing.exec()?;
+        }
         self.files.forget(file)?;
         Ok(true)
     }
@@ -868,8 +1574,11 @@ impl<'a> Writing<'a> {
 /// Writes what one file's names resolve to, in one place so the five tables are
 /// always replaced together: a file whose occurrences were replaced but whose
 /// locals were not is a file the index would answer about wrongly.
-struct FactWriting<'a> {
+pub(crate) struct FactWriting<'a> {
     files: Dictionary<'a>,
+    languages: Dictionary<'a>,
+    type_names: Dictionary<'a>,
+    write_language: Statement<'a>,
     clear_occurrences: Statement<'a>,
     clear_locals: Statement<'a>,
     clear_gated: Statement<'a>,
@@ -882,12 +1591,22 @@ struct FactWriting<'a> {
     write_import: Statement<'a>,
     clear_members: Statement<'a>,
     write_member: Statement<'a>,
+    clear_bases: Statement<'a>,
+    write_base: Statement<'a>,
+    clear_said: Statement<'a>,
+    write_said: Statement<'a>,
 }
 
 impl<'a> FactWriting<'a> {
-    fn on(connection: &'a Connection) -> Result<Self> {
+    pub(crate) fn on(connection: &'a Connection) -> Result<Self> {
         Ok(Self {
             files: Dictionary::on(connection, "files", "path")?,
+            languages: Dictionary::on(connection, "languages", "name")?,
+            type_names: Dictionary::on(connection, "type_names", "name")?,
+            write_language: Statement::prepare(
+                connection,
+                "UPDATE files SET language = ? WHERE id = ?",
+            )?,
             clear_occurrences: Statement::prepare(
                 connection,
                 "DELETE FROM occurrences WHERE file = ?",
@@ -918,13 +1637,24 @@ impl<'a> FactWriting<'a> {
             )?,
             write_import: Statement::prepare(
                 connection,
-                "INSERT INTO imports (file, place, name, means, row, column)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO imports (file, place, name, means, row, column, binds)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )?,
             clear_members: Statement::prepare(connection, "DELETE FROM members WHERE file = ?")?,
             write_member: Statement::prepare(
                 connection,
                 "INSERT INTO members (file, place, name) VALUES (?, ?, ?)",
+            )?,
+            clear_bases: Statement::prepare(connection, "DELETE FROM bases WHERE file = ?")?,
+            write_base: Statement::prepare(
+                connection,
+                "INSERT INTO bases (file, place, type, base, written, line, last_line)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )?,
+            clear_said: Statement::prepare(connection, "DELETE FROM said WHERE file = ?")?,
+            write_said: Statement::prepare(
+                connection,
+                "INSERT INTO said (file, place, what, name, means) VALUES (?, ?, ?, ?, ?)",
             )?,
         })
     }
@@ -944,14 +1674,43 @@ impl<'a> FactWriting<'a> {
         Ok(())
     }
 
-    fn replace(&mut self, path: &str, facts: &FileFacts) -> Result<()> {
+    pub(crate) fn replace_placement(
+        &mut self,
+        path: &str,
+        placement: Option<&Placement>,
+    ) -> Result<()> {
         let file = self.files.of(path)?;
+        self.clear_placement.reset();
+        self.clear_placement.bind_int64(1, file)?;
+        self.clear_placement.exec()?;
+        if let Some(placement) = placement {
+            self.write_placement.reset();
+            self.write_placement.bind_int64(1, file)?;
+            self.write_placement.bind_text(2, &placement.unit)?;
+            self.write_placement.bind_text(3, &placement.path)?;
+            self.write_placement.exec()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace(&mut self, path: &str, facts: &FileFacts) -> Result<()> {
+        let file = self.files.of(path)?;
+        if let Some(language) = &facts.language {
+            let language = self.languages.of(language)?;
+            self.write_language.reset();
+            self.write_language.bind_int64(1, language)?;
+            self.write_language.bind_int64(2, file)?;
+            self.write_language.exec()?;
+        }
+        self.replace_members(path, &facts.members)?;
+        self.replace_placement(path, facts.placement.as_ref())?;
         for clearing in [
             &mut self.clear_occurrences,
             &mut self.clear_locals,
             &mut self.clear_gated,
-            &mut self.clear_placement,
             &mut self.clear_imports,
+            &mut self.clear_bases,
+            &mut self.clear_said,
         ] {
             clearing.reset();
             clearing.bind_int64(1, file)?;
@@ -997,14 +1756,6 @@ impl<'a> FactWriting<'a> {
             self.write_gated.exec()?;
         }
 
-        if let Some(placement) = &facts.placement {
-            self.write_placement.reset();
-            self.write_placement.bind_int64(1, file)?;
-            self.write_placement.bind_text(2, &placement.unit)?;
-            self.write_placement.bind_text(3, &placement.path)?;
-            self.write_placement.exec()?;
-        }
-
         for (place, one) in facts.imports.iter().enumerate() {
             self.write_import.reset();
             self.write_import.bind_int64(1, file)?;
@@ -1013,9 +1764,69 @@ impl<'a> FactWriting<'a> {
             self.write_import.bind_text(4, &one.means)?;
             self.write_import.bind_int64(5, one.row as i64)?;
             self.write_import.bind_int64(6, one.column as i64)?;
+            self.write_import.bind_int64(7, i64::from(one.binds))?;
             self.write_import.exec()?;
         }
+
+        for (place, one) in facts.bases.iter().enumerate() {
+            let built = self.type_names.of(&one.of)?;
+            let base = self.type_names.of(last_of(&one.written))?;
+            let written = self.type_names.of(&one.written)?;
+            self.write_base.reset();
+            self.write_base.bind_int64(1, file)?;
+            self.write_base.bind_int64(2, place as i64)?;
+            self.write_base.bind_int64(3, built)?;
+            self.write_base.bind_int64(4, base)?;
+            self.write_base.bind_int64(5, written)?;
+            self.write_base.bind_int64(6, i64::from(one.line))?;
+            self.write_base.bind_int64(7, i64::from(one.last_line))?;
+            self.write_base.exec()?;
+        }
+
+        for (place, one) in facts.said.iter().enumerate() {
+            self.write_said.reset();
+            self.write_said.bind_int64(1, file)?;
+            self.write_said.bind_int64(2, place as i64)?;
+            self.write_said.bind_int64(3, one.what.number())?;
+            self.write_said.bind_text(4, &one.name)?;
+            self.write_said.bind_text(5, &one.means)?;
+            self.write_said.exec()?;
+        }
         Ok(())
+    }
+}
+
+/// Writes which file each occurrence was resolved to.
+pub(crate) struct TargetWriting<'a> {
+    files: Dictionary<'a>,
+    write: Statement<'a>,
+}
+
+impl<'a> TargetWriting<'a> {
+    pub(crate) fn on(connection: &'a Connection) -> Result<Self> {
+        Ok(Self {
+            files: Dictionary::on(connection, "files", "path")?,
+            write: Statement::prepare(
+                connection,
+                "UPDATE occurrences SET resolves_to = ? WHERE file = ? AND place = ?",
+            )?,
+        })
+    }
+
+    pub(crate) fn set(&mut self, path: &str, place: i64, target: Option<&str>) -> Result<()> {
+        let file = self.files.of(path)?;
+        let target = match target {
+            Some(target) => Some(self.files.of(target)?),
+            None => None,
+        };
+        self.write.reset();
+        match target {
+            Some(target) => self.write.bind_int64(1, target)?,
+            None => self.write.bind_null(1)?,
+        }
+        self.write.bind_int64(2, file)?;
+        self.write.bind_int64(3, place)?;
+        self.write.exec()
     }
 }
 
@@ -1124,11 +1935,12 @@ pub fn build(root: &Path, cores: usize, into: &Symbols) -> Result<Built> {
         cores,
         ..Built::default()
     };
-    // What every file declares, with positions, kept for the pass that follows:
-    // which module a declaration is in is not knowable while the files are
-    // still being read one at a time, and reading them again to find out would
+    // What every Rust file declares, kept for the pass that follows: which
+    // module a declaration is in is not knowable while the files are still
+    // being read one at a time, and reading them again to find out would
     // double the most expensive part of the build.
-    let mut declared: Vec<(String, Vec<crate::references::Declared>)> = Vec::new();
+    let mut declared: Vec<(String, Vec<Definition>)> = Vec::new();
+    let mut still_there: HashSet<String> = HashSet::with_capacity(readings.len());
     into.in_one_transaction(|store| {
         let mut writing = Writing::on(&store.connection)?;
         let mut facts = FactWriting::on(&store.connection)?;
@@ -1143,131 +1955,63 @@ pub fn build(root: &Path, cores: usize, into: &Symbols) -> Result<Built> {
             built.reading += reading_started.elapsed();
 
             let writing_started = Instant::now();
-            for one in &read {
-                writing.replace(&one.path, &one.found)?;
-                if let Some(resolution) = &one.resolution {
-                    facts.replace(
-                        &one.path,
-                        &FileFacts {
-                            occurrences: resolution
-                                .occurrences
-                                .iter()
-                                .map(|found| Occurrence {
-                                    name: found.name.clone(),
-                                    row: found.row,
-                                    column: found.column,
-                                    // What each occurrence resolves to is not
-                                    // worked out yet: that is imports and the
-                                    // module tree, and until they are here an
-                                    // unresolved occurrence must stay
-                                    // unresolved rather than be filed as
-                                    // resolved to nothing.
-                                    resolves_to: None,
-                                })
-                                .collect(),
-                            locals: resolution.locals.clone(),
-                            imports: resolution.imports.clone(),
-                            gated: resolution.gated.clone(),
-                            members: resolution.members.clone(),
-                            ..Default::default()
-                        },
-                    )?;
-                    facts.replace_members(&one.path, &resolution.members)?;
-
-                    declared.push((one.path.clone(), resolution.declares.clone()));
-                }
+            for one in read {
                 built.files += 1;
                 built.symbols += one.found.len();
                 built.bytes += one.bytes;
+                still_there.insert(one.path.clone());
+                writing.replace(&one.path, &one.found)?;
+                facts.replace(&one.path, &one.facts)?;
+                if one.is_rust() {
+                    declared.push((one.path, one.found));
+                }
             }
             built.writing += writing_started.elapsed();
         }
+
+        // What an earlier session recorded and this walk did not meet: a file
+        // deleted, moved or newly ignored while nothing was watching.
+        for path in store.file_paths()? {
+            if !still_there.contains(&path) {
+                writing.forget(&path)?;
+            }
+        }
+
+        // Inside the same transaction, so that whoever reads the store while
+        // this runs never meets files whose occurrences point nowhere yet.
+        if let Some(rust) = readable
+            .iter()
+            .find(|language| language.name == targets::ARRANGED_BY_MODULES)
+        {
+            targets::resolve_the_whole_project(root, rust, store, &declared)?;
+        }
         Ok(())
     })?;
-
-    // Now that every file has been read, what each name in it refers to can be
-    // worked out -- and only now. Kept out of the transaction above because
-    // each of these writes opens its own, and a transaction inside a
-    // transaction is not one.
-    resolve_what_was_read(root, &readable, into, &declared)?;
 
     built.took = started.elapsed();
     built.the_most_memory = measure::the_most_memory_so_far();
     Ok(built)
 }
 
-/// Works out what each occurrence refers to, once the whole project has been
-/// read, and records it beside the occurrence.
-///
-/// Measured on this fork: of 350 names declined for being declared more than
-/// once, 264 have their declarations in different crates -- which this tells
-/// apart without any type inference. The other 86 stay declined.
-fn resolve_what_was_read(
-    root: &Path,
-    readable: &[Readable],
-    into: &Symbols,
-    declared: &[(String, Vec<crate::references::Declared>)],
-) -> Result<()> {
-    let Some(rust) = readable.iter().find(|language| language.name == "rust") else {
-        return Ok(());
-    };
-    let flattened: Vec<(&str, &str, u32, u32)> = declared
-        .iter()
-        .flat_map(|(path, declares)| {
-            declares
-                .iter()
-                .map(move |one| (path.as_str(), one.name.as_str(), one.row, one.column))
-        })
-        .collect();
-    let tree = match crate::modules::read_with(root, rust, flattened.into_iter()) {
-        Ok(tree) => tree,
-        Err(trouble) => {
-            // Without a tree every name declared more than once is declined,
-            // which is where this index started -- worse, not broken. Said out
-            // loud, because a silent one would read as the index simply
-            // knowing less than it does.
-            log::warn!(
-                "the module tree could not be read, so shared names stay declined: {trouble:#}"
-            );
-            return Ok(());
-        }
-    };
-
-    for (path, _) in declared {
-        let occurrences = into.occurrences_in(path)?;
-        if !occurrences.is_empty() {
-            let targets: Vec<Option<String>> = occurrences
-                .iter()
-                .map(|occurrence| {
-                    tree.what_a_name_means(path, &occurrence.name)
-                        .map(|declared| declared.path.clone())
-                })
-                .collect();
-            into.record_resolutions(path, &targets)?;
-        }
-        let placement = tree.placed(path).map(|placed| Placement {
-            unit: placed.crate_name.clone(),
-            path: placed.module_path.clone(),
-        });
-        into.record_placement(path, placement.as_ref())?;
-    }
-    Ok(())
+/// One file, read.
+pub(crate) struct Read {
+    pub(crate) path: String,
+    bytes: u64,
+    pub(crate) found: Vec<Definition>,
+    /// Without where the file sits and what its names resolve to: neither is
+    /// known from one file.
+    pub(crate) facts: FileFacts,
 }
 
-/// One file, read.
-struct Read {
-    path: String,
-    bytes: u64,
-    found: Vec<Definition>,
-    /// `None` for a language with no references query written for it, which is
-    /// a different thing from a file whose names resolve to nothing.
-    resolution: Option<crate::references::FileResolution>,
+impl Read {
+    pub(crate) fn is_rust(&self) -> bool {
+        self.facts.language.as_deref() == Some(targets::ARRANGED_BY_MODULES)
+    }
 }
 
 /// Reads one file and finds its definitions. `None` for a file that cannot be
 /// read or parsed at all: one file fewer, not a reason to abandon the pass.
-fn read_one(root: &Path, path: &Path, language: &Readable) -> Option<Read> {
-    let bytes = std::fs::metadata(path).ok()?.len();
+pub(crate) fn read_one(root: &Path, path: &Path, language: &Readable) -> Option<Read> {
     let contents = std::fs::read(path).ok()?;
     let named = path.strip_prefix(root).ok()?;
     let named = named.to_string_lossy().replace('\\', "/");
@@ -1280,12 +2024,32 @@ fn read_one(root: &Path, path: &Path, language: &Readable) -> Option<Read> {
     // and one the cost gate will say whether to take.
     let resolution = crate::references::resolution_in_file(&named, &contents)
         .ok()
-        .flatten();
+        .flatten()
+        .unwrap_or_default();
     Some(Read {
         path: named,
-        bytes,
+        bytes: contents.len() as u64,
         found,
-        resolution,
+        facts: FileFacts {
+            language: Some(language.name.clone()),
+            occurrences: resolution
+                .occurrences
+                .into_iter()
+                .map(|found| Occurrence {
+                    name: found.name,
+                    row: found.row,
+                    column: found.column,
+                    resolves_to: None,
+                })
+                .collect(),
+            locals: resolution.locals,
+            gated: resolution.gated,
+            placement: None,
+            imports: resolution.imports,
+            members: resolution.members,
+            bases: resolution.bases,
+            said: resolution.said,
+        },
     })
 }
 
@@ -1299,6 +2063,7 @@ pub struct Catalogue {
     paths: Vec<Box<str>>,
     kinds: Vec<Box<str>>,
     languages: Vec<Box<str>>,
+    owners: Vec<Box<str>>,
     entries: Vec<Entry>,
 }
 
@@ -1309,6 +2074,8 @@ struct Entry {
     kind: u32,
     language: u32,
     line: u32,
+    standing: Standing,
+    owner: Option<u32>,
 }
 
 impl Catalogue {
@@ -1317,6 +2084,7 @@ impl Catalogue {
         let mut paths = Interned::default();
         let mut kinds = Interned::default();
         let mut languages = Interned::default();
+        let mut owners = Interned::default();
         let mut entries = Vec::new();
         for one in symbols {
             entries.push(Entry {
@@ -1326,12 +2094,15 @@ impl Catalogue {
                 kind: kinds.of(one.kind),
                 language: languages.of(one.language),
                 line: one.line,
+                standing: one.standing,
+                owner: one.owner.map(|owner| owners.of(owner)),
             });
         }
         Self {
             paths: paths.held,
             kinds: kinds.held,
             languages: languages.held,
+            owners: owners.held,
             entries,
         }
     }
@@ -1366,6 +2137,33 @@ impl Catalogue {
     /// `new` itself to `renewSubscription` because the latter was recorded
     /// first.
     pub fn candidates(&self, query: &str, most: usize) -> Vec<Definition> {
+        self.candidates_among(query, most, |_| true)
+    }
+
+    /// The same, for a name about to be written in a file of `language`: only
+    /// what such a file can name, and only declarations -- an `impl` block is
+    /// something to go to and not something to type.
+    pub fn names_to_write(&self, language: &str, query: &str, most: usize) -> Vec<Definition> {
+        let can_be_named: Vec<bool> = self
+            .languages
+            .iter()
+            .map(|held| per_language::share_names(language, held))
+            .collect();
+        self.candidates_among(query, most, |entry| {
+            entry.standing != Standing::Attaches
+                && can_be_named
+                    .get(entry.language as usize)
+                    .copied()
+                    .unwrap_or_default()
+        })
+    }
+
+    fn candidates_among(
+        &self,
+        query: &str,
+        most: usize,
+        wanted_at_all: impl Fn(&Entry) -> bool,
+    ) -> Vec<Definition> {
         if most == 0 {
             return Vec::new();
         }
@@ -1376,6 +2174,7 @@ impl Catalogue {
             return self
                 .entries
                 .iter()
+                .filter(|entry| wanted_at_all(entry))
                 .take(most)
                 .map(|entry| self.definition(entry))
                 .collect();
@@ -1386,6 +2185,7 @@ impl Catalogue {
             .entries
             .iter()
             .filter(|entry| entry.letters.is_superset(letters))
+            .filter(|entry| wanted_at_all(entry))
             .filter(|entry| holds_in_order(&entry.name, &wanted))
             .collect();
         util::truncate_to_bottom_n_sorted_by(&mut matched, most, &|one, other| {
@@ -1439,6 +2239,9 @@ impl Catalogue {
             kind: held(&self.kinds, entry.kind),
             line: entry.line,
             language: held(&self.languages, entry.language),
+            standing: entry.standing,
+            owner: entry.owner.map(|owner| held(&self.owners, owner)),
+            signature: Signature::default(),
         }
     }
 }
@@ -1493,6 +2296,9 @@ mod tests {
             kind: kind.to_string(),
             line: 1,
             language: "go".to_string(),
+            standing: Default::default(),
+            owner: None,
+            signature: Default::default(),
         }
     }
 
@@ -1553,6 +2359,7 @@ mod tests {
 
     fn facts() -> FileFacts {
         FileFacts {
+            language: Some("rust".to_string()),
             occurrences: vec![
                 Occurrence {
                     name: "thing".to_string(),
@@ -1582,8 +2389,20 @@ mod tests {
                 means: "crate::definitions::Definition".to_string(),
                 row: 6,
                 column: 4,
+                binds: true,
             }],
             members: vec!["read".to_string()],
+            bases: vec![Base {
+                of: "Thing".to_string(),
+                written: "shop::Doable".to_string(),
+                line: 7,
+                last_line: 12,
+            }],
+            said: vec![Said {
+                what: What::ImportsAll,
+                name: String::new(),
+                means: "crate::definitions".to_string(),
+            }],
         }
     }
 
@@ -1613,8 +2432,16 @@ mod tests {
             facts().imports
         );
         assert!(
-            store.is_a_member_name("read").expect("members"),
+            store.is_a_member_name("rust", "read").expect("members"),
             "a file's members are recorded with the rest of what it says"
+        );
+        let recorded = vec![("src/other.rs".to_string(), facts().bases[0].clone())];
+        assert_eq!(store.bases_of("rust", "Thing").expect("bases"), recorded);
+        assert_eq!(store.said_by("src/other.rs").expect("said"), facts().said);
+        assert_eq!(
+            store.built_on("rust", "Doable").expect("types"),
+            recorded,
+            "a base is found by its last name, however it is qualified"
         );
     }
 
@@ -1663,9 +2490,11 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            !store.is_a_member_name("read").expect("members"),
+            !store.is_a_member_name("rust", "read").expect("members"),
             "recording a file again replaces its members too, not only its occurrences"
         );
+        assert!(store.bases_of("rust", "Thing").expect("bases").is_empty());
+        assert!(store.said_by("src/other.rs").expect("said").is_empty());
     }
 
     // A store this version opened says so, so the next version can tell what it
@@ -1681,7 +2510,15 @@ mod tests {
     #[test]
     fn the_tables_resolution_needs_are_there() {
         let store = Symbols::open_in_memory().expect("a store");
-        for table in ["occurrences", "locals", "gated", "placement", "imports"] {
+        for table in [
+            "occurrences",
+            "locals",
+            "gated",
+            "placement",
+            "imports",
+            "bases",
+            "type_names",
+        ] {
             let mut statement = Statement::prepare(
                 &store.connection,
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -1748,6 +2585,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_store_narrowed_to_some_files_answers_as_though_it_held_no_others() {
+        let (_project, store) = built_from(&[
+            (
+                "near.h",
+                "struct bin { int size; };\nstruct shelf : bin {};\n",
+            ),
+            (
+                "far.h",
+                "struct bin { int depth; };\nstruct crate : bin {};\n",
+            ),
+        ]);
+        let answers = |store: &Symbols| {
+            let types = store.types_named("cpp", "bin", 10).expect("the types");
+            let members = store.members_of("cpp", "bin", None, 10).expect("members");
+            let built = store.built_on("cpp", "bin").expect("what is built on it");
+            (types.len(), members.len(), built.len())
+        };
+        assert_eq!(answers(&store), (2, 2, 2));
+        let store = store
+            .narrowed_to(&["near.h".to_string(), "gone.h".to_string()])
+            .expect("the same store");
+        assert_eq!(answers(&store), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_fingerprint_is_the_last_one_recorded() {
+        let store = Symbols::open_in_memory().expect("a store");
+        assert_eq!(store.fingerprint_of("one").expect("none"), None);
+        for fingerprint in ["first", "second"] {
+            store
+                .record_fingerprint("one", fingerprint)
+                .expect("recording it");
+            assert_eq!(
+                store.fingerprint_of("one").expect("the one recorded"),
+                Some(fingerprint.to_string())
+            );
+        }
+    }
+
     fn symbol(path: &str, name: &str, kind: &str, line: u32) -> Definition {
         Definition {
             path: path.to_string(),
@@ -1755,6 +2632,9 @@ mod tests {
             kind: kind.to_string(),
             line,
             language: "rust".to_string(),
+            standing: Default::default(),
+            owner: None,
+            signature: Default::default(),
         }
     }
 
@@ -1950,64 +2830,407 @@ mod tests {
         assert_eq!(store.count().expect("the count"), 2);
     }
 
-    /// A whole pass in one transaction, which is what keeps a branch switch
-    /// inside the time it is allowed: what is read is replaced and what is gone
-    /// is dropped, together or not at all.
+    /// A file's number is handed out again once the file is gone, so whatever
+    /// was left under it would come back as the next file's own.
     #[test]
-    fn a_list_of_files_is_recorded_and_dropped_in_one_go() {
+    fn a_file_forgotten_leaves_nothing_for_the_next_one_to_inherit() {
         let store = Symbols::open_in_memory().expect("a store");
         store
             .record(
-                "src/leaving.rs",
-                &[symbol("src/leaving.rs", "Old", "struct_item", 1)],
+                "src/lib.rs",
+                &[symbol("src/lib.rs", "thing", "function_item", 1)],
             )
-            .expect("something to lose");
+            .expect("the file others refer to");
+        store
+            .record_facts("src/other.rs", &facts())
+            .expect("a file that refers to it");
+        store.forget("src/other.rs").expect("forgetting");
+        store
+            .record_facts("src/next.rs", &FileFacts::default())
+            .expect("the next file");
+
+        for path in ["src/other.rs", "src/next.rs"] {
+            assert!(store.occurrences_in(path).expect("occurrences").is_empty());
+            assert!(store.locals_in(path).expect("locals").is_empty());
+            assert!(store.gated_in(path).expect("gated").is_empty());
+            assert!(store.imports_in(path).expect("imports").is_empty());
+            assert!(store.members_in(path).expect("members").is_empty());
+            assert_eq!(store.placement_of(path).expect("placement"), None);
+        }
+    }
+
+    #[test]
+    fn an_occurrence_is_not_left_pointing_at_a_file_that_was_forgotten() {
+        let store = Symbols::open_in_memory().expect("a store");
         store
             .record(
-                "src/staying.rs",
-                &[symbol("src/staying.rs", "Kept", "struct_item", 1)],
+                "src/lib.rs",
+                &[symbol("src/lib.rs", "thing", "function_item", 1)],
             )
-            .expect("something to keep");
+            .expect("the declaring file");
+        store
+            .record_facts("src/other.rs", &facts())
+            .expect("a file that refers to it");
+        store.forget("src/lib.rs").expect("forgetting");
+        let read = store.occurrences_in("src/other.rs").expect("occurrences");
+        assert_eq!(read.len(), 2);
+        assert!(read.iter().all(|one| one.resolves_to.is_none()), "{read:?}");
+    }
 
-        let forgotten = store
-            .record_all(
-                &[
-                    (
-                        "src/one.rs".to_string(),
-                        vec![symbol("src/one.rs", "First", "struct_item", 1)],
-                    ),
-                    ("src/empty.rs".to_string(), Vec::new()),
-                ],
-                &[
-                    "src/leaving.rs".to_string(),
-                    "src/never_here.rs".to_string(),
-                ],
-            )
-            .expect("the pass");
-        assert_eq!(forgotten, 1, "one of the two named files was actually held");
-        assert_eq!(
-            store
-                .record_all(&[], &["src/never_here.rs".to_string()])
-                .expect("a pass that drops nothing"),
-            0,
-            "a file the store never held is not a file it forgot"
-        );
+    /// A project whose files are these, built.
+    fn built_from(files: &[(&str, &str)]) -> (tempfile::TempDir, Symbols) {
+        let project = tempfile::tempdir().expect("a directory to put a project in");
+        for (name, contents) in files {
+            let path = project.path().join(name);
+            if let Some(directory) = path.parent() {
+                std::fs::create_dir_all(directory).expect("the file's directory");
+            }
+            std::fs::write(path, contents).expect("a file");
+        }
+        let store = Symbols::open_in_memory().expect("a store");
+        build(project.path(), 2, &store).expect("the build");
+        (project, store)
+    }
 
-        assert_eq!(store.count().expect("the count"), 2, "First and Kept");
+    /// The one place a file of `language` finds `name` declared.
+    fn the_one_place(store: &Symbols, language: &str, name: &str) -> Option<(String, u32)> {
+        match store.how_declared(language, name).expect("an answer") {
+            HowDeclared::Once(only) => Some((only.path, only.line)),
+            HowDeclared::Nowhere | HowDeclared::Several => None,
+        }
+    }
+
+    #[test]
+    fn a_rust_type_with_impl_blocks_is_declared_once() {
+        let (_project, store) = built_from(&[
+            (
+                "one.rs",
+                "pub struct Shelf;\nimpl Shelf {\n    pub fn sweep(&self) {}\n}\n",
+            ),
+            ("two.rs", "impl Shelf {\n    pub fn dust(&self) {}\n}\n"),
+        ]);
         assert_eq!(
-            store.files().expect("the files"),
-            3,
-            "one, empty and staying; the one that left is gone"
+            the_one_place(&store, "rust", "Shelf"),
+            Some(("one.rs".to_string(), 1))
         );
-        assert!(store.in_file("src/leaving.rs").expect("gone").is_empty());
+        let headers: Vec<(String, u32)> = store
+            .occurrences_named("rust", "Shelf")
+            .expect("occurrences")
+            .into_iter()
+            .map(|(path, occurrence)| (path, occurrence.row))
+            .collect();
+        assert_eq!(
+            headers,
+            vec![("one.rs".to_string(), 1), ("two.rs".to_string(), 0)],
+            "and an `impl` line is one of the places a rename has to change"
+        );
+    }
+
+    #[test]
+    fn two_rust_types_of_one_name_are_still_two() {
+        let (_project, store) = built_from(&[
+            ("one.rs", "pub struct Shelf;\nimpl Shelf {}\n"),
+            ("two.rs", "pub struct Shelf;\n"),
+        ]);
+        assert_eq!(
+            store.how_declared("rust", "Shelf").expect("an answer"),
+            HowDeclared::Several
+        );
+    }
+
+    #[test]
+    fn a_java_class_with_constructors_is_declared_once() {
+        let (_project, store) = built_from(&[(
+            "Shelf.java",
+            "class Shelf {\n    Shelf() {}\n    Shelf(int depth) {}\n}\n",
+        )]);
+        assert_eq!(
+            the_one_place(&store, "java", "Shelf"),
+            Some(("Shelf.java".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn a_c_function_is_found_at_its_body_and_at_its_prototype_where_there_is_none() {
+        let (_project, store) = built_from(&[
+            ("shelf.h", "int sweep(int given);\nint elsewhere(void);\n"),
+            (
+                "shelf.c",
+                "int sweep(int given);\n\nint sweep(int given) { return given; }\n",
+            ),
+        ]);
+        assert_eq!(
+            the_one_place(&store, "c", "sweep"),
+            Some(("shelf.c".to_string(), 3))
+        );
+        assert_eq!(
+            the_one_place(&store, "c", "elsewhere"),
+            Some(("shelf.h".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn two_c_bodies_of_one_name_are_still_two() {
+        let (_project, store) = built_from(&[
+            ("one.c", "static int sweep(void) { return 1; }\n"),
+            ("two.c", "static int sweep(void) { return 2; }\n"),
+        ]);
+        assert_eq!(
+            store.how_declared("c", "sweep").expect("an answer"),
+            HowDeclared::Several
+        );
+    }
+
+    #[test]
+    fn a_c_struct_is_found_where_it_is_written_out() {
+        let (_project, store) = built_from(&[
+            (
+                "shelf.c",
+                "struct shelf;\nstruct shelf { int depth; };\n\
+                 typedef struct label { int given; } label;\n",
+            ),
+            (
+                "uses.c",
+                "int depth_of(struct shelf *given) { struct shelf held = *given; return held.depth; }\n",
+            ),
+        ]);
+        assert_eq!(
+            the_one_place(&store, "c", "shelf"),
+            Some(("shelf.c".to_string(), 2))
+        );
+        assert_eq!(
+            the_one_place(&store, "c", "label"),
+            Some(("shelf.c".to_string(), 3))
+        );
+    }
+
+    #[test]
+    fn a_c_variable_is_found_where_it_is_defined_however_many_headers_announce_it() {
+        let (_project, store) = built_from(&[
+            ("shelf.h", "extern int depth;\nextern int elsewhere;\n"),
+            ("bin.h", "extern int depth;\n"),
+            ("shelf.c", "#include \"shelf.h\"\nint depth = 1;\n"),
+        ]);
+        assert_eq!(
+            the_one_place(&store, "c", "depth"),
+            Some(("shelf.c".to_string(), 2))
+        );
+        assert_eq!(
+            the_one_place(&store, "c", "elsewhere"),
+            Some(("shelf.h".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn what_a_function_takes_survives_the_round_trip() {
+        for takes in [
+            None,
+            Some(Takes {
+                least: 0,
+                most: Some(0),
+            }),
+            Some(Takes {
+                least: 2,
+                most: Some(7),
+            }),
+            Some(Takes {
+                least: 1,
+                most: None,
+            }),
+        ] {
+            assert_eq!(
+                what_it_takes_of(takes.map_or(0, number_of_what_it_takes)),
+                takes
+            );
+        }
+        let (_project, store) = built_from(&[(
+            "Shelf.java",
+            "class Shelf {\n    Shelf(int one) {}\n    int depth;\n}\n",
+        )]);
+        let takes: Vec<Option<u16>> = store
+            .in_file("Shelf.java")
+            .expect("the file's symbols")
+            .into_iter()
+            .map(|one| one.signature.takes.map(|takes| takes.least))
+            .collect();
+        assert_eq!(takes, vec![None, Some(1), None]);
+    }
+
+    #[test]
+    fn a_cpp_method_is_found_at_the_body_written_outside_its_class() {
+        let (_project, store) = built_from(&[
+            (
+                "shelf.h",
+                "class Shelf {\npublic:\n    Shelf();\n    void sweep();\n    void dust();\n};\n",
+            ),
+            ("shelf.cpp", "Shelf::Shelf() {}\nvoid Shelf::sweep() {}\n"),
+        ]);
+        assert_eq!(
+            the_one_place(&store, "cpp", "sweep"),
+            Some(("shelf.cpp".to_string(), 2))
+        );
+        assert_eq!(
+            the_one_place(&store, "cpp", "dust"),
+            Some(("shelf.h".to_string(), 5)),
+            "announced and given no body in this project"
+        );
+        assert_eq!(
+            the_one_place(&store, "cpp", "Shelf"),
+            Some(("shelf.h".to_string(), 1))
+        );
+    }
+
+    /// The one body in the project belongs to one of the two classes, and the
+    /// name alone does not say the reader meant that one.
+    #[test]
+    fn a_cpp_method_announced_by_another_class_too_is_not_settled_by_one_body() {
+        let (_project, store) = built_from(&[
+            (
+                "shelf.h",
+                "class Base {\n    virtual void sweep() = 0;\n};\n\
+                 class Shelf : public Base {\n    void sweep();\n};\n",
+            ),
+            ("shelf.cpp", "void Shelf::sweep() {}\n"),
+        ]);
+        assert_eq!(
+            store.how_declared("cpp", "sweep").expect("an answer"),
+            HowDeclared::Several
+        );
+    }
+
+    #[test]
+    fn a_cpp_overload_without_a_body_keeps_the_name_ambiguous() {
+        let (_project, store) = built_from(&[
+            (
+                "shelf.h",
+                "void sweep(int given);\nvoid sweep(double given);\n",
+            ),
+            ("shelf.cpp", "void sweep(int given) {}\n"),
+        ]);
+        assert_eq!(
+            store.how_declared("cpp", "sweep").expect("an answer"),
+            HowDeclared::Several
+        );
+    }
+
+    #[test]
+    fn a_name_is_looked_for_in_the_language_of_the_file_asking() {
+        let (_project, store) = built_from(&[
+            ("one.rs", "pub fn sweep() {}\n"),
+            ("two.go", "package shelf\n\nfunc sweep() {}\n"),
+            ("Three.java", "class Three {\n    void sweep() {}\n}\n"),
+            ("four.go", "package shelf\n\nfunc use() {\n\tsweep()\n}\n"),
+        ]);
+        assert_eq!(
+            the_one_place(&store, "rust", "sweep"),
+            Some(("one.rs".to_string(), 1))
+        );
+        assert_eq!(
+            the_one_place(&store, "go", "sweep"),
+            Some(("two.go".to_string(), 3))
+        );
+        assert_eq!(
+            store.how_declared("python", "sweep").expect("an answer"),
+            HowDeclared::Nowhere
+        );
         assert!(
-            store.in_file("src/empty.rs").expect("read").is_empty(),
-            "read and found to define nothing"
+            store
+                .occurrences_named("rust", "sweep")
+                .expect("occurrences")
+                .is_empty(),
+            "the call in a Go file is not of the Rust function"
         );
+    }
+
+    #[test]
+    fn c_finds_what_a_cpp_header_declares() {
+        let (_project, store) = built_from(&[("shelf.hpp", "struct shelf { int depth; };\n")]);
         assert_eq!(
-            store.in_file("src/staying.rs").expect("kept").len(),
-            1,
-            "a file the pass never mentioned is untouched"
+            the_one_place(&store, "c", "shelf"),
+            Some(("shelf.hpp".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn a_menu_of_names_holds_only_what_the_file_can_write() {
+        let named = |name: &str, language: &str, standing: Standing| Definition {
+            language: language.to_string(),
+            standing,
+            ..symbol("one", name, "function_item", 1)
+        };
+        let catalogue = Catalogue::of([
+            named("sweep_rust", "rust", Standing::Defines),
+            named("sweep_c", "c", Standing::Defines),
+            named("sweep_cpp", "cpp", Standing::Defines),
+            named("Display sweep", "cpp", Standing::Attaches),
+        ]);
+        let mut offered: Vec<String> = catalogue
+            .names_to_write("c", "sweep", 10)
+            .into_iter()
+            .map(|one| one.name)
+            .collect();
+        offered.sort();
+        assert_eq!(offered, ["sweep_c", "sweep_cpp"]);
+        assert_eq!(catalogue.names_to_write("rust", "sweep", 10).len(), 1);
+        assert_eq!(
+            catalogue.candidates("sweep", 10).len(),
+            4,
+            "a search of the project is of all of it"
+        );
+    }
+
+    #[test]
+    fn a_build_forgets_the_files_deleted_since_the_last_one() {
+        let (project, store) = built_from(&[
+            ("one.rs", "pub fn first() {}\n"),
+            ("two.rs", "pub fn second() { first(); }\n"),
+        ]);
+        std::fs::remove_file(project.path().join("one.rs")).expect("deleting a file");
+        build(project.path(), 2, &store).expect("the next session's build");
+
+        assert_eq!(store.file_paths().expect("the files"), ["two.rs"]);
+        assert_eq!(
+            store.how_declared("rust", "first").expect("an answer"),
+            HowDeclared::Nowhere
+        );
+    }
+
+    #[test]
+    fn a_store_can_be_read_while_a_pass_is_writing_it() {
+        let held = tempfile::tempdir().expect("a directory for the store");
+        let kept_at = held.path().join("symbols.db");
+        let writer = Symbols::open(&kept_at).expect("the store");
+        writer
+            .record(
+                "src/one.rs",
+                &[symbol("src/one.rs", "first", "function_item", 1)],
+            )
+            .expect("the last finished pass");
+        let reader = Symbols::open_for_reading(&kept_at).expect("the same store again");
+
+        writer
+            .in_one_transaction(|store| {
+                let mut writing = Writing::on(&store.connection)?;
+                writing.replace(
+                    "src/one.rs",
+                    &[symbol("src/one.rs", "second", "function_item", 1)],
+                )?;
+                assert_eq!(
+                    the_one_place(&reader, "rust", "first"),
+                    Some(("src/one.rs".to_string(), 1)),
+                    "what the pass has not committed is not there to be read"
+                );
+                Ok(())
+            })
+            .expect("the pass");
+        assert_eq!(the_one_place(&reader, "rust", "first"), None);
+        assert_eq!(
+            the_one_place(&reader, "rust", "second"),
+            Some(("src/one.rs".to_string(), 1))
+        );
+        assert!(
+            reader.record("src/two.rs", &[]).is_err(),
+            "a store opened for reading is not written through"
         );
     }
 

@@ -2,15 +2,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui::{App, Entity, Task, WeakEntity, Window};
+use gpui::{App, AppContext as _, Entity, Task, WeakEntity, Window};
 use language::{Buffer, BufferSnapshot, CodeLabel};
 use lsp::CompletionContext;
 use project::lsp_store::CompletionDocumentation;
 use project::{
     Completion, CompletionIntent, CompletionSource, InProcessCompletions, InProcessProject,
 };
+use semantic_index::dependencies::{Asker, LookedFor, MemberAbroad};
+use semantic_index::receivers::ParsedText;
 use text::{PointUtf16, ToOffset as _};
+use util::ResultExt as _;
 
+use crate::index_semantics::{LONGEST_TEXT_READ_FOR_ITS_SCOPES, language_of, path_of};
 use crate::the_import_line;
 
 /// Offers the names the project itself declares, out of the index, so that a
@@ -45,17 +49,59 @@ impl InProcessCompletions for ProjectSymbols {
         };
         let snapshot = buffer.read(cx).snapshot();
         let offset = position.to_offset(&snapshot);
-        let Some((start, prefix)) = word_before(&snapshot, offset) else {
-            return nothing();
-        };
+        let (start, prefix) =
+            word_before(&snapshot, offset).unwrap_or_else(|| (offset, String::new()));
+
+        // After a selector only a member can be written, and where the type of
+        // what it is selected from is known, only one of that type. Where it is
+        // not, any name is offered, as anywhere else.
+        let selected = members_written_at(index.read(cx), buffer, &snapshot, start, cx);
+        if let Some(MembersWritten { here, abroad }) = selected {
+            let range = snapshot.anchor_before(start)..snapshot.anchor_after(offset);
+            let writing = Writing {
+                buffer: buffer.downgrade(),
+                root: index.read(cx).root().to_path_buf(),
+                // A member is reached through its type and is not imported.
+                written_in: None,
+            };
+            let offered = move |members| {
+                let mut offered = completions_for(members, range, &writing);
+                for completion in &mut offered {
+                    // This is all there is to write here, so the words of the
+                    // buffer add nothing to it.
+                    completion.source = CompletionSource::Custom;
+                }
+                offered
+            };
+            let abroad = abroad.and_then(|(asker, member)| {
+                Some((crate::dependencies_for(&index, cx)?, asker, member))
+            });
+            let Some((dependencies, asker, member)) = abroad else {
+                return Task::ready(Ok(offered(here)));
+            };
+            return cx.spawn(async move |cx| {
+                let found = cx
+                    .background_spawn(async move {
+                        dependencies.find(&asker, &LookedFor::Member(member))
+                    })
+                    .await;
+                let mut members = here;
+                members.extend(found.into_iter().map(|one| one.definition));
+                Ok(offered(members))
+            });
+        }
+
         if prefix.chars().count() < SHORTEST_PREFIX_WORTH_ANSWERING {
             return nothing();
         }
 
-        let found = index
-            .read(cx)
-            .candidates(&prefix, MOST_THE_INDEX_IS_ASKED_FOR);
-        let root = index.read(cx).root().to_path_buf();
+        // A name declared in some other language is not one this file can write.
+        let index = index.read(cx);
+        let Some(language) = language_of(index, buffer, cx) else {
+            return nothing();
+        };
+        let found = index.names_to_write(&language, &prefix, MOST_THE_INDEX_IS_ASKED_FOR);
+        let root = index.root().to_path_buf();
         let written_in = buffer
             .read(cx)
             .file()
@@ -73,6 +119,59 @@ impl InProcessCompletions for ProjectSymbols {
             },
         )))
     }
+}
+
+/// The members that can be written at one place.
+struct MembersWritten {
+    here: Vec<crate::Definition>,
+    /// Those of a type from outside the project, to be looked for.
+    abroad: Option<(Asker, MemberAbroad)>,
+}
+
+/// Every member that can be written at `start`, or `None` where nothing is
+/// selected from there or the type it is selected from is not known.
+fn members_written_at(
+    index: &crate::SymbolIndex,
+    buffer: &Entity<Buffer>,
+    snapshot: &BufferSnapshot,
+    start: usize,
+    cx: &App,
+) -> Option<MembersWritten> {
+    let mut before = snapshot.reversed_chars_at(start);
+    let is_after_a_selector = match before.next()? {
+        '.' => true,
+        '>' => before.next() == Some('-'),
+        ':' => before.next() == Some(':'),
+        _ => false,
+    };
+    if !is_after_a_selector || snapshot.len() > LONGEST_TEXT_READ_FOR_ITS_SCOPES {
+        return None;
+    }
+    let language = language_of(index, buffer, cx)?;
+    let text = as_if_a_member_were_written(&snapshot.text(), start)?;
+    let text = ParsedText::read(&language, text).log_err()??;
+    let path = path_of(buffer, cx)?;
+    Some(MembersWritten {
+        here: index.members_to_write(&path, &text, start)?,
+        abroad: index
+            .member_abroad(&path, &text, start, true)
+            .map(|member| (index.asker(&path, &language), member)),
+    })
+}
+
+/// The text with a whole member name at `start`, and with its statement ended
+/// where the rest of the line is empty. Half a statement is read together with
+/// the line below it, and what the selector follows is then lost.
+fn as_if_a_member_were_written(text: &str, start: usize) -> Option<String> {
+    const ANY_NAME: &str = "member";
+    let (before, from) = text.split_at_checked(start)?;
+    let written = from
+        .find(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .unwrap_or(from.len());
+    let (_, after) = from.split_at_checked(written)?;
+    let ends_the_line = after.lines().next().unwrap_or_default().trim().is_empty();
+    let ending = if ends_the_line { ";" } else { "" };
+    Some(format!("{before}{ANY_NAME}{ending}{after}"))
 }
 
 /// Where a name is being written, which is what decides whether its import can
@@ -175,7 +274,7 @@ fn completions_for(
                 )
                 .into(),
             )),
-            source: CompletionSource::Custom,
+            source: CompletionSource::ProjectIndex,
             icon_path: None,
             icon_color: None,
             match_start: Some(range.start),
@@ -200,6 +299,9 @@ mod tests {
             kind: kind.to_string(),
             line: 7,
             language: "rust".to_string(),
+            standing: Default::default(),
+            owner: None,
+            signature: Default::default(),
         }
     }
 
@@ -216,6 +318,22 @@ mod tests {
             root: PathBuf::new(),
             written_in: None,
         }
+    }
+
+    #[test]
+    fn half_a_statement_is_read_as_a_whole_one() {
+        for (written, read) in [
+            ("held.\nnext()", "held.member;\nnext()"),
+            ("held.sw  \nnext()", "held.member;  \nnext()"),
+            ("held.sw(1)", "held.member(1)"),
+            ("held.", "held.member;"),
+        ] {
+            assert_eq!(
+                as_if_a_member_were_written(written, "held.".len()).as_deref(),
+                Some(read)
+            );
+        }
+        assert_eq!(as_if_a_member_were_written("held", 9), None);
     }
 
     #[test]

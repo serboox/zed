@@ -573,7 +573,12 @@ impl Editor {
             if let Some(provider_responses) = provider_responses.await.log_err()
                 && !provider_responses.is_empty()
             {
+                let mut only_the_project_index_answered = true;
                 for response in provider_responses {
+                    only_the_project_index_answered &= !response.completions.is_empty()
+                        && response.completions.iter().all(|completion| {
+                            matches!(completion.source, CompletionSource::ProjectIndex)
+                        });
                     completions.extend(response.completions);
                     is_incomplete = is_incomplete || response.is_incomplete;
                     match display_options.as_mut() {
@@ -583,7 +588,9 @@ impl Editor {
                         Some(options) => options.merge(&response.display_options),
                     }
                 }
-                if completion_settings.words == WordsCompletionMode::Fallback {
+                if completion_settings.words == WordsCompletionMode::Fallback
+                    && !only_the_project_index_answered
+                {
                     words = Task::ready(BTreeMap::default());
                 }
             }

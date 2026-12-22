@@ -67,7 +67,7 @@ fn the_file_being_read(workspace: &Workspace, cx: &App) -> Option<String> {
 enum Answer {
     /// The index is still reading the project.
     Building,
-    /// A background pass holds the store, so the question cannot be put yet.
+    /// The index is there and its store could not be read just now.
     Busy,
     /// There is no index for this project, or building one failed outright.
     None {

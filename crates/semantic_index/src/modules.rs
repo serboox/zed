@@ -75,6 +75,63 @@ impl ModuleTree {
         self.reached.keys().map(String::as_str)
     }
 
+    /// Every file some crate root reaches, and where it sits.
+    pub(crate) fn placements(&self) -> impl Iterator<Item = (&str, &Placed)> {
+        self.placed
+            .iter()
+            .map(|(path, placed)| (path.as_str(), placed))
+    }
+
+    /// A tree whose files are already known to sit where they do, declaring and
+    /// importing nothing until it is told.
+    pub(crate) fn arranged_as(placed: impl IntoIterator<Item = (String, Placed)>) -> Self {
+        let mut tree = Self::default();
+        for (path, placed) in placed {
+            tree.reached
+                .entry(placed.crate_name.clone())
+                .or_default()
+                .push(path.clone());
+            tree.placed.insert(path, placed);
+        }
+        tree
+    }
+
+    /// Says that `file` declares `name`. A declaration belongs to the module
+    /// its file is, and a file in no module declares nothing anybody can reach.
+    pub(crate) fn declare(&mut self, file: &str, name: &str, row: u32, column: u32) {
+        let Some(placed) = self.placed.get(file) else {
+            return;
+        };
+        self.declares
+            .entry((placed.crate_name.clone(), placed.module_path.clone()))
+            .or_default()
+            .entry(name.to_string())
+            .or_default()
+            .push(Declared {
+                path: file.to_string(),
+                row,
+                column,
+            });
+    }
+
+    /// Says what `file` brings into scope: each local name, and the path it
+    /// stands for.
+    pub(crate) fn bring_into(&mut self, file: &str, named: HashMap<String, String>) {
+        self.imports.insert(file.to_string(), named);
+    }
+
+    /// The crate and module whose declarations decide what an imported `name`
+    /// means in `file`.
+    pub(crate) fn module_a_name_is_imported_from(
+        &self,
+        file: &str,
+        name: &str,
+    ) -> Option<(String, String)> {
+        let path = self.imports.get(file)?.get(name)?;
+        self.where_a_path_leads(file, path)
+            .map(|(module, _)| module)
+    }
+
     /// The declaration a bare `name`, written in `file`, refers to -- or
     /// nothing where that cannot be told from names alone.
     ///
@@ -110,6 +167,20 @@ impl ModuleTree {
     /// The declaration a path written in `file` refers to. The path's own
     /// first segment says where to start looking, and the rest walks down.
     pub fn what_a_path_means(&self, file: &str, path: &str) -> Option<&Declared> {
+        let (module, name) = self.where_a_path_leads(file, path)?;
+        self.declares
+            .get(&module)
+            .and_then(|declared| declared.get(name))
+            .and_then(|declared| the_only_one(declared))
+    }
+
+    /// The crate and module a path written in `file` ends in, and the name it
+    /// asks that module for.
+    fn where_a_path_leads<'path>(
+        &self,
+        file: &str,
+        path: &'path str,
+    ) -> Option<((String, String), &'path str)> {
         let placed = self.placed(file)?;
         let mut segments = path.split("::").filter(|segment| !segment.is_empty());
         let first = segments.next()?;
@@ -137,10 +208,7 @@ impl ModuleTree {
         for segment in between {
             module_path = format!("{module_path}::{segment}");
         }
-        self.declares
-            .get(&(crate_name, module_path))
-            .and_then(|declared| declared.get(*last))
-            .and_then(|declared| the_only_one(declared))
+        Some(((crate_name, module_path), *last))
     }
 
     /// The declaration a bare `name` refers to, letting a glob import be what
@@ -213,8 +281,17 @@ pub fn read_with<'a>(
     rust: &Readable,
     declared: impl Iterator<Item = (&'a str, &'a str, u32, u32)>,
 ) -> Result<ModuleTree> {
+    read_over(root, rust, &rust_files_under(root, rust), declared)
+}
+
+/// The same over files somebody else has listed, relative to `root`.
+pub(crate) fn read_over<'a>(
+    root: &Path,
+    rust: &Readable,
+    all_files: &HashSet<String>,
+    declared: impl Iterator<Item = (&'a str, &'a str, u32, u32)>,
+) -> Result<ModuleTree> {
     let mut tree = ModuleTree::default();
-    let all_files = rust_files_under(root, rust);
     for (crate_name, root_file) in crate_roots(root) {
         if !all_files.contains(&root_file) {
             continue;
@@ -230,7 +307,7 @@ pub fn read_with<'a>(
         walk_from(
             root,
             rust,
-            &all_files,
+            all_files,
             &crate_name,
             "crate",
             &base,
@@ -244,19 +321,7 @@ pub fn read_with<'a>(
     // belongs to the module its file is, and a file in no module declares
     // nothing anybody can reach.
     for (path, name, row, column) in declared {
-        let Some(placed) = tree.placed.get(path) else {
-            continue;
-        };
-        tree.declares
-            .entry((placed.crate_name.clone(), placed.module_path.clone()))
-            .or_default()
-            .entry(name.to_string())
-            .or_default()
-            .push(Declared {
-                path: path.to_string(),
-                row,
-                column,
-            });
+        tree.declare(path, name, row, column);
     }
     Ok(tree)
 }
@@ -446,6 +511,16 @@ pub fn re_exports_of(
     Some(named)
 }
 
+/// What one `use` declaration brings in: each local name with the path it stands
+/// for, and the paths taken whole.
+pub(crate) fn brought_in_by_a_use(
+    declaration: tree_sitter::Node,
+    contents: &[u8],
+) -> Option<(HashMap<String, String>, Vec<String>)> {
+    let argument = declaration.child_by_field_name("argument")?;
+    Some(one_use(argument, contents, "").settled())
+}
+
 fn parsed(contents: &[u8], grammar: &tree_sitter::Language) -> Option<tree_sitter::Tree> {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(grammar).ok()?;
@@ -458,6 +533,15 @@ fn reaches_other_crates(node: tree_sitter::Node, contents: &[u8]) -> bool {
         child.kind() == "visibility_modifier"
             && child.utf8_text(contents).map(str::trim) == Ok("pub")
     })
+}
+
+/// The names a file's `use` declarations bring in throughout it, out of a tree
+/// already parsed: the local name, and the path it stands for.
+pub(crate) fn names_brought_in(
+    root: tree_sitter::Node,
+    contents: &[u8],
+) -> HashMap<String, String> {
+    imports_in(root, contents, "").settled().0
 }
 
 fn imports_in(node: tree_sitter::Node, contents: &[u8], prefix: &str) -> Brought {
@@ -658,7 +742,7 @@ fn a_module_file(
 /// a target's own table, one key per line. What it has to get right is the
 /// `[lib] path`, because this project's own guidelines ask new crates to name
 /// that file after the crate rather than call it `lib.rs`.
-fn crate_roots(root: &Path) -> Vec<(String, String)> {
+pub(crate) fn crate_roots(root: &Path) -> Vec<(String, String)> {
     let mut roots = Vec::new();
     for manifest_path in crate::references::member_manifests(root) {
         let Ok(manifest) = std::fs::read_to_string(&manifest_path) else {

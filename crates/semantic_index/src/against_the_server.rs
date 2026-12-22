@@ -601,6 +601,9 @@ impl Server {
                 // The LSP protocol counts lines from zero; the index from one.
                 line: line as u32 + 1,
                 language: "rust".to_string(),
+                standing: Default::default(),
+                owner: None,
+                signature: Default::default(),
             });
         }
         Ok(found)
@@ -667,6 +670,9 @@ impl Server {
                 kind: String::new(),
                 line: line as u32 + 1,
                 language: "rust".to_string(),
+                standing: Default::default(),
+                owner: None,
+                signature: Default::default(),
             });
         }
         Ok(found)
@@ -1215,6 +1221,9 @@ mod tests {
             kind: "function_item".to_string(),
             line,
             language: "rust".to_string(),
+            standing: Default::default(),
+            owner: None,
+            signature: Default::default(),
         }
     }
 

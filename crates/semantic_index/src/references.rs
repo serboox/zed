@@ -10,11 +10,12 @@ use streaming_iterator::StreamingIterator as _;
 use crate::against_the_server::{
     Comparison, Identity, Priming, QueryAnswers, Server, ServerRefused, compare,
 };
-use crate::definitions::Definition;
+use crate::definitions::{Definition, Standing};
 use crate::languages::{self, Readable};
 use crate::measure::{Spread, as_time, spread_of};
 use crate::per_language;
 use crate::recorded::{Answer, Asked, Provenance, Recording, Seen};
+use crate::scopes::LocalNames;
 use crate::walk;
 
 /// Which side of the index answers: the stand's own reading of the project, or
@@ -470,11 +471,26 @@ fn defined_symbols_in(
             if capture.index != name_index {
                 continue;
             }
-            let Ok(text) = capture.node.utf8_text(contents) else {
+            let item = item.unwrap_or(capture.node);
+            // The name in `impl Thing` is written there to refer to `Thing`,
+            // and a rename has to change it like any other reference.
+            // Only C++ needs the owner to tell a constructor, and this runs for
+            // every declaration of every file.
+            let owner = match language {
+                "cpp" => per_language::owner_of(language, item, capture.node, contents),
+                _ => None,
+            };
+            if per_language::standing(language, item, capture.node, owner.as_deref(), contents)
+                == Standing::Attaches
+            {
+                continue;
+            }
+            let declared = per_language::the_declared_name(language, capture.node);
+            let Ok(text) = declared.utf8_text(contents) else {
                 continue;
             };
-            let start = capture.node.start_position();
-            if per_language::declares_a_member(language, item.unwrap_or(capture.node)) {
+            let start = declared.start_position();
+            if per_language::declares_a_member(language, item) {
                 found.members.insert(text.to_string());
             }
             found.at.push(NamedAt {
@@ -482,6 +498,22 @@ fn defined_symbols_in(
                 name: text.to_string(),
                 row: start.row as u32,
                 column: start.column as u32,
+            });
+        }
+    }
+    let known: HashSet<(u32, u32)> = found.at.iter().map(|one| (one.row, one.column)).collect();
+    for (_, captured) in per_language::declared_beside_the_outline(language, tree.root_node()) {
+        let declared = per_language::the_declared_name(language, captured);
+        let start = declared.start_position();
+        let (row, column) = (start.row as u32, start.column as u32);
+        if let Ok(text) = declared.utf8_text(contents)
+            && !known.contains(&(row, column))
+        {
+            found.at.push(NamedAt {
+                path: path.to_string(),
+                name: text.to_string(),
+                row,
+                column,
             });
         }
     }
@@ -545,7 +577,9 @@ fn prepare(language: &str, queries: Queries) -> Result<Ready> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileResolution {
     pub occurrences: Vec<FoundInText>,
-    /// Names bound locally, with the rows each is bound across. Ranges rather
+    /// Names bound locally, with the rows each is bound across, for a language
+    /// whose occurrences still hold them. Where `crate::scopes` reads a
+    /// language, its locals are left out of `occurrences` instead. Ranges rather
     /// than bare names: a name that is somebody's local *somewhere* is a name
     /// the index declines everywhere, which is what costs it two names in
     /// three.
@@ -561,19 +595,10 @@ pub struct FileResolution {
     /// explaining a divergence from a language server -- the server never read
     /// that branch -- not deciding what to answer.
     pub gated: Vec<(u32, u32)>,
-    /// What this file declares, with positions -- what a module tree is built
-    /// from. Carried out of the same parse rather than found again: reading
-    /// the file twice to learn the same thing is the cost this whole store
-    /// exists to avoid.
-    pub declares: Vec<Declared>,
-}
-
-/// One declaration, with the position a module tree needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Declared {
-    pub name: String,
-    pub row: u32,
-    pub column: u32,
+    /// What the types this file declares are built on.
+    pub bases: Vec<crate::written_types::Base>,
+    /// What the file says it is a part of and what it uses.
+    pub said: Vec<crate::said::Said>,
 }
 
 /// Reads one file into what the store keeps about it.
@@ -581,9 +606,7 @@ pub struct Declared {
 /// One parse for all three, because parsing is the expensive part and the
 /// editor calls this on save.
 pub fn resolution_in_file(file_name: &str, contents: &[u8]) -> Result<Option<FileResolution>> {
-    static CLAIMED: OnceLock<HashMap<String, String>> = OnceLock::new();
-    let claimed = CLAIMED.get_or_init(languages::by_suffix);
-    let Some(language) = languages::of_file(file_name, claimed) else {
+    let Some(language) = languages::claiming(file_name) else {
         return Ok(None);
     };
     let prepared = ready_for(language, Queries::Written)?;
@@ -591,18 +614,10 @@ pub fn resolution_in_file(file_name: &str, contents: &[u8]) -> Result<Option<Fil
     parser
         .set_language(&prepared.readable.grammar)
         .with_context(|| format!("loading the {language} grammar"))?;
-    let Some(tree) = parser.parse(contents, None) else {
+    let Some(tree) = languages::parsed(&mut parser, language, contents) else {
         return Ok(None);
     };
-    let (occurrences, declares) = references_in_tree(language, contents, &prepared, &tree);
-    let declares = declares
-        .into_iter()
-        .map(|symbol| Declared {
-            name: symbol.name,
-            row: symbol.row,
-            column: symbol.column,
-        })
-        .collect();
+    let occurrences = references_in_tree(language, contents, &prepared, &tree);
 
     let mut locals = Vec::new();
     let mut members = Vec::new();
@@ -618,13 +633,20 @@ pub fn resolution_in_file(file_name: &str, contents: &[u8]) -> Result<Option<Fil
         &mut imports,
         &mut gated,
     );
+    if per_language::imports_are_read(language) {
+        let brought_in = crate::modules::names_brought_in(tree.root_node(), contents);
+        for import in &mut imports {
+            import.binds = brought_in.get(&import.name) == Some(&import.means);
+        }
+    }
     Ok(Some(FileResolution {
         occurrences,
         locals,
         members,
         imports,
         gated,
-        declares,
+        bases: crate::written_types::bases_in(language, tree.root_node(), contents),
+        said: crate::said::said_in(language, tree.root_node(), contents),
     }))
 }
 
@@ -711,31 +733,22 @@ fn walk_for_resolution(
             });
         }
     }
-    if matches!(node.kind(), "type_parameters" | "const_parameter")
+    if node.kind() == "type_parameters"
         && let Some(scope) = node.parent()
     {
         let from_row = scope.start_position().row as u32;
         let to_row = scope.end_position().row as u32;
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            if matches!(
-                child.kind(),
-                "type_identifier" | "constrained_type_parameter" | "const_parameter"
-            ) && let Ok(text) = child.utf8_text(contents)
+            if matches!(child.kind(), "type_parameter" | "const_parameter")
+                && let Some(name) = child.child_by_field_name("name")
+                && let Ok(text) = name.utf8_text(contents)
             {
-                // A bound is written after the name, and only the name is what
-                // the parameter binds.
-                let name = text
-                    .split(|character: char| character == ':' || character.is_whitespace())
-                    .next()
-                    .unwrap_or(text);
-                if !name.is_empty() {
-                    locals.push(crate::symbols::Local {
-                        name: name.to_string(),
-                        from_row,
-                        to_row,
-                    });
-                }
+                locals.push(crate::symbols::Local {
+                    name: text.to_string(),
+                    from_row,
+                    to_row,
+                });
             }
         }
     }
@@ -798,6 +811,7 @@ fn names_a_use_brings_in(
                     means: joined(prefix, text),
                     row: node.start_position().row as u32,
                     column: node.start_position().column as u32,
+                    binds: false,
                 });
             }
         }
@@ -838,6 +852,7 @@ fn names_a_use_brings_in(
                     means: joined(prefix, path),
                     row: alias.start_position().row as u32,
                     column: alias.start_position().column as u32,
+                    binds: false,
                 });
             }
             // The original name is written on this line too, and a rename of
@@ -853,6 +868,7 @@ fn names_a_use_brings_in(
                     means: joined(prefix, text),
                     row: original.end_position().row as u32,
                     column: original.end_position().column.saturating_sub(last.len()) as u32,
+                    binds: false,
                 });
             }
         }
@@ -885,10 +901,11 @@ fn names_bound_by(pattern: tree_sitter::Node, contents: &[u8], into: &mut Vec<St
             // `type`, so it is skipped by which field it fills rather than by
             // what kind of node it happens to be -- a path written as a plain
             // identifier looks exactly like a name being bound.
-            let matched_against = pattern.child_by_field_name("type").map(|node| node.id());
+            let passed_over = ["type", "condition"]
+                .map(|field| pattern.child_by_field_name(field).map(|node| node.id()));
             let mut cursor = pattern.walk();
             for child in pattern.named_children(&mut cursor) {
-                if Some(child.id()) == matched_against {
+                if passed_over.contains(&Some(child.id())) {
                     continue;
                 }
                 names_bound_by(child, contents, into);
@@ -903,17 +920,10 @@ fn names_bound_by(pattern: tree_sitter::Node, contents: &[u8], into: &mut Vec<St
 /// in, and passing the editor's name straight through returns `None` for
 /// every file there is.
 pub fn references_in_file(file_name: &str, contents: &[u8]) -> Result<Option<Vec<FoundInText>>> {
-    let Some(language) = language_claiming(file_name) else {
+    let Some(language) = languages::claiming(file_name) else {
         return Ok(None);
     };
     references_in_text(language, contents)
-}
-
-/// Which language claims a file name, over the map of every suffix the editor
-/// ships, built once.
-fn language_claiming(file_name: &str) -> Option<&'static str> {
-    static CLAIMED: OnceLock<HashMap<String, String>> = OnceLock::new();
-    languages::of_file(file_name, CLAIMED.get_or_init(languages::by_suffix))
 }
 
 /// Every reference the language's own query recognises in one file's text,
@@ -976,12 +986,12 @@ pub fn references_in_text_with(
     parser
         .set_language(&readable.grammar)
         .with_context(|| format!("loading the {language} grammar"))?;
-    let tree = parser
-        .parse(contents, None)
+    let tree = languages::parsed(&mut parser, language, contents)
         .with_context(|| format!("parsing this {language} text"))?;
 
-    let (found, _declared) = references_in_tree(language, contents, &prepared, &tree);
-    Ok(Some(found))
+    Ok(Some(references_in_tree(
+        language, contents, &prepared, &tree,
+    )))
 }
 
 /// The references in a file already parsed, so a caller that needs the tree for
@@ -992,19 +1002,21 @@ fn references_in_tree(
     contents: &[u8],
     prepared: &Ready,
     tree: &tree_sitter::Tree,
-) -> (Vec<FoundInText>, Vec<NamedAt>) {
+) -> Vec<FoundInText> {
     let mut recovered = Vec::new();
     recovered_rows(tree.root_node(), &mut recovered);
 
     // Where the file's own declarations are, so that a declaring position is
-    // not offered as a place that refers to itself. Handed back as well as
-    // used: the module tree is built from declarations with positions, and
-    // finding them again would mean parsing the file a second time.
-    let declares = defined_symbols_in("", language, contents, &prepared.readable.outline, tree).at;
-    let declared: HashSet<(u32, u32)> = declares
-        .iter()
-        .map(|symbol| (symbol.row, symbol.column))
-        .collect();
+    // not offered as a place that refers to itself.
+    let declared: HashSet<(u32, u32)> =
+        defined_symbols_in("", language, contents, &prepared.readable.outline, tree)
+            .at
+            .iter()
+            .map(|symbol| (symbol.row, symbol.column))
+            .collect();
+    // A local means nothing outside its scope, so an occurrence of one is not a
+    // reference to anything the project declares.
+    let local = LocalNames::in_tree(language, tree, contents).places(contents);
 
     // A file on its own says nothing about which of its imports leave the
     // project, so nothing is treated as foreign here. The measurement, which
@@ -1015,15 +1027,57 @@ fn references_in_tree(
             .into_iter()
             .filter(|named| !row_falls_in(&recovered, named.row))
             .filter(|named| !declared.contains(&(named.row, named.column)))
+            .filter(|named| !local.contains(&(named.row, named.column)))
             .map(|named| FoundInText {
                 row: named.row,
                 column: named.column,
                 name: named.name,
             })
             .collect();
+    found.extend(macros_written_in(language, contents));
     found.sort_unstable();
     found.dedup();
-    (found, declares)
+    found
+}
+
+/// The names of the macros the grammar was not given, which are references as
+/// much as any other.
+fn macros_written_in(language: &str, contents: &[u8]) -> Vec<FoundInText> {
+    let mut found = Vec::new();
+    let mut row = 0;
+    let mut line_starts_at = 0;
+    let mut read_to = 0;
+    for range in languages::macros_left_out(language, contents) {
+        let Some(text) = contents
+            .get(range.clone())
+            .and_then(|text| std::str::from_utf8(text).ok())
+        else {
+            continue;
+        };
+        let is_in_a_word = |letter: char| letter.is_alphanumeric() || letter == '_';
+        let mut from = range.start;
+        for piece in text.split_inclusive(|letter: char| !is_in_a_word(letter)) {
+            let start = from;
+            from += piece.len();
+            let word = piece.trim_end_matches(|letter: char| !is_in_a_word(letter));
+            if !word.starts_with(|letter: char| letter.is_alphabetic() || letter == '_') {
+                continue;
+            }
+            for at in read_to..start {
+                if contents.get(at) == Some(&b'\n') {
+                    row += 1;
+                    line_starts_at = at + 1;
+                }
+            }
+            read_to = read_to.max(start);
+            found.push(FoundInText {
+                row,
+                column: (start - line_starts_at) as u32,
+                name: word.to_string(),
+            });
+        }
+    }
+    found
 }
 
 /// One declaration the language's own outline query found.
@@ -1075,7 +1129,7 @@ pub fn references_and_what_encloses_them(
     file_name: &str,
     contents: &[u8],
 ) -> Result<Option<Vec<Attributed>>> {
-    let Some(language) = language_claiming(file_name) else {
+    let Some(language) = languages::claiming(file_name) else {
         return Ok(None);
     };
     let prepared = ready_for(language, Queries::Written)?;
@@ -1083,11 +1137,10 @@ pub fn references_and_what_encloses_them(
     parser
         .set_language(&prepared.readable.grammar)
         .with_context(|| format!("loading the {language} grammar"))?;
-    let tree = parser
-        .parse(contents, None)
+    let tree = languages::parsed(&mut parser, language, contents)
         .with_context(|| format!("parsing this {language} text"))?;
 
-    let (found, _declared) = references_in_tree(language, contents, &prepared, &tree);
+    let found = references_in_tree(language, contents, &prepared, &tree);
     let declarations = declarations_by_node(language, contents, &prepared.readable.outline, &tree);
     let root = tree.root_node();
     Ok(Some(
@@ -1146,12 +1199,14 @@ fn declarations_by_node(
             .captures()
             .iter()
             .filter(|capture| capture.index == name_index)
-            .filter_map(|capture| capture.node.utf8_text(contents).ok())
+            .map(|capture| per_language::the_declared_name(language, capture.node))
+            .filter_map(|name| name.utf8_text(contents).ok())
             .collect();
         let Some(first) = matched
             .captures()
             .iter()
             .find(|capture| capture.index == name_index)
+            .map(|capture| per_language::the_declared_name(language, capture.node))
         else {
             continue;
         };
@@ -1164,7 +1219,7 @@ fn declarations_by_node(
                 name: names.join(" "),
                 kind: item.kind().to_string(),
                 row: item.start_position().row as u32,
-                name_row: first.node.start_position().row as u32,
+                name_row: first.start_position().row as u32,
             },
         );
     }
@@ -1217,7 +1272,7 @@ fn defined_symbols_pass(root: &Path, language: &str, rust: &Readable) -> Declare
         if parser.set_language(&rust.grammar).is_err() {
             continue;
         }
-        let Some(tree) = parser.parse(&contents, None) else {
+        let Some(tree) = languages::parsed(&mut parser, language, &contents) else {
             continue;
         };
         // A name recovery invented is not a definition, the same claim the
@@ -1926,6 +1981,9 @@ fn definition_of(named: &NamedAt, language: &str) -> Definition {
         kind: String::new(),
         line: named.row + 1,
         language: language.to_string(),
+        standing: Standing::Defines,
+        owner: None,
+        signature: Default::default(),
     }
 }
 
@@ -1977,7 +2035,7 @@ fn scan_references(
         if parser.set_language(&rust.grammar).is_err() {
             continue;
         }
-        let Some(tree) = parser.parse(&contents, None) else {
+        let Some(tree) = languages::parsed(&mut parser, language, &contents) else {
             continue;
         };
         let mut spans = FileSpans::default();
@@ -3258,6 +3316,7 @@ pub async fn measure(
                 let store = the_store.expect("the store was built above");
                 match crate::resolution::what_a_symbol_means(
                     store,
+                    language,
                     Some(symbol.path.as_str()),
                     &symbol.name,
                 )? {
@@ -3270,6 +3329,9 @@ pub async fn measure(
                                 kind: String::new(),
                                 line: place.row + 1,
                                 language: language.to_string(),
+                                standing: Standing::Defines,
+                                owner: None,
+                                signature: Default::default(),
                             })
                             .collect(),
                     ),
@@ -3576,6 +3638,9 @@ mod tests {
             kind: "function_item".to_string(),
             line,
             language: "rust".to_string(),
+            standing: Default::default(),
+            owner: None,
+            signature: Default::default(),
         }
     }
 

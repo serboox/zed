@@ -11,6 +11,7 @@ use gpui::{
 use language::{Buffer, OffsetRangeExt as _};
 use project::search::{SearchQuery, SearchResult};
 use project::{Project, buffer_store::ProjectTransaction};
+use semantic_index::scopes::{InScope, LocalNames};
 use text::Anchor;
 use text::ToOffset as _;
 use ui::prelude::*;
@@ -188,6 +189,9 @@ pub struct RenamePreview {
     /// measured precision of matching by name alone depends entirely on this,
     /// so the reader is told rather than left to guess.
     name_means_one_thing: Option<bool>,
+    /// Whether a scope of the file binds the name, which leaves the rest of the
+    /// project out of the rename.
+    is_bound_in_a_scope: bool,
     applied: Option<ProjectTransaction>,
     scroll: ScrollHandle,
     _gathering_task: Option<Task<()>>,
@@ -218,6 +222,7 @@ impl RenamePreview {
             occurrences: Vec::new(),
             gathering: Gathering::Looking,
             name_means_one_thing: None,
+            is_bound_in_a_scope: false,
             applied: None,
             scroll: ScrollHandle::new(),
             _gathering_task: None,
@@ -230,9 +235,17 @@ impl RenamePreview {
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.project.clone();
         let subject = self.subject.clone();
-        self.name_means_one_thing = name_means_one_thing(&self.project, &subject.name, cx);
+        self.name_means_one_thing = name_means_one_thing(&self.project, &subject, cx);
         self._gathering_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let text = text_occurrences(&project, &subject.name, cx).await;
+            let in_its_scope = occurrences_in_its_scope(&subject, cx)
+                .await
+                .log_err()
+                .flatten();
+            let is_bound_in_a_scope = in_its_scope.is_some();
+            let text = match in_its_scope {
+                Some(found) => Ok(found),
+                None => text_occurrences(&project, &subject.name, cx).await,
+            };
             let text = match text {
                 Ok(found) => found,
                 Err(error) => {
@@ -247,6 +260,10 @@ impl RenamePreview {
             let stopped_early = text.len() >= AT_MOST;
             this.update(cx, |this, cx| {
                 this.occurrences = text;
+                if is_bound_in_a_scope {
+                    this.is_bound_in_a_scope = true;
+                    this.name_means_one_thing = Some(true);
+                }
                 this.gathering = Gathering::Found {
                     the_server_answered: false,
                     stopped_early,
@@ -260,17 +277,20 @@ impl RenamePreview {
             // This is the answer when no server is running at all, and it is
             // the difference between offering a call and offering every place
             // the word appears.
-            let reading = this
-                .update(cx, |this, cx| this.what_each_file_holds(cx))
-                .unwrap_or_default();
-            let recognised = cx
-                .background_spawn(async move { what_the_syntax_calls_a_reference(reading) })
-                .await;
-            this.update(cx, |this, cx| {
-                this.mark_what_the_grammar_recognised(&recognised, cx);
-                cx.notify();
-            })
-            .ok();
+            // A name bound in a scope is told apart already.
+            if !is_bound_in_a_scope {
+                let reading = this
+                    .update(cx, |this, cx| this.what_each_file_holds(cx))
+                    .unwrap_or_default();
+                let recognised = cx
+                    .background_spawn(async move { what_the_syntax_calls_a_reference(reading) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.mark_what_the_grammar_recognised(&recognised, cx);
+                    cx.notify();
+                })
+                .ok();
+            }
 
             // The authoritative half, however long it takes. What it names is
             // promoted out of "only the text" and ticked.
@@ -557,6 +577,100 @@ fn occurrence_of(buffer: Entity<Buffer>, range: Range<Anchor>, cx: &App) -> Opti
     })
 }
 
+/// Every place a name bound in a scope is written, all of them in the one file.
+/// `None` where the name under the cursor is not bound in one.
+///
+/// What is spelled the same inside that scope and means something else -- a
+/// comment, a field, an inner variable that hides this one -- comes with them,
+/// unticked: a key of a Go literal may be either, and leaving it out in silence
+/// would break the build.
+async fn occurrences_in_its_scope(
+    subject: &Subject,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<Option<Vec<Occurrence>>> {
+    let (named, snapshot) = cx.update(|_, cx| {
+        let buffer = subject.buffer.read(cx);
+        (
+            buffer.file().map(|file| file.path().to_string()),
+            buffer.snapshot(),
+        )
+    })?;
+    let Some(language) = named
+        .as_deref()
+        .and_then(semantic_index::languages::claiming)
+    else {
+        return Ok(None);
+    };
+    let asked_at = subject.at.to_offset(&snapshot);
+    let name = subject.name.clone();
+    let text = snapshot.text();
+    let found = cx
+        .background_spawn(async move { where_a_local_is_written(language, &text, &name, asked_at) })
+        .await?;
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    cx.update(|_, cx| {
+        Some(
+            found
+                .into_iter()
+                .filter_map(|(place, means_it)| {
+                    let range =
+                        snapshot.anchor_before(place.start)..snapshot.anchor_after(place.end);
+                    let occurrence = occurrence_of(subject.buffer.clone(), range, cx)?;
+                    Some(Occurrence {
+                        source: match means_it {
+                            true => Source::TheSyntax,
+                            false => Source::OnlyTheText,
+                        },
+                        chosen: means_it,
+                        ..occurrence
+                    })
+                })
+                .collect(),
+        )
+    })
+}
+
+/// The places in the scope of the local at `asked_at` where its name is
+/// written, in order, and whether each means that local.
+fn where_a_local_is_written(
+    language: &str,
+    text: &str,
+    name: &str,
+    asked_at: usize,
+) -> Result<Option<Vec<(Range<usize>, bool)>>> {
+    let is_name = |letter: char| letter.is_alphanumeric() || letter == '_';
+    let word_starts_at = text
+        .get(..asked_at)
+        .map_or(asked_at, |before| before.trim_end_matches(is_name).len());
+    let names = LocalNames::in_text(language, text.as_bytes())?;
+    let InScope::Local(local) = names.meaning_of(name, word_starts_at) else {
+        return Ok(None);
+    };
+
+    let mut places: Vec<(Range<usize>, bool)> = local
+        .written
+        .iter()
+        .map(|place| (place.clone(), true))
+        .collect();
+    let scope = text.get(local.seen_over.clone()).unwrap_or_default();
+    for (at, _) in scope.match_indices(name) {
+        let place = local.seen_over.start + at..local.seen_over.start + at + name.len();
+        let is_a_whole_word = !text
+            .get(..place.start)
+            .is_some_and(|before| before.ends_with(is_name))
+            && !text
+                .get(place.end..)
+                .is_some_and(|after| after.starts_with(is_name));
+        if is_a_whole_word && !local.written.contains(&place) {
+            places.push((place, false));
+        }
+    }
+    places.sort_by_key(|(place, _)| place.start);
+    Ok(Some(places))
+}
+
 /// Every place the word occurs, as text and nothing more.
 async fn text_occurrences(
     project: &Entity<Project>,
@@ -671,8 +785,8 @@ async fn server_occurrences(
 }
 
 /// Whether the index is prepared to say what this name means, with no language
-/// server asked. `None` where there is no index to ask, or where a background
-/// pass is holding it.
+/// server asked. `None` where there is no index to ask, or where the name is
+/// written in no file it could know the language of.
 ///
 /// It used to be counted here -- one definition under the name and the ticks
 /// were safe -- which missed the two rules that cost the most: a name that is
@@ -680,9 +794,12 @@ async fn server_occurrences(
 /// of a type. Both were already worked out and measured in the index; they were
 /// simply not reachable from the editor. Now the index answers, and this asks
 /// it.
-fn name_means_one_thing(project: &Entity<Project>, name: &str, cx: &App) -> Option<bool> {
+fn name_means_one_thing(project: &Entity<Project>, subject: &Subject, cx: &App) -> Option<bool> {
     let index = symbol_index::of_project(project, cx)?;
-    let answer = index.read(cx).what_a_name_means(name)?;
+    let index = index.read(cx);
+    let path = subject.buffer.read(cx).file()?.path().to_string();
+    let language = index.language_of(std::path::Path::new(&path))?;
+    let answer = index.what_a_name_means(&language, &subject.name)?;
     Some(matches!(
         answer,
         semantic_index::resolution::WhatItMeans::TheseAre(_)
@@ -794,6 +911,11 @@ impl RenamePreview {
     /// decides whether matching by name is worth anything: how many
     /// definitions in the project carry it.
     fn what_the_grammar_means(&self) -> SharedString {
+        if self.is_bound_in_a_scope {
+            return "This name is bound in a scope of this file, and these are all the places \
+                    that mean it."
+                .into();
+        }
         match self.name_means_one_thing {
             Some(true) => "A call, a field, a type use or a name -- not a comment and not a \
                            string. This name is declared once, so these are references to it."
@@ -986,14 +1108,23 @@ mod tests {
         if first_time {
             init_test(cx);
         }
+        preview_from("one.rs", files, name, cx).await
+    }
+
+    /// The preview on the first `name` in the file called `opened`.
+    async fn preview_from(
+        opened: &str,
+        files: serde_json::Value,
+        name: &str,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Project>, Entity<RenamePreview>, VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(util::path!("/project"), files).await;
         let project = Project::test(fs, [util::path!("/project").as_ref()], cx).await;
 
+        let opened = std::path::Path::new(util::path!("/project")).join(opened);
         let buffer = project
-            .update(cx, |project, cx| {
-                project.open_local_buffer(util::path!("/project/one.rs"), cx)
-            })
+            .update(cx, |project, cx| project.open_local_buffer(opened, cx))
             .await
             .expect("the first file opens");
         let at = buffer.read_with(cx, |buffer, _| {
@@ -1073,6 +1204,64 @@ mod tests {
                 "the word inside prose is still listed, and still only text"
             );
         });
+    }
+
+    /// A parameter is renamed inside its function and nowhere else: not in the
+    /// function beside it, and not in the file that declares the same name.
+    #[gpui::test]
+    async fn a_local_is_renamed_over_its_scope_and_nowhere_else(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_project, view, mut cx) = preview_from(
+            "one.go",
+            json!({
+                "one.go": "package shop\n\n\
+                           func open(client string) string {\n\
+                           \t// the client comes in\n\
+                           \tclient = client + \"x\"\n\
+                           \treturn client\n\
+                           }\n\n\
+                           func other(client int) int { return client }\n",
+                "two.go": "package shop\n\nvar client = 1\n",
+            }),
+            "client",
+            cx,
+        )
+        .await;
+
+        let listed: Vec<(u32, Source, bool)> = view.read_with(&cx, |view, _| {
+            view.occurrences()
+                .iter()
+                .map(|one| (one.row, one.source, one.chosen))
+                .collect()
+        });
+        assert_eq!(
+            listed,
+            vec![
+                (3, Source::TheSyntax, true),
+                (4, Source::OnlyTheText, false),
+                (5, Source::TheSyntax, true),
+                (5, Source::TheSyntax, true),
+                (6, Source::TheSyntax, true),
+            ]
+        );
+
+        view.update_in(&mut cx, |view, window, cx| {
+            view.new_name
+                .update(cx, |editor, cx| editor.set_text("buyer", window, cx));
+            view.apply(cx);
+        });
+        cx.run_until_parked();
+        let text = view.read_with(&cx, |view, cx| view.occurrences()[0].buffer.read(cx).text());
+        assert_eq!(
+            text,
+            "package shop\n\n\
+             func open(buyer string) string {\n\
+             \t// the client comes in\n\
+             \tbuyer = buyer + \"x\"\n\
+             \treturn buyer\n\
+             }\n\n\
+             func other(client int) int { return client }\n"
+        );
     }
 
     /// The gate this step was written around: every file changes together, and

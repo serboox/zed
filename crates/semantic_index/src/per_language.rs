@@ -8,9 +8,11 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 use streaming_iterator::StreamingIterator as _;
 
+use crate::definitions::{Announced, Standing};
 use crate::languages::{self, Readable};
 use crate::measure::{Spread, as_memory, as_time, spread_of};
 use crate::walk;
+use crate::written_types::{self, StructName};
 
 /// How much further than Rust's own cost, per megabyte of source, a language
 /// may run before the plan calls it a badly written query. Public so the
@@ -206,12 +208,6 @@ fn per_megabyte_cost(took: Duration, bytes: u64) -> Duration {
 /// wide symbol index rather than in a single file's own outline, where a
 /// nested `let` or an object literal's own key is legitimately useful to see
 /// listed beside the function that holds it.
-///
-/// For every language but TypeScript, TSX and JavaScript this is `true`
-/// unconditionally: reading `crates/go/outline.scm`, `python/outline.scm`,
-/// `c/outline.scm` and `cpp/outline.scm` end to end found nothing of the
-/// same shape -- Go's own `var`/`const` capture is already anchored to
-/// `source_file`, so it has no nested-in-a-function variant to begin with.
 ///
 /// TypeScript, TSX and JavaScript are one case, not three: `tsx/outline.scm`
 /// is byte-identical to `typescript/outline.scm` (verified: same checksum),
@@ -905,6 +901,15 @@ const GO_ARCHITECTURES: &[&str] = &[
     "wasm",
 ];
 
+/// Whether [`names_bound_in_a_scope`] knows the shapes this language binds names
+/// with. Of any other language an empty list says nothing.
+pub fn bindings_are_listed(language: &str) -> bool {
+    matches!(
+        language,
+        "go" | "python" | "typescript" | "tsx" | "javascript" | "c" | "cpp"
+    )
+}
+
 /// Whether `node` declares names whose meaning is the scope they are read in
 /// -- a local, a parameter, a generic parameter, an import's alias. Such a
 /// name cannot be answered about by text alone, so the index declines to.
@@ -1147,9 +1152,27 @@ fn identifiers_under(node: tree_sitter::Node, contents: &[u8]) -> Vec<String> {
     found
 }
 
+/// In C and C++ the query matches a `struct shelf` wherever it is written, and
+/// most of those only use the type: a parameter, a field, a variable. It also
+/// matches what a function body declares, which is a local or repeats a
+/// declaration made outside it. Go's `var` capture is anchored to `source_file`,
+/// and its `const` and `type` are not.
 pub fn is_declaration(language: &str, defined: tree_sitter::Node) -> bool {
-    if !matches!(language, "typescript" | "tsx" | "javascript") {
-        return true;
+    match language {
+        "c" | "cpp" => {
+            let is_written_by_a_declaration = matches!(
+                defined.kind(),
+                "declaration" | "init_declarator" | "identifier" | "alias_declaration"
+            );
+            return !only_uses_a_type(defined)
+                && !(is_written_by_a_declaration && is_inside_a_function_body(defined));
+        }
+        "go" => {
+            return !(matches!(defined.kind(), "const_spec" | "type_spec")
+                && is_inside_a_function_body(defined));
+        }
+        "typescript" | "tsx" | "javascript" => {}
+        _ => return true,
     }
     match defined.kind() {
         // An object literal's own `key: value` entry. The query's own
@@ -1185,6 +1208,388 @@ pub fn is_declaration(language: &str, defined: tree_sitter::Node) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether `defined` is a `struct shelf` that says which type something has,
+/// rather than one that declares the type. A body always declares; without one,
+/// only `struct shelf;` standing on its own does.
+fn only_uses_a_type(defined: tree_sitter::Node) -> bool {
+    if !is_a_c_type_specifier(defined) || defined.child_by_field_name("body").is_some() {
+        return false;
+    }
+    let Some(parent) = defined.parent() else {
+        return false;
+    };
+    // Inside a class `struct Hidden;` is a field declaration that declares no
+    // field, which is how a nested type is announced.
+    if parent.kind() == "field_declaration" && parent.child_by_field_name("declarator").is_none() {
+        return false;
+    }
+    parent.child_by_field_name("type") == Some(defined)
+}
+
+pub(crate) fn is_a_c_type_specifier(node: tree_sitter::Node) -> bool {
+    matches!(
+        node.kind(),
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+    )
+}
+
+/// The node holding the name a declaration is found by, out of the one its
+/// query captured. Only C++ makes the two differ: `void ns::Widget::draw()`
+/// declares `draw`, and that is the word written wherever it is called.
+pub fn the_declared_name<'tree>(
+    language: &str,
+    captured: tree_sitter::Node<'tree>,
+) -> tree_sitter::Node<'tree> {
+    if !matches!(language, "c" | "cpp") {
+        return captured;
+    }
+    let mut name = name_in_a_declarator(captured).unwrap_or(captured);
+    while name.kind() == "qualified_identifier"
+        && let Some(inner) = name.child_by_field_name("name")
+    {
+        name = inner;
+    }
+    name
+}
+
+/// The name a C declarator declares, past the pointers, the arrays and the
+/// parameters around it.
+fn name_in_a_declarator(declarator: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut current = declarator;
+    loop {
+        current = match current.kind() {
+            "identifier" | "field_identifier" | "type_identifier" | "qualified_identifier" => {
+                return Some(current);
+            }
+            "init_declarator"
+            | "pointer_declarator"
+            | "array_declarator"
+            | "function_declarator" => current.child_by_field_name("declarator")?,
+            // The grammar gives what these hold no field, and
+            // `(__stdcall *held)` holds something else in front of it.
+            "reference_declarator" | "attributed_declarator" => current.named_child(0)?,
+            "parenthesized_declarator" => {
+                let last = current.named_child_count().checked_sub(1)?;
+                current.named_child(last as u32)?
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// What a C or C++ file declares and an outline does not show: the variables of
+/// a C file, what is declared through a pointer, a reference or an array, and
+/// the names `using` gives to types. Each is the node that declares and the one
+/// that holds its name.
+pub(crate) fn declared_beside_the_outline<'tree>(
+    language: &str,
+    root: tree_sitter::Node<'tree>,
+) -> Vec<(tree_sitter::Node<'tree>, tree_sitter::Node<'tree>)> {
+    let mut found = Vec::new();
+    if !matches!(language, "c" | "cpp") {
+        return found;
+    }
+    let mut walking = vec![root];
+    while let Some(node) = walking.pop() {
+        match node.kind() {
+            "alias_declaration" => {
+                if let Some(name) = node.child_by_field_name("name")
+                    && is_declaration(language, node)
+                {
+                    found.push((node, name));
+                }
+            }
+            "declaration" | "field_declaration" => {
+                let is_a_c_field = language == "c" && node.kind() == "field_declaration";
+                let mut cursor = node.walk();
+                for declarator in node.children_by_field_name("declarator", &mut cursor) {
+                    let Some(name) = name_in_a_declarator(declarator) else {
+                        continue;
+                    };
+                    let is_a_prototype = name
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "function_declarator");
+                    let defined = match declarator.kind() {
+                        _ if is_a_c_field => node,
+                        "init_declarator" => declarator,
+                        _ => name,
+                    };
+                    if !is_a_prototype && is_declaration(language, defined) {
+                        found.push((defined, name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        walking.extend(node.named_children(&mut cursor));
+    }
+    found.sort_by_key(|(_, name)| name.start_byte());
+    found
+}
+
+/// The macros declared as `pub macro Name(..)`, by their names and lines. The
+/// standard library writes what `#[derive(..)]` names this way, and the grammar
+/// does not know the form.
+pub(crate) fn rust_macros_the_grammar_cannot_read(
+    language: &str,
+    contents: &[u8],
+) -> Vec<(String, u32)> {
+    if language != "rust" {
+        return Vec::new();
+    }
+    contents
+        .split(|byte| *byte == b'\n')
+        .enumerate()
+        .filter_map(|(row, line)| {
+            let line = line.trim_ascii_start().strip_prefix(b"pub")?;
+            let line = std::str::from_utf8(line).ok()?;
+            let line = match line.strip_prefix('(') {
+                Some(limited) => limited.split_once(')')?.1,
+                None => line,
+            };
+            let named = line.trim_start().strip_prefix("macro ")?.trim_start();
+            let end = named
+                .find(|letter: char| !letter.is_alphanumeric() && letter != '_')
+                .unwrap_or(named.len());
+            let (name, rest) = named.split_at_checked(end)?;
+            (!name.is_empty() && rest.trim_start().starts_with(['(', '{']))
+                .then(|| (name.to_string(), row as u32 + 1))
+        })
+        .collect()
+}
+
+/// The type a declaration is a member of, by its last name, and in C++ also the
+/// namespace it is in: read from the qualifier where the name is written with
+/// one, and from what encloses the declaration where it is not.
+///
+/// Of C only a field has one: its tags and functions all share the one
+/// namespace.
+pub fn owner_of(
+    language: &str,
+    defined: tree_sitter::Node,
+    captured: tree_sitter::Node,
+    contents: &[u8],
+) -> Option<String> {
+    match language {
+        "cpp" => {}
+        "c" if defined.kind() == "field_declaration" => {}
+        _ => return written_types::owner_of(language, defined, contents),
+    }
+    if captured.kind() == "qualified_identifier" {
+        let mut qualified = captured;
+        while let Some(inner) = qualified.child_by_field_name("name")
+            && inner.kind() == "qualified_identifier"
+        {
+            qualified = inner;
+        }
+        return last_name_of_a_scope(qualified.child_by_field_name("scope")?, contents);
+    }
+    let mut current = defined;
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            "class_specifier" | "struct_specifier" | "union_specifier" => {
+                match written_types::name_of_a_struct(parent, contents) {
+                    StructName::Named(name) => return Some(name),
+                    StructName::Nameless => return None,
+                    StructName::PartOfTheOuter => {}
+                }
+            }
+            "namespace_definition" => {
+                if let Some(name) = parent.child_by_field_name("name") {
+                    return last_name_of_a_scope(name, contents);
+                }
+            }
+            _ => {}
+        }
+        current = parent;
+    }
+    None
+}
+
+fn last_name_of_a_scope(scope: tree_sitter::Node, contents: &[u8]) -> Option<String> {
+    if matches!(scope.kind(), "template_type" | "qualified_identifier")
+        && let Some(name) = scope.child_by_field_name("name")
+    {
+        return last_name_of_a_scope(name, contents);
+    }
+    // `namespace a::b` holds both names in one node.
+    let last = scope.utf8_text(contents).ok()?.rsplit("::").next()?.trim();
+    (!last.is_empty()).then(|| last.to_string())
+}
+
+/// Whether a declaration is the thing itself or only speaks of it -- see
+/// [`Standing`]. `captured` is the name as the outline query captured it, and
+/// `owner` what [`owner_of`] says about the same declaration.
+pub fn standing(
+    language: &str,
+    defined: tree_sitter::Node,
+    captured: tree_sitter::Node,
+    owner: Option<&str>,
+    contents: &[u8],
+) -> Standing {
+    match (language, defined.kind()) {
+        ("rust", "impl_item") | ("java", "constructor_declaration") => Standing::Attaches,
+        ("c" | "cpp", _) => c_standing(defined, captured, owner, contents),
+        _ => Standing::Defines,
+    }
+}
+
+fn c_standing(
+    defined: tree_sitter::Node,
+    captured: tree_sitter::Node,
+    owner: Option<&str>,
+    contents: &[u8],
+) -> Standing {
+    if is_a_c_type_specifier(defined) {
+        return match defined.child_by_field_name("body") {
+            Some(_) => Standing::Defines,
+            None => Standing::Announces(Announced::Type),
+        };
+    }
+    let text_of = |node: tree_sitter::Node| node.utf8_text(contents).ok();
+    if defined.kind() == "alias_declaration" {
+        return Standing::Defines;
+    }
+    if defined.kind() == "type_definition" {
+        // `typedef struct node { ... } node;` is one type under one name.
+        let names_the_same_type = defined
+            .child_by_field_name("type")
+            .filter(|aliased| is_a_c_type_specifier(*aliased))
+            .and_then(|aliased| aliased.child_by_field_name("name"))
+            .is_some_and(|name| text_of(name) == text_of(captured));
+        return match names_the_same_type {
+            true => Standing::Announces(Announced::Type),
+            false => Standing::Defines,
+        };
+    }
+
+    let Some(written_in) = declaration_around(captured) else {
+        return Standing::Defines;
+    };
+    // `(*callback)` is a variable holding a function, not a function.
+    let declares_a_function = captured.kind() != "parenthesized_declarator"
+        && captured
+            .parent()
+            .is_some_and(|parent| parent.kind() == "function_declarator");
+    if !declares_a_function {
+        let has_its_storage_elsewhere = written_in.kind() == "field_declaration"
+            && written_in.child_by_field_name("default_value").is_none()
+            && is_declared(written_in, "static", contents)
+            || written_in.kind() == "declaration"
+                && !is_given_a_value(captured, written_in)
+                && is_declared(written_in, "extern", contents);
+        return match has_its_storage_elsewhere {
+            true => Standing::Announces(Announced::Value),
+            false => Standing::Defines,
+        };
+    }
+    // Only a constructor is written with no type and under its class's name.
+    if owner.is_some()
+        && owner == text_of(the_declared_name("cpp", captured))
+        && written_in
+            .child_by_field_name("type")
+            .is_none_or(|written| text_of(written).is_some_and(is_spelled_as_a_macro))
+    {
+        return Standing::Attaches;
+    }
+    match written_in.kind() {
+        "field_declaration" => Standing::Announces(Announced::Method),
+        "declaration" => Standing::Announces(Announced::Function),
+        _ => Standing::Defines,
+    }
+}
+
+/// The whole declaration a declarator belongs to, past the pointers and
+/// references wrapped around the name.
+pub(crate) fn declaration_around(declarator: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut current = declarator;
+    while let Some(parent) = current.parent() {
+        if matches!(
+            parent.kind(),
+            "function_definition" | "declaration" | "field_declaration"
+        ) {
+            return Some(parent);
+        }
+        current = parent;
+    }
+    None
+}
+
+fn is_declared(declaration: tree_sitter::Node, storage: &str, contents: &[u8]) -> bool {
+    let mut walking = declaration.walk();
+    declaration.named_children(&mut walking).any(|child| {
+        child.kind() == "storage_class_specifier" && child.utf8_text(contents) == Ok(storage)
+    })
+}
+
+fn is_given_a_value(name: tree_sitter::Node, declaration: tree_sitter::Node) -> bool {
+    let mut current = name;
+    while let Some(parent) = current.parent()
+        && parent != declaration
+    {
+        if parent.kind() == "init_declarator" {
+            return true;
+        }
+        current = parent;
+    }
+    current.kind() == "init_declarator"
+}
+
+fn is_spelled_as_a_macro(word: &str) -> bool {
+    word.len() > 1
+        && word
+            .chars()
+            .all(|letter| letter.is_ascii_uppercase() || letter.is_ascii_digit() || letter == '_')
+}
+
+fn is_inside_a_function_body(node: tree_sitter::Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if matches!(parent.kind(), "compound_statement" | "block") {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// The languages whose files name one another's declarations directly, so that
+/// a name written in one of them may be declared in another.
+///
+/// C and C++ share their headers -- the editor itself reads every `.h` as C++ --
+/// and link against each other's functions. JavaScript, TypeScript and TSX
+/// import from one another by name in one project. No other pair the editor
+/// ships has that: two languages that meet only through a generated binding or
+/// a wire format declare their names separately, and a name shared across that
+/// line is two names.
+const FAMILIES: &[&[&str]] = &[&["c", "cpp"], &["javascript", "typescript", "tsx"]];
+
+/// How many languages the largest of [`FAMILIES`] holds.
+pub const MOST_IN_A_FAMILY: usize = 3;
+
+/// Whether a name written in a file of `one` language may be declared in a file
+/// of the `other`.
+pub fn share_names(one: &str, other: &str) -> bool {
+    one == other
+        || FAMILIES
+            .iter()
+            .any(|family| family.contains(&one) && family.contains(&other))
+}
+
+/// Every language whose declarations a file of `language` may name, itself
+/// among them. A family shorter than the longest repeats `language`, so that a
+/// query over the list always has the same number of places to fill.
+pub fn family_of(language: &str) -> [&str; MOST_IN_A_FAMILY] {
+    let mut names = [language; MOST_IN_A_FAMILY];
+    if let Some(family) = FAMILIES.iter().find(|family| family.contains(&language)) {
+        for (place, name) in names.iter_mut().zip(family.iter().copied()) {
+            *place = name;
+        }
+    }
+    names
 }
 
 /// Whether `defined` -- a `method_definition` node -- sits inside an object
@@ -1308,6 +1713,7 @@ pub fn declares_a_type(language: &str, kind: &str) -> bool {
             "union_specifier",
             "enum_specifier",
             "type_definition",
+            "alias_declaration",
         ],
         "java" => &[
             "class_declaration",
@@ -1407,6 +1813,35 @@ mod tests {
     fn a_language_whose_qualifiers_are_not_read_claims_nothing() {
         assert!(!declares_at_package_level("rust", "struct_item"));
         assert!(!declares_at_package_level("python", "class_definition"));
+    }
+
+    #[test]
+    fn only_languages_that_name_each_others_declarations_share_names() {
+        assert!(share_names("c", "cpp") && share_names("cpp", "c"));
+        assert!(share_names("javascript", "tsx") && share_names("typescript", "javascript"));
+        assert!(share_names("go", "go"));
+        for (one, other) in [("rust", "go"), ("java", "cpp"), ("python", "c")] {
+            assert!(!share_names(one, other), "{one} and {other}");
+        }
+    }
+
+    #[test]
+    fn a_family_names_every_language_in_it_and_no_other() {
+        for family in FAMILIES {
+            assert!(
+                family.len() <= MOST_IN_A_FAMILY,
+                "{family:?} does not fit the queries built over it"
+            );
+            for language in *family {
+                let named = family_of(language);
+                assert!(
+                    family.iter().all(|member| named.contains(member)),
+                    "{language}: {named:?}"
+                );
+                assert!(named.iter().all(|named| share_names(language, named)));
+            }
+        }
+        assert!(family_of("rust").iter().all(|named| *named == "rust"));
     }
 
     fn rust_language() -> Readable {
@@ -1688,9 +2123,8 @@ describe("a suite", () => {
         }
     }
 
-    /// Nothing that is a real declaration in Rust is dropped: the filter is a
-    /// TypeScript-family concern, and for every other language
-    /// `is_declaration` answers `true` before it ever looks at a kind.
+    /// Nothing that is a real declaration in Rust is dropped: Rust's outline
+    /// query captures declarations and nothing else.
     #[test]
     fn a_rust_fixture_is_unaffected_by_the_filter() {
         const A_RUST_FILE: &str = "pub struct Thing {\n    field: u32,\n}\n\npub fn work() {\n    let local = 1;\n    local\n}\n\npub const LIMIT: u32 = 10;\n";

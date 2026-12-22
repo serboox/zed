@@ -648,6 +648,9 @@ mod tests {
             kind: "function_item".to_string(),
             line,
             language: language.to_string(),
+            standing: Default::default(),
+            owner: None,
+            signature: Default::default(),
         }
     }
 

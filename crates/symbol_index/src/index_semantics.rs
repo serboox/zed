@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -7,17 +9,23 @@ use collections::{HashMap, HashSet};
 use editor::{Editor, RenameTarget, SemanticsProvider};
 use futures::future::Shared;
 use gpui::{App, AppContext as _, Entity, Task, WeakEntity, Window};
-use language::{Buffer, BufferId, BufferRow};
+use language::{Buffer, BufferId, BufferRow, Capability};
 use project::{
     DocumentHighlight, InProcessSemantics, InProcessSemanticsContext, InProcessSpan, InlayHint,
     InvalidationStrategy, LocationLink, Project, ProjectTransaction,
     lsp_store::{BufferSemanticTokens, CacheInlayHints},
 };
-use semantic_index::definitions::Definition;
-use semantic_index::resolution::WhatItMeans;
+use semantic_index::candidates::AskedFrom;
+use semantic_index::definitions::{A_WHOLE_FILE, Definition};
+use semantic_index::dependencies::{Asker, Dependencies, LookedFor, MOST_ANSWERS};
+use semantic_index::meaning::Meant;
+use semantic_index::receivers::{MeansTheMember, ParsedText, WhoseMember};
+use semantic_index::resolution::{WhatItMeans, WhyNot};
+use semantic_index::scopes::{InScope, LocalNames};
 
-use crate::WhatTheQualifierSays;
+use crate::{LookingForImplementations, TellingMembersApart, WhatTheQualifierSays};
 use text::ToOffset as _;
+use util::ResultExt as _;
 
 /// Answers what a language server would, where the project's own index knows,
 /// and hands everything else to the server.
@@ -29,12 +37,49 @@ use text::ToOffset as _;
 /// still sees the highlight, and one who does spares the server a request per
 /// keystroke.
 ///
+/// A name bound in a scope is answered about from the buffer and never from the
+/// index: the project may declare something else under the same name.
+///
 /// Everything else is the project's, unchanged. A provider that answered half a
 /// question would be worse than one that answers none: the editor cannot tell
 /// an empty answer from an answer of nothing.
 pub struct IndexFirst {
     project: WeakEntity<Project>,
     index: WeakEntity<crate::SymbolIndex>,
+    bound_names: RefCell<Option<BoundNames>>,
+    parsed: RefCell<Option<Parsed>>,
+}
+
+/// One version of one buffer as a file whose members can be asked about, kept
+/// for the same reason.
+struct Parsed {
+    buffer: BufferId,
+    version: clock::Global,
+    /// `None` for a text that is not worth reading or could not be read.
+    text: Option<Rc<ParsedText>>,
+}
+
+/// The names one version of one buffer binds in its scopes, kept because the
+/// same text is asked about on every move of the cursor.
+struct BoundNames {
+    buffer: BufferId,
+    version: clock::Global,
+    names: Rc<LocalNames>,
+}
+
+/// The word under the cursor, and what the scopes of its file have to say.
+struct AskedWord {
+    snapshot: language::BufferSnapshot,
+    range: Range<usize>,
+    name: String,
+    language: String,
+    names: Rc<LocalNames>,
+}
+
+impl AskedWord {
+    fn meaning(&self) -> InScope<'_> {
+        self.names.meaning_of(&self.name, self.range.start)
+    }
 }
 
 impl IndexFirst {
@@ -45,11 +90,119 @@ impl IndexFirst {
         Self {
             project: project.downgrade(),
             index: index.downgrade(),
+            bound_names: RefCell::default(),
+            parsed: RefCell::default(),
         }
     }
 }
 
 impl IndexFirst {
+    fn word_asked_about(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        cx: &App,
+    ) -> Option<AskedWord> {
+        let index = self.index.upgrade()?;
+        let snapshot = buffer.read(cx).snapshot();
+        let offset = position.to_offset(&snapshot);
+        let (range, name) = word_at(&snapshot, offset)?;
+        let language = language_of(index.read(cx), buffer, cx)?;
+        let names = self.names_bound_in(&language, &snapshot);
+        Some(AskedWord {
+            snapshot,
+            range,
+            name,
+            language,
+            names,
+        })
+    }
+
+    fn names_bound_in(
+        &self,
+        language: &str,
+        snapshot: &language::BufferSnapshot,
+    ) -> Rc<LocalNames> {
+        if let Some(kept) = self.bound_names.borrow().as_ref()
+            && kept.buffer == snapshot.remote_id()
+            && kept.version == *snapshot.version()
+        {
+            return kept.names.clone();
+        }
+        let names = Rc::new(names_bound_in(language, snapshot));
+        *self.bound_names.borrow_mut() = Some(BoundNames {
+            buffer: snapshot.remote_id(),
+            version: snapshot.version().clone(),
+            names: names.clone(),
+        });
+        names
+    }
+
+    fn parsed(
+        &self,
+        language: &str,
+        snapshot: &language::BufferSnapshot,
+    ) -> Option<Rc<ParsedText>> {
+        if let Some(kept) = self.parsed.borrow().as_ref()
+            && kept.buffer == snapshot.remote_id()
+            && kept.version == *snapshot.version()
+        {
+            return kept.text.clone();
+        }
+        let text = (snapshot.len() <= LONGEST_TEXT_READ_FOR_ITS_SCOPES)
+            .then(|| ParsedText::read(language, snapshot.text()).log_err())
+            .flatten()
+            .flatten()
+            .map(Rc::new);
+        *self.parsed.borrow_mut() = Some(Parsed {
+            buffer: snapshot.remote_id(),
+            version: snapshot.version().clone(),
+            text: text.clone(),
+        });
+        text
+    }
+
+    /// Whose member the word that starts at `start` is, by the types written
+    /// around it.
+    fn whose_member(
+        &self,
+        index: &crate::SymbolIndex,
+        buffer: &Entity<Buffer>,
+        snapshot: &language::BufferSnapshot,
+        language: &str,
+        start: usize,
+        cx: &App,
+    ) -> WhoseMember {
+        let (Some(path), Some(text)) = (path_of(buffer, cx), self.parsed(language, snapshot))
+        else {
+            return WhoseMember::NotSaid;
+        };
+        index.whose_member(&path, &text, start)
+    }
+
+    /// Every place that means the local under the cursor, its binding among
+    /// them, or nothing where the word there is no local.
+    fn places_of_a_local(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        cx: &App,
+    ) -> Option<Vec<Range<text::Anchor>>> {
+        let word = self.word_asked_about(buffer, position, cx)?;
+        let InScope::Local(local) = word.meaning() else {
+            return None;
+        };
+        Some(
+            local
+                .written
+                .iter()
+                .map(|place| {
+                    word.snapshot.anchor_before(place.start)..word.snapshot.anchor_after(place.end)
+                })
+                .collect(),
+        )
+    }
+
     /// The occurrences the index calls this name's, in the file that is open.
     ///
     /// `None` where the index will not say -- an ambiguous name, a member of a
@@ -78,7 +231,9 @@ impl IndexFirst {
             .file()
             .map(|file| file.path().to_string().replace('\\', "/"))?;
 
-        let answer = index.read(cx).what_a_symbol_means(Some(&path), &name)?;
+        let index = index.read(cx);
+        let language = index.language_of(std::path::Path::new(&path))?;
+        let answer = index.what_a_symbol_means(&language, Some(&path), &name)?;
         let WhatItMeans::TheseAre(places) = answer else {
             return None;
         };
@@ -114,49 +269,235 @@ impl IndexFirst {
     /// Where the index says the name under the cursor is declared, worked out
     /// while the buffer and the index are both in hand.
     ///
-    /// The same gate as everywhere else here: nothing for a name the index will
-    /// not resolve, and nothing for a name it declares more than once. Landing
-    /// a reader in the wrong file is worse than not moving them.
+    /// The scopes around the name first, then the index. One place where the
+    /// name means one thing, and the nearest few where it may mean several:
+    /// those are for the reader to choose from, so nobody else here takes them
+    /// for an answer.
+    ///
+    /// `to_the_constructor` where a type that a value is made of is asked about
+    /// for what makes it.
     fn where_the_index_says(
         &self,
         buffer: &Entity<Buffer>,
         position: text::Anchor,
+        to_the_constructor: bool,
         cx: &mut App,
     ) -> Option<Declared> {
-        let index = self.index.upgrade()?;
-        let snapshot = buffer.read(cx).snapshot();
-        let offset = position.to_offset(&snapshot);
-        let (range, name) = word_at(&snapshot, offset)?;
+        let word = self.word_asked_about(buffer, position, cx)?;
+        let snapshot = &word.snapshot;
+        let anchored = |range: &Range<usize>| {
+            snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end)
+        };
+        let origin = language::Location {
+            buffer: buffer.clone(),
+            range: anchored(&word.range),
+        };
+        if let InScope::Local(local) = word.meaning() {
+            return Some(Declared {
+                origin,
+                at: DeclaredAt::ThisBuffer {
+                    range: anchored(&local.declared),
+                    is_a_type: local.is_a_type,
+                },
+            });
+        }
 
-        let (path, declared) = {
-            let index = index.read(cx);
-            // The qualified reading first, where there is one. It is strictly
-            // better informed than the bare name: `models.Symbol` says which
-            // package, and a project where `Symbol` happens to be declared
-            // once would otherwise be sent to that one whatever package the
-            // reader named.
-            match self.what_a_qualified_name_says(index, buffer, &snapshot, range.start, &name, cx)
-            {
-                WhatTheQualifierSays::DeclaredBy(path, declared) => (path, declared),
+        let index = self.index.upgrade()?;
+        let dependencies = crate::dependencies_for(&index, cx);
+        let index = index.read(cx);
+        let start = word.range.start;
+        let path_and_text = path_of(buffer, cx).zip(self.parsed(&word.language, snapshot));
+        let given = path_and_text
+            .as_ref()
+            .filter(|_| to_the_constructor)
+            .and_then(|(path, text)| index.given_to_a_constructor(path, text, start));
+        let known =
+            self.what_is_known(index, dependencies.clone(), buffer, &word, start, given, cx);
+        // Nothing says what it is called on, and most of what a project calls is
+        // the library's.
+        let of_the_library = path_and_text
+            .as_ref()
+            .filter(|(path, text)| {
+                known.abroad.is_none()
+                    && known.by_the_name_alone
+                    && index.is_a_rust_method_call(path, text, start)
+            })
+            .zip(dependencies)
+            .map(|((path, _), dependencies)| LookingAbroad {
+                dependencies,
+                asker: index.asker(path, &word.language),
+                looked_for: LookedFor::MethodOfTheRustLibrary(word.name.clone()),
+            });
+        let mut otherwise = match known.by_the_name_alone {
+            false => known.here,
+            true => match index.what_a_name_means(&word.language, &word.name)? {
+                WhatItMeans::TheseAre(_) => index
+                    .where_declared(&word.language, &word.name)
+                    .into_iter()
+                    .filter(|(_, one)| {
+                        path_and_text
+                            .as_ref()
+                            .is_none_or(|(path, text)| index.can_be_meant(path, text, start, one))
+                    })
+                    .collect(),
+                WhatItMeans::AskTheServer(WhyNot::NothingIsIndexed) => Vec::new(),
+                WhatItMeans::AskTheServer(_) => {
+                    self.what_a_name_may_mean(index, &word, buffer, of_the_library.is_some(), cx)
+                }
+            },
+        };
+        if let Some(given) = given
+            && let [(_, class)] = otherwise.as_slice()
+        {
+            let made = index.constructors_of(class, given);
+            if !made.is_empty() {
+                otherwise = made;
+            }
+        }
+        let is_of_either = of_the_library.is_some();
+        let at = match known.abroad.or(of_the_library) {
+            Some(looking) => DeclaredAt::Abroad {
+                looking,
+                otherwise,
+                is_of_either,
+                only_a_type: false,
+            },
+            None if otherwise.is_empty() => return None,
+            None => DeclaredAt::Files(otherwise),
+        };
+        Some(Declared { origin, at })
+    }
+
+    /// What is said of a name by the type it is written on, the package it is
+    /// qualified by, and the imports of its file, the first that speaks.
+    ///
+    /// Each is better informed than the bare name: `models.Symbol` says which
+    /// package, and a project where `Symbol` happens to be declared once would
+    /// otherwise be sent to that one whatever package the reader named.
+    fn what_is_known(
+        &self,
+        index: &crate::SymbolIndex,
+        dependencies: Option<Arc<Dependencies>>,
+        buffer: &Entity<Buffer>,
+        word: &AskedWord,
+        start: usize,
+        given_to_a_constructor: Option<usize>,
+        cx: &App,
+    ) -> Known {
+        let AskedWord {
+            snapshot,
+            name,
+            language,
+            ..
+        } = word;
+        let path_and_text = path_of(buffer, cx).zip(self.parsed(language, snapshot));
+        let looking = |looked_for: LookedFor| {
+            Some(LookingAbroad {
+                dependencies: dependencies.clone()?,
+                asker: index.asker(&path_of(buffer, cx)?, language),
+                looked_for,
+            })
+        };
+
+        // The type first: a local that hides an imported package is told by it.
+        match self.whose_member(index, buffer, snapshot, language, start, cx) {
+            WhoseMember::These(members) => {
+                return Known {
+                    here: members
+                        .into_iter()
+                        .map(|one| (index.root().join(&one.path), one))
+                        .collect(),
+                    is_a_member: true,
+                    ..Known::default()
+                };
+            }
+            WhoseMember::NotOfTheProject => {
+                return Known {
+                    abroad: path_and_text
+                        .and_then(|(path, text)| index.member_abroad(&path, &text, start, false))
+                        .and_then(|member| looking(LookedFor::Member(member))),
+                    is_a_member: true,
+                    ..Known::default()
+                };
+            }
+            WhoseMember::NotSaid => {}
+        }
+        let is_of_a_package =
+            match self.what_a_qualified_name_says(index, buffer, snapshot, start, name, cx) {
+                WhatTheQualifierSays::DeclaredBy(path, declared) => {
+                    return Known {
+                        here: vec![(path, declared)],
+                        ..Known::default()
+                    };
+                }
                 // The name belongs to that package, so nothing else the
                 // project declares under it is an answer to this.
-                WhatTheQualifierSays::OfAPackageThisCannotPlace => return None,
-                WhatTheQualifierSays::NotOfAPackage => {
-                    let WhatItMeans::TheseAre(_) = index.what_a_name_means(&name)? else {
-                        return None;
-                    };
-                    index.where_declared(&name)?
-                }
-            }
-        };
-        Some(Declared {
-            path,
-            declared,
-            origin: language::Location {
-                buffer: buffer.clone(),
-                range: snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end),
+                WhatTheQualifierSays::OfAPackageThisCannotPlace => true,
+                WhatTheQualifierSays::NotOfAPackage => false,
+            };
+        let meant = path_and_text.map_or(Meant::CannotTell, |(path, text)| {
+            index.what_the_file_says(&path, &text, start)
+        });
+        match meant {
+            Meant::This(one) => Known {
+                here: vec![(index.root().join(&one.path), one)],
+                ..Known::default()
             },
-        })
+            Meant::Outside { among, for_certain } => Known {
+                abroad: looking(match given_to_a_constructor {
+                    Some(given) => LookedFor::Made(among, given),
+                    None => LookedFor::Name(among),
+                }),
+                by_the_name_alone: !for_certain && !is_of_a_package,
+                ..Known::default()
+            },
+            Meant::CannotTell => Known {
+                by_the_name_alone: !is_of_a_package,
+                ..Known::default()
+            },
+        }
+    }
+
+    /// The declarations worth offering for a name that alone says too little.
+    fn what_a_name_may_mean(
+        &self,
+        index: &crate::SymbolIndex,
+        word: &AskedWord,
+        buffer: &Entity<Buffer>,
+        with_guesses: bool,
+        cx: &App,
+    ) -> Vec<(PathBuf, Definition)> {
+        if word.meaning() == InScope::PerhapsLocal {
+            return Vec::new();
+        }
+        let Some(path) = buffer
+            .read(cx)
+            .file()
+            .map(|file| file.path().to_string().replace('\\', "/"))
+        else {
+            return Vec::new();
+        };
+        let snapshot = &word.snapshot;
+        let start = word.range.start;
+        let head = the_head_of(snapshot);
+        let mut brought_in = index.brought_in_by(&word.language, &head);
+        brought_in.extend(index.reached_by_includes(&word.language, &path, &head));
+        let asked = AskedFrom {
+            path: &path,
+            row: snapshot.offset_to_point(start).row,
+            brought_in: &brought_in,
+            through_a_value: snapshot.reversed_chars_at(start).next() == Some('.'),
+        };
+        match self.parsed(&word.language, snapshot) {
+            Some(text) => index.declarations_a_word_may_mean(
+                &text,
+                start,
+                (word.language.as_str(), word.name.as_str()),
+                asked,
+                with_guesses,
+            ),
+            None => index.declarations_a_name_may_mean(&word.language, &word.name, asked),
+        }
     }
 
     /// What the qualifier written before the name under the cursor says.
@@ -175,11 +516,16 @@ impl IndexFirst {
     ) -> WhatTheQualifierSays {
         let (Some(qualifier), Some(language)) = (
             qualifier_before(snapshot, word_starts_at),
-            language_the_index_calls(buffer, cx),
+            language_of(index, buffer, cx),
         ) else {
             return WhatTheQualifierSays::NotOfAPackage;
         };
-        index.where_a_qualified_name_is_declared(language, &the_head_of(snapshot), &qualifier, name)
+        index.where_a_qualified_name_is_declared(
+            &language,
+            &the_head_of(snapshot),
+            &qualifier,
+            name,
+        )
     }
 
     /// Where the index says a go-to of `kind` should land, or nothing where it
@@ -192,29 +538,89 @@ impl IndexFirst {
         cx: &mut App,
     ) -> Option<Declared> {
         match kind {
-            // The index records the line a name is declared on. Nothing here
-            // splits a declaration held apart from its definition -- no
-            // language it reads is indexed twice over -- so the declaring line
-            // is the answer to either question.
+            // One answer to both questions. Where C or C++ splits the two, it
+            // is the body: the prototype repeats what the body's own first line
+            // says, and is what the index falls back to where no body is in the
+            // project.
             editor::GotoDefinitionKind::Symbol | editor::GotoDefinitionKind::Declaration => {
-                self.where_the_index_says(buffer, position, cx)
+                self.where_the_index_says(buffer, position, true, cx)
             }
             // Reached from the type's own name and from nowhere else. What type
             // an expression has needs inference, which nothing here does; but
             // where the name under the cursor is itself declared as a type, the
             // line declaring it is that type's definition.
             editor::GotoDefinitionKind::Type => {
-                let found = self.where_the_index_says(buffer, position, cx)?;
-                semantic_index::per_language::declares_a_type(
-                    &found.declared.language,
-                    &found.declared.kind,
-                )
-                .then_some(found)
+                let mut found = self.where_the_index_says(buffer, position, false, cx)?;
+                let is_a_type = match &mut found.at {
+                    DeclaredAt::ThisBuffer { is_a_type, .. } => *is_a_type,
+                    DeclaredAt::Files(files) => is_one_type(files),
+                    DeclaredAt::Abroad { only_a_type, .. } => {
+                        *only_a_type = true;
+                        true
+                    }
+                    DeclaredAt::WhereItIsImplemented(_) => false,
+                };
+                is_a_type.then_some(found)
             }
-            // Which types implement a trait is a relation the index does not
-            // record, and nothing short of one answers this.
-            editor::GotoDefinitionKind::Implementation => None,
+            editor::GotoDefinitionKind::Implementation => {
+                self.where_it_is_implemented(buffer, position, cx)
+            }
         }
+    }
+
+    /// What implements the trait, the interface or the base class under the
+    /// cursor, or the method of one.
+    fn where_it_is_implemented(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        cx: &mut App,
+    ) -> Option<Declared> {
+        let origin = self.asked_from(buffer, position, cx)?;
+        let declared = self.declaration_under(buffer, position, cx).or_else(|| {
+            match self.where_the_index_says(buffer, position, false, cx)?.at {
+                DeclaredAt::Files(files) => match files.as_slice() {
+                    [(_, only)] => Some(only.clone()),
+                    _ => None,
+                },
+                DeclaredAt::ThisBuffer { .. }
+                | DeclaredAt::Abroad { .. }
+                | DeclaredAt::WhereItIsImplemented(_) => None,
+            }
+        })?;
+        let index = self.index.upgrade()?;
+        let index = index.read(cx);
+        // Asked for anew: what came through the catalogue is without what the
+        // declaration says of itself.
+        let declared = index.declaration_on(
+            &declared.path,
+            declared.line.checked_sub(1)?,
+            &declared.name,
+        )?;
+        Some(Declared {
+            origin,
+            at: DeclaredAt::WhereItIsImplemented(index.looking_for_implementations(declared)?),
+        })
+    }
+
+    /// The declaration whose own name the cursor is on.
+    fn declaration_under(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        cx: &App,
+    ) -> Option<Definition> {
+        let index = self.index.upgrade()?;
+        let snapshot = buffer.read(cx).snapshot();
+        let (range, name) = word_at(&snapshot, position.to_offset(&snapshot))?;
+        index
+            .read(cx)
+            .declarations_in(&path_of(buffer, cx)?, &name)
+            .into_iter()
+            .find(|one| {
+                name_from_line(&snapshot, one.line.saturating_sub(1), &name)
+                    .is_some_and(|written| written.start == range.start)
+            })
     }
 
     /// What the index can say about the name under the cursor: the line that
@@ -231,49 +637,66 @@ impl IndexFirst {
         cx: &mut App,
     ) -> Option<Task<Option<Vec<project::Hover>>>> {
         let index = self.index.upgrade()?;
-        let snapshot = buffer.read(cx).snapshot();
-        let offset = position.to_offset(&snapshot);
-        let (range, name) = word_at(&snapshot, offset)?;
-
-        let (path, declared) = {
+        let word = self.word_asked_about(buffer, position, cx)?;
+        if matches!(word.meaning(), InScope::Local(_)) {
+            return None;
+        }
+        let dependencies = crate::dependencies_for(&index, cx);
+        let (here, abroad) = {
             let index = index.read(cx);
+            let known = self.what_is_known(
+                index,
+                dependencies,
+                buffer,
+                &word,
+                word.range.start,
+                None,
+                cx,
+            );
             // The same gate the underlining and the go-to go through, and for
-            // the same reason: the index declines a name that is also bound
-            // locally somewhere, or is a member of a type, because it cannot
-            // tell this occurrence of it from one of those. A card for the
-            // project's `run` shown over a local named `run` is a confident
-            // wrong answer, which is the only kind worth refusing outright.
-            // A qualified name is not one of those: the qualifier says which
-            // package, so it is read first and answers where the bare name
-            // cannot.
-            match self.what_a_qualified_name_says(index, buffer, &snapshot, range.start, &name, cx)
-            {
-                WhatTheQualifierSays::DeclaredBy(path, declared) => (path, declared),
-                // The name belongs to that package, so nothing else the
-                // project declares under it is an answer to this.
-                WhatTheQualifierSays::OfAPackageThisCannotPlace => return None,
-                WhatTheQualifierSays::NotOfAPackage => {
-                    let WhatItMeans::TheseAre(_) = index.what_a_name_means(&name)? else {
-                        return None;
-                    };
-                    index.where_declared(&name)?
-                }
-            }
+            // the same reason: the index declines a name it cannot tell from
+            // a member of a type or from another declaration. A card for the
+            // wrong `run` is a confident wrong answer, which is the only kind
+            // worth refusing outright, so the several a go-to offers to choose
+            // from are no card either.
+            let here = match known.by_the_name_alone {
+                true => match index.what_a_name_means(&word.language, &word.name) {
+                    Some(WhatItMeans::TheseAre(_)) => index
+                        .where_declared(&word.language, &word.name)
+                        .filter(|(_, one)| {
+                            path_of(buffer, cx)
+                                .zip(self.parsed(&word.language, &word.snapshot))
+                                .is_none_or(|(path, text)| {
+                                    index.can_be_meant(&path, &text, word.range.start, one)
+                                })
+                        }),
+                    _ => None,
+                },
+                false => the_only(known.here),
+            };
+            (here, known.abroad)
         };
 
         // The store holds what the file said when it was last read from disk.
         // Where the declaration is in the very buffer being edited, its line
         // number has moved and the card would quote the wrong line.
-        let open_path = buffer
-            .read(cx)
-            .file()
-            .map(|file| file.path().to_string().replace('\\', "/"));
-        if buffer.read(cx).is_dirty() && open_path.as_deref() == Some(declared.path.as_str()) {
+        let is_being_edited = buffer.read(cx).is_dirty();
+        let open_path = path_of(buffer, cx);
+        let here = here.filter(|(_, declared)| {
+            !(is_being_edited && open_path.as_deref() == Some(declared.path.as_str()))
+        });
+        if here.is_none() && abroad.is_none() {
             return None;
         }
 
+        let AskedWord {
+            snapshot, range, ..
+        } = word;
         let at = snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end);
         Some(cx.background_spawn(async move {
+            let (path, declared) = abroad
+                .and_then(|looking| the_only(looking.found()))
+                .or(here)?;
             let contents = std::fs::read_to_string(&path).ok()?;
             let card = card_for(&contents, &declared)?;
             Some(vec![project::Hover {
@@ -321,25 +744,61 @@ impl IndexFirst {
             })
             .flatten();
 
-        let places = {
-            let index = index.read(cx);
-            let WhatItMeans::TheseAre(places) = index.what_a_name_means(&name)? else {
-                return None;
-            };
-            places
+        let index = index.read(cx);
+        let language = language_of(index, buffer, cx)?;
+        let telling = self
+            .members_asked_about(index, buffer, &snapshot, &language, position, cx)
+            .and_then(|asked| index.telling_members_apart(asked));
+        let (places, narrowed) = match (index.what_a_name_means(&language, &name)?, telling) {
+            (WhatItMeans::TheseAre(places), None) => (places, Narrowed::No),
+            (WhatItMeans::TheseAre(places), Some(telling)) => {
+                (places, Narrowed::ByLeavingOutOthers(telling))
+            }
+            (WhatItMeans::AskTheServer(WhyNot::NothingIsIndexed), _)
+            | (WhatItMeans::AskTheServer(_), None) => return None,
+            (WhatItMeans::AskTheServer(_), Some(telling)) => (
+                index.every_place_named(&language, &name),
+                Narrowed::OnlyIfAllAreTold(telling),
+            ),
         };
         let places: Vec<_> = places
             .into_iter()
             .filter(|place| Some(place.path.as_str()) != being_edited.as_deref())
             .collect();
-        if places.is_empty() || places.len() > MOST_PLACES_WORTH_OPENING {
+        let most = match narrowed {
+            Narrowed::OnlyIfAllAreTold(_) => MOST_PLACES_WORTH_TELLING_APART,
+            Narrowed::No | Narrowed::ByLeavingOutOthers(_) => MOST_PLACES_WORTH_OPENING,
+        };
+        if places.is_empty() || places.len() > most {
             return None;
         }
         Some(NamedPlaces {
             name,
-            root: index.read(cx).root().to_path_buf(),
+            root: index.root().to_path_buf(),
             places,
+            narrowed,
         })
+    }
+
+    /// The member under the cursor, where it is one and its type is known:
+    /// written on a value, or declared right there.
+    fn members_asked_about(
+        &self,
+        index: &crate::SymbolIndex,
+        buffer: &Entity<Buffer>,
+        snapshot: &language::BufferSnapshot,
+        language: &str,
+        position: text::Anchor,
+        cx: &App,
+    ) -> Option<Vec<Definition>> {
+        let (range, _) = word_at(snapshot, position.to_offset(snapshot))?;
+        if let WhoseMember::These(found) =
+            self.whose_member(index, buffer, snapshot, language, range.start, cx)
+        {
+            return Some(found);
+        }
+        let declared = self.declaration_under(buffer, position, cx)?;
+        declared.owner.is_some().then(|| vec![declared])
     }
 
     /// The first thing any registered in-process semantics source says, asked
@@ -506,7 +965,9 @@ fn card_for(contents: &str, declared: &Definition) -> Option<Vec<project::HoverB
 /// `chars` is the file's text ending at the cursor, in reverse -- which is the
 /// only direction this can be answered in without parsing, and the only one a
 /// buffer gives cheaply.
-fn callee_before(chars: impl Iterator<Item = char>) -> Option<String> {
+///
+/// Beside the name, how many bytes before the cursor it starts.
+fn callee_before(chars: impl Iterator<Item = char>) -> Option<(usize, String)> {
     // Far enough to cross a long argument list written over several lines, and
     // short enough that a cursor outside any call does not walk the whole file
     // on every keystroke.
@@ -514,7 +975,10 @@ fn callee_before(chars: impl Iterator<Item = char>) -> Option<String> {
 
     let mut depth = 0usize;
     let mut walked = 0usize;
-    let mut chars = chars.peekable();
+    let mut bytes = 0usize;
+    let mut chars = chars
+        .inspect(|character| bytes += character.len_utf8())
+        .peekable();
     loop {
         walked += 1;
         if walked > AS_FAR_BACK_AS_A_CALL_IS_WORTH_LOOKING {
@@ -552,7 +1016,10 @@ fn callee_before(chars: impl Iterator<Item = char>) -> Option<String> {
     if backwards.is_empty() {
         return None;
     }
-    Some(backwards.into_iter().rev().collect())
+    // The character peeked at past the name was counted and is no part of it.
+    let past_the_name = chars.peek().map_or(0, |character| character.len_utf8());
+    drop(chars);
+    Some((bytes - past_the_name, backwards.into_iter().rev().collect()))
 }
 
 /// The label a signature popover shows for a declaration, and the comment
@@ -624,26 +1091,198 @@ fn comment_above(lines: &[&str], at: usize, markers: &[Arc<str>]) -> Option<Stri
 /// the reader asked from, kept together until it is known whether the file has
 /// to be opened at all.
 struct Declared {
-    path: std::path::PathBuf,
-    declared: Definition,
     origin: language::Location,
+    at: DeclaredAt,
 }
 
-/// Opens the file the index named and points at the name on the line it
-/// recorded, falling back to the start of that line where the name is no
-/// longer written there.
-async fn open_the_declaration(
+enum DeclaredAt {
+    /// Bound in a scope around the name, in the buffer it was asked from.
+    ThisBuffer {
+        range: Range<text::Anchor>,
+        is_a_type: bool,
+    },
+    /// The one declaration the name means, or the several it may mean.
+    Files(Vec<(PathBuf, Definition)>),
+    /// Whether anything implements it is only known once somebody has looked.
+    WhereItIsImplemented(LookingForImplementations),
+    /// By what the file says, outside the project. Whether it is there is only
+    /// known once somebody has looked.
+    Abroad {
+        looking: LookingAbroad,
+        /// What of the project the name may mean where it is not.
+        otherwise: Vec<(PathBuf, Definition)>,
+        /// Neither the project nor what is found outside of it comes first.
+        is_of_either: bool,
+        only_a_type: bool,
+    },
+}
+
+/// What is known of a name before the name alone is asked about.
+#[derive(Default)]
+struct Known {
+    here: Vec<(PathBuf, Definition)>,
+    abroad: Option<LookingAbroad>,
+    is_a_member: bool,
+    /// Nothing around the name rules out what the project calls by it.
+    by_the_name_alone: bool,
+}
+
+/// A question to put to the sources of what the project uses, away from the
+/// foreground thread: the first about a package reads all of it.
+struct LookingAbroad {
+    dependencies: Arc<Dependencies>,
+    asker: Asker,
+    looked_for: LookedFor,
+}
+
+impl LookingAbroad {
+    fn found(&self) -> Vec<(PathBuf, Definition)> {
+        self.dependencies
+            .find(&self.asker, &self.looked_for)
+            .into_iter()
+            .map(|found| (found.path, found.definition))
+            .collect()
+    }
+}
+
+fn the_only<T>(found: Vec<T>) -> Option<T> {
+    <[T; 1]>::try_from(found).ok().map(|[only]| only)
+}
+
+/// What a method called on a value of no known type may be, out of what the
+/// project declares and what the library does. The only one there is is an
+/// answer where both were looked through.
+fn of_either(
+    of_the_project: Vec<(PathBuf, Definition)>,
+    of_the_library: Vec<(PathBuf, Definition)>,
+    has_looked: bool,
+) -> Vec<(PathBuf, Definition)> {
+    let is_a_habit = of_the_library.len() > MOST_ANSWERS;
+    if is_a_habit || !has_looked {
+        return match of_the_project.len() {
+            1 => Vec::new(),
+            _ => of_the_project,
+        };
+    }
+    of_the_project.into_iter().chain(of_the_library).collect()
+}
+
+fn is_one_type(files: &[(PathBuf, Definition)]) -> bool {
+    match files {
+        [(_, only)] => semantic_index::per_language::declares_a_type(&only.language, &only.kind),
+        _ => false,
+    }
+}
+
+/// Opens every file the index named, for the editor to go to the one place or
+/// to show the several.
+async fn open_the_declarations(
     project: WeakEntity<Project>,
     where_it_is: Declared,
     cx: &mut gpui::AsyncApp,
 ) -> Result<Option<Vec<LocationLink>>> {
-    let Declared {
-        path,
-        declared,
-        origin,
-    } = where_it_is;
+    let Declared { origin, at } = where_it_is;
+    let (files, is_abroad) = match at {
+        DeclaredAt::ThisBuffer { range, .. } => {
+            let target = language::Location {
+                buffer: origin.buffer.clone(),
+                range,
+            };
+            return Ok(Some(vec![LocationLink {
+                origin: Some(origin),
+                target,
+            }]));
+        }
+        DeclaredAt::Files(files) => (files, false),
+        DeclaredAt::WhereItIsImplemented(looking) => {
+            let files = cx.background_spawn(async move { looking.found() }).await?;
+            if files.is_empty() {
+                return Ok(None);
+            }
+            (files, false)
+        }
+        DeclaredAt::Abroad {
+            looking,
+            otherwise,
+            is_of_either,
+            only_a_type,
+        } => {
+            let (found, has_looked) = cx
+                .background_spawn(async move {
+                    let has_looked = looking.dependencies.has_the_rust_library();
+                    (looking.found(), has_looked)
+                })
+                .await;
+            let (files, is_abroad) = match found.is_empty() {
+                _ if is_of_either => (of_either(otherwise, found, has_looked), true),
+                true => (otherwise, false),
+                false => (found, true),
+            };
+            if files.is_empty() || only_a_type && !is_one_type(&files) {
+                return Ok(None);
+            }
+            (files, is_abroad)
+        }
+    };
+    let is_the_only_one = files.len() == 1;
+    let mut links = Vec::with_capacity(files.len());
+    for (path, declared) in files {
+        let opened = open_the_declaration(&project, &path, &declared, is_the_only_one, cx).await;
+        if is_abroad && let Ok(Some(target)) = &opened {
+            keep_from_being_edited(&project, &target.buffer, cx)?;
+        }
+        match opened {
+            Ok(target) => links.extend(target.map(|target| LocationLink {
+                origin: Some(origin.clone()),
+                target,
+            })),
+            Err(trouble) if is_the_only_one => return Err(trouble),
+            // A file the index recorded and the tree no longer has is one
+            // choice fewer.
+            Err(trouble) => log::warn!("{path:?} could not be offered: {trouble:#}"),
+        }
+    }
+    // What is left of several once the rest have moved is not the answer.
+    let is_enough = is_the_only_one || links.len() > 1;
+    Ok((is_enough && !links.is_empty()).then_some(links))
+}
+
+/// Makes a file of a dependency one to read: other projects build from the same
+/// copy. The reader can still switch it back, and one that is also a file of
+/// the project is left as it is.
+fn keep_from_being_edited(
+    project: &WeakEntity<Project>,
+    buffer: &Entity<Buffer>,
+    cx: &mut gpui::AsyncApp,
+) -> Result<()> {
+    project.update(cx, |project, cx| {
+        let is_of_the_project = buffer
+            .read(cx)
+            .file()
+            .and_then(|file| project.worktree_for_id(file.worktree_id(cx), cx))
+            .is_some_and(|worktree| worktree.read(cx).is_visible());
+        if !is_of_the_project {
+            buffer.update(cx, |buffer, cx| {
+                if !buffer.is_dirty() {
+                    buffer.set_capability(Capability::Read, cx);
+                }
+            });
+        }
+    })
+}
+
+/// Opens the file the index named and points at the name on the line it
+/// recorded. Where the name is no longer written there, `or_its_line` settles
+/// for the start of that line.
+async fn open_the_declaration(
+    project: &WeakEntity<Project>,
+    path: &std::path::Path,
+    declared: &Definition,
+    or_its_line: bool,
+    cx: &mut gpui::AsyncApp,
+) -> Result<Option<language::Location>> {
     let opened = project
-        .update(cx, |project, cx| project.open_local_buffer(&path, cx))?
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))?
         .await?;
     // The closure is handed the buffer itself, not the handle to it, so the
     // range is worked out inside and the handle is put beside it out here.
@@ -651,23 +1290,23 @@ async fn open_the_declaration(
         let snapshot = opened.snapshot();
         // `Definition::line` is one-based, as a reader counts lines.
         let row = declared.line.saturating_sub(1);
-        let at = name_on_line(&snapshot, row, &declared.name)
-            .or_else(|| point_of(&snapshot, row, 0).map(|start| start..start))?;
+        if declared.kind == A_WHOLE_FILE {
+            let start = snapshot.anchor_before(0);
+            return Some(start..start);
+        }
+        let at = name_from_line(&snapshot, row, &declared.name).or_else(|| {
+            or_its_line
+                .then(|| point_of(&snapshot, row, 0).map(|start| start..start))
+                .flatten()
+        })?;
         Some(snapshot.anchor_before(at.start)..snapshot.anchor_after(at.end))
     });
-    let target = at.map(|range| language::Location {
-        buffer: opened.clone(),
+    // Nothing where the file has moved under the index and no longer has that
+    // line: it sends the reader nowhere, which is the right place.
+    Ok(at.map(|range| language::Location {
+        buffer: opened,
         range,
-    });
-    let Some(target) = target else {
-        // The file has moved under the index and no longer has that line.
-        // Answering nothing sends the reader nowhere, which is the right place.
-        return Ok(None);
-    };
-    Ok(Some(vec![LocationLink {
-        origin: Some(origin),
-        target,
-    }]))
+    }))
 }
 
 /// The places the index named, and the name it named them for.
@@ -675,6 +1314,62 @@ struct NamedPlaces {
     name: String,
     root: std::path::PathBuf,
     places: Vec<semantic_index::resolution::Where>,
+    narrowed: Narrowed,
+}
+
+/// What is left to be done about places where the name may be a member of some
+/// other type.
+enum Narrowed {
+    No,
+    /// All of them are the answer but those on a type known to be another.
+    ByLeavingOutOthers(TellingMembersApart),
+    /// The name alone says too little, so there is an answer only where every
+    /// place says whose member it writes.
+    OnlyIfAllAreTold(TellingMembersApart),
+}
+
+impl NamedPlaces {
+    /// Leaves out the places that mean a member of another type. Reads every
+    /// file among them, so never on the foreground thread.
+    fn narrow(self) -> Option<Self> {
+        let Self {
+            name,
+            root,
+            places,
+            narrowed,
+        } = self;
+        let (told, all_have_to_be_told) = match narrowed {
+            Narrowed::No => {
+                return Some(Self {
+                    name,
+                    root,
+                    places,
+                    narrowed,
+                });
+            }
+            Narrowed::ByLeavingOutOthers(telling) => (telling.told(places), false),
+            Narrowed::OnlyIfAllAreTold(telling) => (telling.told(places), true),
+        };
+        let told = told.log_err()?;
+        if all_have_to_be_told
+            && told
+                .iter()
+                .any(|(_, means)| *means == MeansTheMember::CannotTell)
+        {
+            return None;
+        }
+        let places: Vec<_> = told
+            .into_iter()
+            .filter(|(_, means)| *means != MeansTheMember::No)
+            .map(|(place, _)| place)
+            .collect();
+        (places.len() <= MOST_PLACES_WORTH_OPENING).then_some(Self {
+            name,
+            root,
+            places,
+            narrowed: Narrowed::No,
+        })
+    }
 }
 
 /// Opens every file the index named and points at the name on the row it
@@ -684,7 +1379,12 @@ async fn open_every_place(
     named: NamedPlaces,
     cx: &mut gpui::AsyncApp,
 ) -> Result<Option<Vec<language::Location>>> {
-    let NamedPlaces { name, root, places } = named;
+    let Some(NamedPlaces {
+        name, root, places, ..
+    }) = cx.background_spawn(async move { named.narrow() }).await
+    else {
+        return Ok(None);
+    };
     let mut found = Vec::new();
     let mut opened: HashMap<String, Entity<Buffer>> = HashMap::default();
     for place in places {
@@ -737,6 +1437,10 @@ async fn open_every_place(
 /// file to build it is the expensive part.
 pub const MOST_PLACES_WORTH_OPENING: usize = 1000;
 
+/// The same for places that only have to be told apart, each file of which is
+/// read and parsed once and shown to nobody.
+const MOST_PLACES_WORTH_TELLING_APART: usize = 5000;
+
 /// The offset a row and column stand for, or nothing where the file has moved
 /// under the index and that place is no longer in it.
 pub(crate) fn point_of(
@@ -787,6 +1491,18 @@ pub(crate) fn name_on_line(
         from = at + name.len();
     }
     None
+}
+
+/// The same for a declaration that starts on `row`, whose name may be written
+/// below that: `@Override` and the return type of a C function often have a
+/// line to themselves.
+pub(crate) fn name_from_line(
+    snapshot: &language::BufferSnapshot,
+    row: u32,
+    name: &str,
+) -> Option<Range<usize>> {
+    const LINES_BEFORE_A_NAME: u32 = 8;
+    (row..row.saturating_add(LINES_BEFORE_A_NAME)).find_map(|row| name_on_line(snapshot, row, name))
 }
 
 /// The word the cursor is in, and where it starts and ends.
@@ -841,19 +1557,41 @@ pub(crate) fn qualifier_before(
     Some(qualifier)
 }
 
-/// The language of this buffer, spelled the way the index spells it, for the
-/// languages whose qualifiers this can read.
+/// The path of this buffer's file as the store spells it.
+pub(crate) fn path_of(buffer: &Entity<Buffer>, cx: &App) -> Option<String> {
+    buffer
+        .read(cx)
+        .file()
+        .map(|file| file.path().to_string().replace('\\', "/"))
+}
+
+/// The language of this buffer, spelled the way the index spells it.
 ///
-/// Taken from the file's own suffix rather than from the buffer's configured
-/// language: the index records a language per file by the same rule, and two
-/// spellings of one language meeting here would be a silent mismatch that
-/// reads as a resolution bug.
-fn language_the_index_calls(buffer: &Entity<Buffer>, cx: &App) -> Option<&'static str> {
+/// Taken from the file rather than from the buffer's configured language: the
+/// index records a language per file by the same rule, and two spellings of one
+/// language meeting here would be a silent mismatch that reads as a resolution
+/// bug. `None` for a buffer that is no file, or a file of no language the
+/// editor ships, neither of which the index can say anything about.
+pub(crate) fn language_of(
+    index: &crate::SymbolIndex,
+    buffer: &Entity<Buffer>,
+    cx: &App,
+) -> Option<String> {
     let path = buffer.read(cx).file()?.path().to_string();
-    match path.rsplit_once('.') {
-        Some((_, "go")) => Some("go"),
-        _ => None,
+    index.language_of(std::path::Path::new(&path))
+}
+
+/// The longest text parsed while a reader waits for the answer. A longer one is
+/// answered about from the index alone, as though it bound nothing.
+pub(crate) const LONGEST_TEXT_READ_FOR_ITS_SCOPES: usize = 1024 * 1024;
+
+pub(crate) fn names_bound_in(language: &str, snapshot: &language::BufferSnapshot) -> LocalNames {
+    if snapshot.len() > LONGEST_TEXT_READ_FOR_ITS_SCOPES {
+        return LocalNames::default();
     }
+    LocalNames::in_text(language, snapshot.text().as_bytes())
+        .log_err()
+        .unwrap_or_default()
 }
 
 /// How much of a file's head is read to find its import lines.
@@ -889,6 +1627,16 @@ impl SemanticsProvider for IndexFirst {
         position: text::Anchor,
         cx: &mut App,
     ) -> Option<Task<Result<Vec<DocumentHighlight>>>> {
+        if let Some(places) = self.places_of_a_local(buffer, position, cx) {
+            let highlights = places
+                .into_iter()
+                .map(|range| DocumentHighlight {
+                    range,
+                    kind: lsp::DocumentHighlightKind::TEXT,
+                })
+                .collect();
+            return Some(Task::ready(Ok(highlights)));
+        }
         if let Some(found) = self.highlights_from_the_index(buffer, position, cx) {
             return Some(Task::ready(Ok(found)));
         }
@@ -925,6 +1673,16 @@ impl SemanticsProvider for IndexFirst {
         position: text::Anchor,
         cx: &mut App,
     ) -> Option<Task<Result<Option<Vec<language::Location>>>>> {
+        if let Some(places) = self.places_of_a_local(buffer, position, cx) {
+            let found = places
+                .into_iter()
+                .map(|range| language::Location {
+                    buffer: buffer.clone(),
+                    range,
+                })
+                .collect();
+            return Some(Task::ready(Ok(Some(found))));
+        }
         let point = self.position_of(buffer, position, cx);
         let from_a_source = self.from_a_source(cx, |source, context, cx| {
             source.references(context, buffer, point, cx)
@@ -962,31 +1720,71 @@ impl SemanticsProvider for IndexFirst {
         let project = self.project.upgrade()?;
         let snapshot = buffer.read(cx).snapshot();
         let offset = position.to_offset(&snapshot);
-        let name = callee_before(snapshot.reversed_chars_at(offset))?;
+        let (back, name) = callee_before(snapshot.reversed_chars_at(offset))?;
 
-        let (path, declared) = {
+        let dependencies = crate::dependencies_for(&index, cx);
+        let (here, abroad) = {
             let index = index.read(cx);
-            let WhatItMeans::TheseAre(_) = index.what_a_name_means(&name)? else {
-                return None;
+            let language = language_of(index, buffer, cx)?;
+            let start = offset.checked_sub(back)?;
+            let names = self.names_bound_in(&language, &snapshot);
+            let word = AskedWord {
+                range: start..start + name.len(),
+                snapshot: snapshot.clone(),
+                name,
+                language,
+                names,
             };
-            index.where_declared(&name)?
+            let known = self.what_is_known(index, dependencies, buffer, &word, start, None, cx);
+            if !known.is_a_member && word.names.would_be_local(&word.name, offset) {
+                return None;
+            }
+            let here = match known.by_the_name_alone {
+                true => match index.what_a_name_means(&word.language, &word.name) {
+                    Some(WhatItMeans::TheseAre(_)) => index
+                        .where_declared(&word.language, &word.name)
+                        .into_iter()
+                        .collect(),
+                    _ => Vec::new(),
+                },
+                false => known.here,
+            };
+            (here, known.abroad)
         };
+        if here.is_empty() && abroad.is_none() {
+            return None;
+        }
         let languages = project.read(cx).languages().clone();
 
         Some(cx.spawn(async move |cx| {
-            let contents = cx
-                .background_spawn(async move { std::fs::read_to_string(&path).ok() })
-                .await?;
-            let (label, documentation) = signature_of(&contents, &declared)?;
+            let signatures: Vec<lsp::SignatureInformation> = cx
+                .background_spawn(async move {
+                    let found = abroad
+                        .map(|looking| looking.found())
+                        .filter(|found| !found.is_empty())
+                        .unwrap_or(here);
+                    found
+                        .iter()
+                        .filter_map(|(path, declared): &(PathBuf, Definition)| {
+                            let contents = std::fs::read_to_string(path).ok()?;
+                            let (label, documentation) = signature_of(&contents, declared)?;
+                            Some(lsp::SignatureInformation {
+                                label,
+                                documentation: documentation.map(lsp::Documentation::String),
+                                parameters: None,
+                                active_parameter: None,
+                            })
+                        })
+                        .collect()
+                })
+                .await;
+            if signatures.is_empty() {
+                return None;
+            }
             cx.update(|cx| {
                 project::lsp_command::SignatureHelp::new(
                     lsp::SignatureHelp {
-                        signatures: vec![lsp::SignatureInformation {
-                            label,
-                            documentation: documentation.map(lsp::Documentation::String),
-                            parameters: None,
-                            active_parameter: None,
-                        }],
+                        signatures,
                         active_signature: Some(0),
                         active_parameter: None,
                     },
@@ -1076,7 +1874,7 @@ impl SemanticsProvider for IndexFirst {
         Some(cx.spawn(async move |cx| {
             // The server first, always. Then `ty`, which follows a Python name
             // through the imports and aliases it was reached by, where the
-            // index can only find a name the project declares exactly once.
+            // index has only the name to go by.
             if let Some(from_the_server) = from_the_server
                 && let Ok(Some(found)) = from_the_server.await
                 && !found.is_empty()
@@ -1099,7 +1897,7 @@ impl SemanticsProvider for IndexFirst {
                 }
             }
             match from_the_index {
-                Some(where_it_is) => open_the_declaration(project, where_it_is, cx).await,
+                Some(where_it_is) => open_the_declarations(project, where_it_is, cx).await,
                 None => Ok(None),
             }
         }))
@@ -1112,16 +1910,23 @@ impl SemanticsProvider for IndexFirst {
         cx: &mut App,
     ) -> Option<Range<text::Anchor>> {
         // The same gate the go-to goes through, so that a name is underlined
-        // exactly when clicking it would move the reader: a name the index
-        // declines -- ambiguous, local, a member of a type -- reads as
-        // non-navigable, which is what it is.
+        // exactly when clicking it would show the reader something: a name
+        // nothing is offered for reads as non-navigable, which is what it is.
         let found = self.where_the_index_says_for(
             editor::GotoDefinitionKind::Symbol,
             buffer,
             position,
             cx,
         )?;
-        Some(found.origin.range)
+        // Whether a dependency has the name is only known once it was looked
+        // for, which the go-to itself does and underlines by.
+        let shows_something = match &found.at {
+            DeclaredAt::Abroad { otherwise, .. } => !otherwise.is_empty(),
+            DeclaredAt::ThisBuffer { .. }
+            | DeclaredAt::Files(_)
+            | DeclaredAt::WhereItIsImplemented(_) => true,
+        };
+        shows_something.then_some(found.origin.range)
     }
 
     fn why_a_goto_finds_nothing(
@@ -1144,8 +1949,9 @@ impl SemanticsProvider for IndexFirst {
                  name; anything further needs a language server."
             }
             editor::GotoDefinitionKind::Implementation => {
-                "No implementation here. The project index records where names are declared, \
-                 not which types implement them, so this one needs a language server."
+                "No implementation here. The project index knows what is built on the traits, \
+                 interfaces and base classes this project declares, and on their methods; \
+                 anything further needs a language server."
             }
         };
         Some(said.into())
@@ -1244,6 +2050,8 @@ pub fn init(cx: &mut App) {
         editor.set_semantics_provider(Some(Rc::new(IndexFirst {
             project: project.downgrade(),
             index: index.downgrade(),
+            bound_names: RefCell::default(),
+            parsed: RefCell::default(),
         })));
     })
     .detach();
@@ -1260,6 +2068,9 @@ mod tests {
             kind: "function_item".to_string(),
             line,
             language: language.to_string(),
+            standing: Default::default(),
+            owner: None,
+            signature: Default::default(),
         }
     }
 
@@ -1401,7 +2212,11 @@ pub fn work(times: u32) -> io::Result<()> {
     }
 
     fn callee_in(text: &str) -> Option<String> {
-        callee_before(text.chars().rev())
+        callee_before(text.chars().rev()).map(|(back, name)| {
+            let start = text.len() - back;
+            assert!(text[start..].starts_with(&name), "{name} starts at {start}");
+            name
+        })
     }
 
     #[test]

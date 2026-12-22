@@ -26270,6 +26270,104 @@ async fn test_word_completions_do_not_duplicate_lsp_ones(cx: &mut TestAppContext
     });
 }
 
+struct FixedInProcessCompletions {
+    names: Vec<&'static str>,
+    source: CompletionSource,
+}
+
+impl project::InProcessCompletions for FixedInProcessCompletions {
+    fn completions(
+        &self,
+        _: &project::InProcessProject,
+        buffer: &Entity<Buffer>,
+        position: language::PointUtf16,
+        _: &lsp::CompletionContext,
+        cx: &mut App,
+    ) -> Task<Result<Vec<Completion>>> {
+        let snapshot = buffer.read(cx).snapshot();
+        let (word, _) = snapshot.surrounding_word(position, None);
+        let replace_range = snapshot.anchor_before(word.start)..snapshot.anchor_after(position);
+        Task::ready(Ok(self
+            .names
+            .iter()
+            .map(|name| Completion {
+                replace_range: replace_range.clone(),
+                new_text: name.to_string(),
+                label: CodeLabel::plain(name.to_string(), None),
+                documentation: None,
+                source: self.source.clone(),
+                icon_path: None,
+                icon_color: None,
+                match_start: None,
+                snippet_deduplication_key: None,
+                insert_text_mode: None,
+                confirm: None,
+                group: None,
+            })
+            .collect()))
+    }
+}
+
+async fn completion_menu_with_an_in_process_source(
+    source: CompletionSource,
+    cx: &mut TestAppContext,
+) -> Vec<String> {
+    init_test(cx, |language_settings| {
+        language_settings.defaults.completions = Some(CompletionSettingsContent {
+            words: Some(WordsCompletionMode::Fallback),
+            words_min_length: Some(0),
+            ..Default::default()
+        });
+    });
+    cx.update(|cx| {
+        project::register_in_process_completions(
+            Arc::new(FixedInProcessCompletions {
+                names: vec!["local_count", "local_declared_elsewhere"],
+                source,
+            }),
+            cx,
+        )
+    });
+    let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
+    cx.set_state(indoc! {"
+        let local_count = 1;
+        let local_only_here = 2;
+        loˇ
+    "});
+    cx.update_editor(|editor, window, cx| {
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.executor().run_until_parked();
+    cx.condition(|editor, _| editor.context_menu_visible())
+        .await;
+    cx.update_editor(|editor, _, _| {
+        let menu = editor.context_menu.borrow();
+        let Some(CodeContextMenu::Completions(menu)) = menu.as_ref() else {
+            panic!("expected completion menu to be open");
+        };
+        let mut entries = completion_menu_entries(menu);
+        entries.sort();
+        entries
+    })
+}
+
+#[gpui::test]
+async fn test_word_completions_stay_beside_names_from_the_project_index(cx: &mut TestAppContext) {
+    let entries =
+        completion_menu_with_an_in_process_source(CompletionSource::ProjectIndex, cx).await;
+    assert_eq!(
+        entries,
+        ["local_count", "local_declared_elsewhere", "local_only_here"],
+        "the index knows nothing of locals, and a name both know is listed once"
+    );
+}
+
+#[gpui::test]
+async fn test_word_completions_give_way_to_other_in_process_sources(cx: &mut TestAppContext) {
+    let entries = completion_menu_with_an_in_process_source(CompletionSource::Custom, cx).await;
+    assert_eq!(entries, ["local_count", "local_declared_elsewhere"]);
+}
+
 #[gpui::test]
 async fn test_word_completions_continue_on_typing(cx: &mut TestAppContext) {
     init_test(cx, |language_settings| {

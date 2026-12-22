@@ -67,6 +67,82 @@ mod tests {
         (project_at, index_at, project, buffer)
     }
 
+    /// Every name offered right after the last `typed` of the buffer.
+    async fn offered_after(
+        project: &Entity<Project>,
+        buffer: &Entity<Buffer>,
+        typed: &str,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
+        let at = buffer.read_with(cx, |buffer, _| {
+            let text = buffer.text();
+            text.rfind(typed)
+                .map(|found| found + typed.len())
+                .expect("what was typed is in the buffer")
+        });
+        let responses = project
+            .update(cx, |project, cx| {
+                project.completions(
+                    buffer,
+                    at,
+                    CompletionContext {
+                        trigger_kind: CompletionTriggerKind::INVOKED,
+                        trigger_character: None,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("the project answers with no server running");
+        let mut names: Vec<String> = responses
+            .iter()
+            .flat_map(|response| &response.completions)
+            .map(|completion| completion.new_text.clone())
+            .collect();
+        names.sort();
+        // The source is registered once per project of a test, and each of them
+        // answers.
+        names.dedup();
+        names
+    }
+
+    #[gpui::test]
+    async fn after_a_selector_only_the_members_of_the_known_type_are_offered(
+        cx: &mut TestAppContext,
+    ) {
+        const SHELVES: &str = "\
+pub struct Near { pub sweeps: u32 }
+impl Near { pub fn sweep_near(&self) {} }
+pub struct Far;
+impl Far { pub fn sweep_far(&self) {} }
+";
+        for (typed, uses, expected) in [
+            (
+                "held.",
+                "pub fn open_up(held: &Near) {\n    held.\n    let next = 1;\n}\n",
+                vec!["sweep_near", "sweeps"],
+            ),
+            (
+                "held.swe",
+                "pub fn open_up(held: &Far) {\n    held.swe\n}\n",
+                vec!["sweep_far"],
+            ),
+            (
+                "held.swe",
+                "pub fn open_up() {\n    let held = other();\n    held.swe\n}\n",
+                vec!["sweep_far", "sweep_near", "sweeps"],
+            ),
+        ] {
+            let (_project_at, _index_at, project, buffer) =
+                writing_into(&[("shelf.rs", SHELVES), ("uses.rs", uses)], "uses.rs", cx).await;
+            assert_eq!(
+                offered_after(&project, &buffer, typed, cx).await,
+                expected,
+                "{uses}"
+            );
+        }
+    }
+
     /// Accepts the completion that offers `name`, at the end of the last
     /// occurrence of `typed` in the buffer.
     ///
@@ -242,5 +318,39 @@ mod tests {
             "from pkg.shapes import compute_area\n\ndef run():\n    return compute_area\n",
             "the package the file lives in is what the import names"
         );
+    }
+
+    #[gpui::test]
+    async fn only_names_the_file_could_write_are_offered(cx: &mut TestAppContext) {
+        let (_project_at, _index_at, project, buffer) = writing_into(
+            &[
+                ("one.rs", "pub fn take_stock_in_rust() {}\n"),
+                ("two.go", "package shop\n\nfunc take_stock_in_go() {}\n"),
+                ("writing.rs", "take_stock"),
+            ],
+            "writing.rs",
+            cx,
+        )
+        .await;
+        let responses = project
+            .update(cx, |project, cx| {
+                project.completions(
+                    &buffer,
+                    "take_stock".len(),
+                    CompletionContext {
+                        trigger_kind: CompletionTriggerKind::INVOKED,
+                        trigger_character: None,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("the project answers with no server running");
+        let offered: Vec<&str> = responses
+            .iter()
+            .flat_map(|response| &response.completions)
+            .map(|completion| completion.new_text.as_str())
+            .collect();
+        assert_eq!(offered, ["take_stock_in_rust"]);
     }
 }

@@ -8848,6 +8848,7 @@ impl LspStore {
                 }
                 CompletionSource::BufferWord { .. }
                 | CompletionSource::Dap { .. }
+                | CompletionSource::ProjectIndex
                 | CompletionSource::Custom => {
                     return Ok(());
                 }
@@ -9004,6 +9005,7 @@ impl LspStore {
                     serde_json::to_string(lsp_completion).unwrap().into_bytes()
                 }
                 CompletionSource::Custom
+                | CompletionSource::ProjectIndex
                 | CompletionSource::Dap { .. }
                 | CompletionSource::BufferWord { .. } => {
                     return Ok(());
@@ -14786,7 +14788,7 @@ impl LspStore {
                 serialized_completion.buffer_word_end = Some(serialize_anchor(&word_range.end));
                 serialized_completion.resolved = *resolved;
             }
-            CompletionSource::Custom => {
+            CompletionSource::Custom | CompletionSource::ProjectIndex => {
                 serialized_completion.source = proto::completion::Source::Custom as i32;
                 serialized_completion.resolved = true;
             }
