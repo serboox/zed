@@ -19,7 +19,7 @@ does. What follows is what it adds, and what that costs.
 | Signed and notarised | ✓ | ✗ |
 | Automatic updates | ✓ | ✗ |
 | Desktop platforms | 6, plus remote servers | 3 |
-| Newest upstream work | ✓ | follows upstream releases (now 1.21.0) |
+| Newest upstream work | ✓ | follows upstream releases (now 1.35.0) |
 
 
 ### 1. It checks code without a language server
