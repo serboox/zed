@@ -233,7 +233,7 @@ fn redact_password(config: &ConnectionConfig) -> ConnectionConfig {
 /// Whether `text` could change data, read in the connection's own language:
 /// a MongoDB or Redis command is not SQL, and reading it as SQL refuses every
 /// one of them, reads included.
-fn writes(driver: DatabaseDriver, text: &str) -> bool {
+pub(crate) fn writes(driver: DatabaseDriver, text: &str) -> bool {
     match driver {
         DatabaseDriver::MongoDB => db_client::mongo_provider::check_read_only(text).is_err(),
         DatabaseDriver::Redis => db_client::read_only::check_redis(text).is_err(),

@@ -644,8 +644,10 @@ impl ExplainPlanView {
         let Some(context) = self.query_context.as_ref() else {
             return;
         };
-        let analyzed = self
-            .is_analyze
+        // An analyzing EXPLAIN runs the statement, and a copy must not delete the
+        // same rows a second time.
+        let may_run_again = !crate::store::writes(context.driver, &context.sql);
+        let analyzed = (self.is_analyze && may_run_again)
             .then(|| context.driver.native_explain_analyze_query(&context.sql))
             .flatten();
         let Some(native_sql) =
@@ -1563,6 +1565,61 @@ Operations:
             ["EXPLAIN ANALYZE SELECT 1".to_string()],
             "Copy Native Format must re-run the query with MySQL's analyze-tree statement"
         );
+    }
+
+    #[gpui::test]
+    async fn copying_the_plan_of_an_analyzed_write_does_not_run_it_again(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_test(cx);
+        let config = db_client::ConnectionConfig {
+            label: "explain".to_string(),
+            database: Some("scratch".to_string()),
+            driver: DatabaseDriver::MySQL,
+            auto_connect: false,
+            ..Default::default()
+        };
+        let connection_id = config.id;
+        let provider = std::sync::Arc::new(ExplainMockProvider::new());
+
+        let store = cx.new(DatabaseStore::new);
+        store.update(cx, |store, cx| {
+            store.add_connected_for_test(config, provider.clone(), cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            ExplainPlanView::new(
+                sample_roots(),
+                Some(ExplainQueryContext {
+                    store: store.clone(),
+                    connection_id,
+                    database: "scratch".to_string(),
+                    driver: DatabaseDriver::MySQL,
+                    sql: "DELETE FROM t WHERE id = 1;".to_string(),
+                }),
+                true,
+                window,
+                cx,
+            )
+        });
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let target = cx
+            .debug_bounds("plan-copy-native")
+            .map(|bounds| bounds.center())
+            .expect("copy-native button should render");
+        cx.simulate_click(target, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        let queries = provider.queries.lock().unwrap().clone();
+        assert_eq!(queries.len(), 1, "{queries:?}");
+        assert!(queries[0].contains("DELETE FROM t"), "{queries:?}");
+        assert!(!queries[0].contains("ANALYZE"), "{queries:?}");
     }
 
     #[test]
