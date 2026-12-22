@@ -485,14 +485,14 @@ pub fn check_statement(text: &str, language: Language) -> Result<()> {
 /// that is a setting of the session (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`,
 /// `standard_conforming_strings`), so the text cannot say it.
 #[derive(Debug, Clone, Copy, Default)]
-struct Reading {
-    escapes_in_strings: bool,
-    escapes_in_double_quotes: bool,
+pub(crate) struct Reading {
+    pub(crate) escapes_in_strings: bool,
+    pub(crate) escapes_in_double_quotes: bool,
 }
 
 /// Every way the server may read a text. A statement passes only when all of
 /// them are harmless, so it does not matter which one the server takes.
-fn readings(language: Language) -> &'static [Reading] {
+pub(crate) fn readings(language: Language) -> &'static [Reading] {
     const PLAIN: Reading = Reading {
         escapes_in_strings: false,
         escapes_in_double_quotes: false,
@@ -664,7 +664,7 @@ fn tokens_of(text: &str, language: Language, reading: Reading) -> Result<(Vec<To
     Ok((tokens, true))
 }
 
-fn opens_a_line_comment(characters: &[char], index: usize, language: Language) -> bool {
+pub(crate) fn opens_a_line_comment(characters: &[char], index: usize, language: Language) -> bool {
     let next = characters.get(index + 1).copied();
     match characters.get(index) {
         // To MySQL `--` is a comment only before a space: `1--1` is two.
@@ -687,7 +687,11 @@ fn opens_a_line_comment(characters: &[char], index: usize, language: Language) -
 }
 
 /// The `$tag$` that opens a string at `index`, if one does.
-fn dollar_quote(characters: &[char], index: usize, language: Language) -> Option<Vec<char>> {
+pub(crate) fn dollar_quote(
+    characters: &[char],
+    index: usize,
+    language: Language,
+) -> Option<Vec<char>> {
     if !matches!(
         language,
         Language::Postgres | Language::ClickHouse | Language::Cql
@@ -713,7 +717,7 @@ fn dollar_quote(characters: &[char], index: usize, language: Language) -> Option
 }
 
 /// The text of the quote that opens at `start`, and the index after its end.
-fn quoted(
+pub(crate) fn quoted(
     characters: &[char],
     start: usize,
     closing: char,

@@ -1,5 +1,5 @@
 use crate::aerospike_view::AerospikeView;
-use crate::compare_data::CompareDataView;
+use crate::compare_data::{CompareDataView, Comparison, LoadedRows};
 use crate::connection_view;
 use crate::console_statements::{hash_starts_a_comment, statement_separators};
 use crate::data_import::ImportDataView;
@@ -30,6 +30,7 @@ use crate::store::{
     ActiveConnection, ConnectionStatus, DatabaseStore, DatabaseStoreEvent, RelativePosition,
     RunConfiguration, SchemaCacheStatus, TreeItemRef,
 };
+use crate::whole_table_question::{OnAnswer, WholeTableQuestion, changes_to_ask_about};
 use anyhow::Context as _;
 use collections::{HashMap, HashSet};
 use db::kvp::KeyValueStore;
@@ -3838,17 +3839,52 @@ pub fn execute_current_sql_query_to_file(
             .and_then(|c| {
                 c.provider.clone().map(|provider| {
                     (
-                        c.config.starting_database().unwrap_or_default(),
-                        c.config.label.clone(),
-                        provider,
+                        c.config.id,
+                        ExportedQuery {
+                            provider,
+                            database: c.config.starting_database().unwrap_or_default(),
+                            connection_label: c.config.label.clone(),
+                            sql: sql.clone(),
+                        },
                     )
                 })
             })
     };
-    let Some((db_name, conn_label, provider)) = connection else {
+    let Some((connection_id, query)) = connection else {
         return;
     };
 
+    let changes = changes_to_ask_about(&store, connection_id, [sql.as_str()], cx);
+    if changes.is_empty() {
+        export_to_a_chosen_file(query, window, cx);
+        return;
+    }
+    let workspace_handle = workspace.weak_handle();
+    let on_confirm: OnAnswer = Box::new(move |window, cx| {
+        workspace_handle
+            .update(cx, |_, cx| export_to_a_chosen_file(query, window, cx))
+            .log_err();
+    });
+    WholeTableQuestion::open(
+        workspace,
+        &store,
+        connection_id,
+        changes,
+        on_confirm,
+        None,
+        window,
+        cx,
+    );
+}
+
+struct ExportedQuery {
+    provider: Arc<dyn db_client::provider::DbProvider>,
+    database: String,
+    connection_label: String,
+    sql: String,
+}
+
+fn export_to_a_chosen_file(query: ExportedQuery, window: &mut Window, cx: &mut Context<Workspace>) {
     let home = paths::home_dir().to_path_buf();
     let default_format = crate::execute_to_file::ExecuteToFileFormat::Csv;
     let path_rx = cx.prompt_for_new_path(&home, Some(default_format.default_file_name()));
@@ -3862,10 +3898,10 @@ pub fn execute_current_sql_query_to_file(
                 if let Some(panel) = workspace.panel::<DatabasePanel>(cx) {
                     panel.update(cx, |panel, cx| {
                         panel.start_export_to_file(
-                            format!("Execute to File: {conn_label}").into(),
-                            provider,
-                            db_name,
-                            sql,
+                            format!("Execute to File: {}", query.connection_label).into(),
+                            query.provider,
+                            query.database,
+                            query.sql,
                             output_path,
                             format,
                             cx,
@@ -4276,6 +4312,19 @@ fn explain_statement(
             (panel, id, database, driver, sql)
         }
     };
+    if request.analyze {
+        let store = panel.read(cx).store.clone();
+        let changes = changes_to_ask_about(&store, id, [sql.as_str()], cx);
+        if !changes.is_empty() {
+            let on_confirm: OnAnswer = Box::new(move |window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.open_explain_plan(id, database, driver, sql, true, window, cx);
+                });
+            });
+            WholeTableQuestion::open(workspace, &store, id, changes, on_confirm, None, window, cx);
+            return;
+        }
+    }
     panel.update(cx, |panel, cx| {
         panel.open_explain_plan(id, database, driver, sql, request.analyze, window, cx);
     });
@@ -4412,9 +4461,9 @@ fn run_sql_from_editor(
         return;
     }
 
-    let connection = {
+    let connection_id = {
         let store_ref = store.read(cx);
-        let resolved = store_ref
+        store_ref
             .connections()
             .iter()
             .find(|c| c.config.id == bound_connection_id)
@@ -4424,10 +4473,79 @@ fn run_sql_from_editor(
                     .connections()
                     .iter()
                     .find(|c| matches!(c.status, ConnectionStatus::Connected))
-            });
+            })
+            .map(|c| c.config.id)
+    };
+    let Some(connection_id) = connection_id else {
+        return;
+    };
+
+    let changes = changes_to_ask_about(
+        &store,
+        connection_id,
+        statements.iter().map(|statement| statement.sql.as_str()),
+        cx,
+    );
+    if changes.is_empty() {
+        run_statements_of_editor(
+            workspace,
+            store,
+            editor,
+            connection_id,
+            statements,
+            window,
+            cx,
+        );
+        return;
+    }
+    let on_confirm: OnAnswer = Box::new({
+        let workspace = workspace.weak_handle();
+        let store = store.clone();
+        move |window: &mut Window, cx: &mut App| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    run_statements_of_editor(
+                        workspace,
+                        store,
+                        editor,
+                        connection_id,
+                        statements,
+                        window,
+                        cx,
+                    );
+                })
+                .log_err();
+        }
+    });
+    WholeTableQuestion::open(
+        workspace,
+        &store,
+        connection_id,
+        changes,
+        on_confirm,
+        None,
+        window,
+        cx,
+    );
+}
+
+fn run_statements_of_editor(
+    workspace: &mut Workspace,
+    store: Entity<DatabaseStore>,
+    editor: Entity<Editor>,
+    conn_id: ConnectionId,
+    statements: Vec<SqlStatementRun>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let connection = {
+        let store_ref = store.read(cx);
+        let resolved = store_ref
+            .connections()
+            .iter()
+            .find(|c| c.config.id == conn_id);
         resolved.map(|c| {
             (
-                c.config.id,
                 c.config.starting_database().unwrap_or_default(),
                 c.config.label.clone(),
                 matches!(c.status, ConnectionStatus::Connected),
@@ -4439,7 +4557,7 @@ fn run_sql_from_editor(
             )
         })
     };
-    let (conn_id, db_name, conn_label, connected, env_color) = match connection {
+    let (db_name, conn_label, connected, env_color) = match connection {
         Some(connection) => connection,
         None => return,
     };
@@ -5434,19 +5552,21 @@ impl Render for RenameTableView {
     }
 }
 
-/// Workspace modal that picks the second table for the Compare Data flow, then
-/// hands the chosen table to `on_pick` (the panel runs the comparison).
-type ComparePickCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
+/// Workspace modal that picks what a table or a result is compared with, or
+/// copied to, and hands the choice to `on_pick`, which does the rest.
+pub(crate) type ComparePickCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
 
-struct ComparePickerView {
+pub(crate) struct ComparePickerView {
     focus_handle: FocusHandle,
+    scroll_handle: gpui::ScrollHandle,
     left_table: String,
     candidates: Vec<String>,
+    nothing_to_pick: SharedString,
     on_pick: ComparePickCallback,
 }
 
 impl ComparePickerView {
-    fn new(
+    pub(crate) fn new(
         left_table: String,
         candidates: Vec<String>,
         on_pick: ComparePickCallback,
@@ -5454,10 +5574,22 @@ impl ComparePickerView {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            scroll_handle: gpui::ScrollHandle::new(),
             left_table,
             candidates,
+            nothing_to_pick: "No other tables to compare".into(),
             on_pick,
         }
+    }
+
+    pub(crate) fn when_nothing_to_pick(mut self, message: impl Into<SharedString>) -> Self {
+        self.nothing_to_pick = message.into();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidates_for_test(&self) -> &[String] {
+        &self.candidates
     }
 }
 
@@ -5510,9 +5642,11 @@ impl Render for ComparePickerView {
                         .pb_3()
                         .gap_0p5()
                         .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
+                        .vertical_scrollbar_for(&self.scroll_handle, window, cx)
                         .when(is_empty, |column| {
                             column.child(
-                                Label::new("No other tables to compare")
+                                Label::new(self.nothing_to_pick.clone())
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             )
@@ -6876,19 +7010,116 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let store = self.store.clone();
+        self.open_exec_dialog_with(id, database, connection_label, None, window, cx);
+    }
+
+    /// `script` is what the dialog opens with, for a script that was not run after
+    /// all and that the reader would otherwise have to paste again.
+    fn open_exec_dialog_with(
+        &mut self,
+        id: ConnectionId,
+        database: String,
+        connection_label: SharedString,
+        script: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity().downgrade();
         let label_for_run = connection_label.clone();
-        let on_run: crate::sql_exec::ExecRunCallback =
-            Arc::new(move |sql_text, _window, cx: &mut App| {
-                store.update(cx, |store, cx| {
-                    store.start_exec_job(id, database.clone(), label_for_run.clone(), sql_text, cx);
-                });
+        let on_run: crate::sql_exec::ExecRunCallback = Arc::new(move |script, window, cx| {
+            let panel = panel.clone();
+            let database = database.clone();
+            let label = label_for_run.clone();
+            // The dialog calls this while it is being updated, and opening
+            // another one in its place updates it once more.
+            window.defer(cx, move |window, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.run_script(id, database, label, script, window, cx);
+                    })
+                    .log_err();
             });
+        });
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace.toggle_modal(window, cx, |window, cx| {
-                    crate::sql_exec::ExecDialog::new(connection_label, window, cx).on_run(on_run)
+                    let mut dialog = crate::sql_exec::ExecDialog::new(connection_label, window, cx)
+                        .on_run(on_run);
+                    if let Some(script) = script {
+                        dialog.set_text(script, window, cx);
+                    }
+                    dialog
                 });
+            })
+            .log_err();
+    }
+
+    fn run_script(
+        &mut self,
+        id: ConnectionId,
+        database: String,
+        label: SharedString,
+        script: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialect = connection_dialect(&self.store.downgrade(), id, cx);
+        let statements = crate::sql_exec::split_sql_statements(&script, dialect.as_deref());
+        let changes =
+            changes_to_ask_about(&self.store, id, statements.iter().map(String::as_str), cx);
+        if changes.is_empty() {
+            self.store.update(cx, |store, cx| {
+                store.start_exec_job(id, database, label, script, cx);
+            });
+            return;
+        }
+        let on_confirm: OnAnswer = Box::new({
+            let store = self.store.clone();
+            let database = database.clone();
+            let label = label.clone();
+            let script = script.clone();
+            move |_: &mut Window, cx: &mut App| {
+                store.update(cx, |store, cx| {
+                    store.start_exec_job(id, database, label, script, cx);
+                });
+            }
+        });
+        let on_cancel: OnAnswer = Box::new({
+            let panel = cx.entity().downgrade();
+            let workspace = self.workspace.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let is_free = workspace
+                    .update(cx, |workspace, cx| !workspace.has_active_modal(window, cx))
+                    .unwrap_or(false);
+                if is_free {
+                    panel
+                        .update(cx, |panel, cx| {
+                            panel.open_exec_dialog_with(
+                                id,
+                                database,
+                                label,
+                                Some(script),
+                                window,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                }
+            }
+        });
+        let store = self.store.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                WholeTableQuestion::open(
+                    workspace,
+                    &store,
+                    id,
+                    changes,
+                    on_confirm,
+                    Some(on_cancel),
+                    window,
+                    cx,
+                );
             })
             .log_err();
     }
@@ -7890,27 +8121,32 @@ impl DatabasePanel {
             let right = provider.execute_query(&database, &right_query).await;
             // Match rows by the left table's primary key when it has one, so a
             // value change reads as Changed rather than Added+Removed.
-            let key_columns = provider
+            let key = provider
                 .describe_table(&database, &left_table)
                 .await
                 .log_err()
                 .map(|columns| {
                     columns
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, column)| column.column_key.as_deref() == Some("PRI"))
-                        .map(|(index, _)| index)
+                        .into_iter()
+                        .filter(|column| column.column_key.as_deref() == Some("PRI"))
+                        .map(|column| column.name)
                         .collect::<Vec<_>>()
                 })
-                .filter(|keys| !keys.is_empty());
+                .unwrap_or_default();
             let (Ok(left), Ok(right)) = (left, right) else {
                 return anyhow::Ok(());
             };
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    let view = cx.new(|cx| {
-                        CompareDataView::new(left, right, key_columns, title, window, cx)
-                    });
+                    let comparison = Comparison {
+                        title,
+                        left_rows: LoadedRows::of(&left),
+                        right_rows: LoadedRows::of(&right),
+                        left: Arc::new(left),
+                        right: Arc::new(right),
+                        key,
+                    };
+                    let view = cx.new(|cx| CompareDataView::new(comparison, window, cx));
                     workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
                 })
                 .log_err();
@@ -22061,6 +22297,7 @@ mod tests {
                     store.update_user_settings(cx, |content| {
                         content.database_console = Some(settings::DatabaseConsoleSettingsContent {
                             subquery_choice: Some(choice),
+                            ..Default::default()
                         });
                     });
                 });
@@ -22414,5 +22651,450 @@ mod tests {
         let choices = chooser.read_with(&console.cx, |chooser, cx| chooser.choices(cx));
         assert!(choices[0].correlated, "{choices:?}");
         assert!(!choices[1].correlated);
+    }
+
+    fn question(console: &mut ChooserConsole) -> Option<Entity<WholeTableQuestion>> {
+        console.workspace.read_with(&console.cx, |workspace, cx| {
+            workspace.active_modal::<WholeTableQuestion>(cx)
+        })
+    }
+
+    fn asked_about(console: &mut ChooserConsole) -> Vec<(String, Option<String>)> {
+        let question = question(console).expect("the question is open");
+        question.read_with(&console.cx, |question, _| question.headlines())
+    }
+
+    #[gpui::test]
+    async fn a_delete_without_a_condition_runs_only_after_the_answer(cx: &mut TestAppContext) {
+        let sql = "DELETE FROM orders";
+        let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+
+        console.press("ctrl-enter");
+        assert_eq!(
+            asked_about(&mut console),
+            [(
+                "DELETE without WHERE".to_string(),
+                Some("orders".to_string())
+            )]
+        );
+        let opened = question(&mut console).expect("the question is open");
+        assert_eq!(
+            opened.read_with(&console.cx, |question, _| question.connection_shown().0),
+            "chooser"
+        );
+        assert!(
+            opened.update_in(&mut console.cx, |question, window, _| {
+                question.cancel_is_focused(window)
+            }),
+            "Cancel has the focus"
+        );
+        assert!(console.calls().is_empty(), "nothing runs before the answer");
+        assert!(
+            console.result_view().is_none(),
+            "no result tab opens before the answer"
+        );
+
+        console.press("escape");
+        assert!(question(&mut console).is_none(), "Escape closes it");
+        assert!(console.calls().is_empty(), "Escape runs nothing");
+
+        console.press("ctrl-enter");
+        console.press("enter");
+        assert!(question(&mut console).is_none(), "Enter presses Cancel");
+        assert!(console.calls().is_empty(), "Cancel runs nothing");
+
+        console.press("ctrl-enter");
+        console.click("BUTTON-Cancel");
+        assert!(question(&mut console).is_none());
+        assert!(console.calls().is_empty(), "Cancel runs nothing");
+
+        console.press("ctrl-enter");
+        console.click("BUTTON-Run Anyway");
+        assert!(question(&mut console).is_none());
+        assert_eq!(console.calls(), [sql.to_string()], "it runs once");
+    }
+
+    #[gpui::test]
+    async fn the_question_can_be_answered_from_the_keyboard(cx: &mut TestAppContext) {
+        let sql = "UPDATE orders SET paid = 1 WHERE 1 = 1";
+        let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+        console.press("ctrl-enter");
+        console.press("tab");
+        console.press("enter");
+        assert!(question(&mut console).is_none());
+        assert_eq!(console.calls(), [sql.to_string()]);
+    }
+
+    #[gpui::test]
+    async fn a_statement_with_a_condition_runs_at_once(cx: &mut TestAppContext) {
+        for sql in [
+            "DELETE FROM orders WHERE id = 1",
+            "UPDATE orders SET paid = 1 LIMIT 5",
+            "INSERT INTO orders VALUES (1)",
+        ] {
+            let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+            console.press("ctrl-enter");
+            assert!(question(&mut console).is_none(), "{sql}");
+            assert_eq!(console.calls(), [sql.to_string()]);
+        }
+    }
+
+    #[gpui::test]
+    async fn a_script_is_asked_about_once_with_every_such_statement(cx: &mut TestAppContext) {
+        let script = "DELETE FROM a;\nSELECT 1;\nTRUNCATE TABLE b;";
+        let mut console = ChooserConsole::open(cx, script, 0..script.len()).await;
+        console.press("ctrl-enter");
+        assert_eq!(
+            asked_about(&mut console),
+            [
+                ("DELETE without WHERE".to_string(), Some("a".to_string())),
+                ("TRUNCATE".to_string(), Some("b".to_string())),
+            ]
+        );
+        assert!(console.calls().is_empty(), "not even the first one runs");
+
+        console.click("BUTTON-Run Anyway");
+        assert!(question(&mut console).is_none(), "one question for all");
+        assert_eq!(
+            console.calls(),
+            ["DELETE FROM a", "SELECT 1", "TRUNCATE TABLE b"]
+        );
+    }
+
+    #[gpui::test]
+    async fn the_question_can_be_switched_off(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "DELETE FROM orders", 0..0).await;
+        console.cx.update(|_window, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.database_console = Some(settings::DatabaseConsoleSettingsContent {
+                        confirm_whole_table_changes: Some(false),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        console.press("ctrl-enter");
+        assert!(question(&mut console).is_none());
+        assert_eq!(console.calls(), ["DELETE FROM orders".to_string()]);
+    }
+
+    #[gpui::test]
+    async fn a_long_statement_scrolls_and_leaves_the_buttons_in_a_small_window(
+        cx: &mut TestAppContext,
+    ) {
+        let assignments: Vec<String> = (0..80)
+            .map(|index| format!("    column_{index} = '{}'", "long value ".repeat(20)))
+            .collect();
+        let sql = format!("UPDATE orders SET\n{}", assignments.join(",\n"));
+        let mut console = ChooserConsole::open(cx, &sql, 0..0).await;
+        let window_size = gpui::size(px(640.), px(400.));
+        console.cx.simulate_resize(window_size);
+        console.cx.run_until_parked();
+        console.press("ctrl-enter");
+
+        for selector in ["BUTTON-Cancel", "BUTTON-Run Anyway", "DIALOG-CLOSE"] {
+            let bounds = console
+                .cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not drawn"));
+            assert!(
+                bounds.left() >= px(0.)
+                    && bounds.right() <= window_size.width
+                    && bounds.bottom() <= window_size.height,
+                "{selector} is at {bounds:?} in a window of {window_size:?}"
+            );
+        }
+        let cancel = debug_center(&mut console.cx, "BUTTON-Cancel");
+        let confirm = debug_center(&mut console.cx, "BUTTON-Run Anyway");
+        assert!(cancel.x < confirm.x, "the confirming action is last");
+
+        let scroll = question(&mut console)
+            .expect("the question is open")
+            .read_with(&console.cx, |question, _| question.scroll_handle());
+        let furthest = scroll.max_offset();
+        assert!(
+            furthest.x > px(0.) && furthest.y > px(0.),
+            "the statement is larger than its box both ways: {furthest:?}"
+        );
+        let over_the_statement = debug_center(&mut console.cx, "WHOLE_TABLE_STATEMENTS");
+        for (delta, expected) in [
+            (gpui::point(px(0.), px(-100_000.)), (px(0.), -furthest.y)),
+            (
+                gpui::point(px(-100_000.), px(0.)),
+                (-furthest.x, -furthest.y),
+            ),
+            (gpui::point(px(0.), px(100_000.)), (-furthest.x, px(0.))),
+            (gpui::point(px(100_000.), px(0.)), (px(0.), px(0.))),
+        ] {
+            console.cx.simulate_event(gpui::ScrollWheelEvent {
+                position: over_the_statement,
+                delta: gpui::ScrollDelta::Pixels(delta),
+                ..Default::default()
+            });
+            console.cx.run_until_parked();
+            let reached = scroll.offset();
+            assert!(
+                (reached.x - expected.0).abs() < px(1.) && (reached.y - expected.1).abs() < px(1.),
+                "the wheel reached {reached:?} instead of {expected:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn a_script_of_the_exec_dialog_is_asked_about_and_not_lost(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "SELECT 1", 0..0).await;
+        let connection_id = console.store.read_with(&console.cx, |store, _| {
+            store
+                .connections()
+                .first()
+                .map(|connection| connection.config.id)
+                .expect("a connection")
+        });
+        let panel = console
+            .workspace
+            .read_with(&console.cx, |workspace, cx| {
+                workspace.panel::<DatabasePanel>(cx)
+            })
+            .expect("the panel is there");
+        let script = "DROP TABLE a;\nSELECT 1;";
+        panel.update_in(&mut console.cx, |panel, window, cx| {
+            panel.open_exec_dialog_with(
+                connection_id,
+                "shop".to_string(),
+                "chooser".into(),
+                Some(script.to_string()),
+                window,
+                cx,
+            );
+        });
+        console.cx.run_until_parked();
+
+        console.click("BUTTON-Run");
+        assert_eq!(
+            asked_about(&mut console),
+            [("DROP TABLE".to_string(), Some("a".to_string()))]
+        );
+        assert!(console.calls().is_empty());
+
+        console.press("escape");
+        assert!(console.calls().is_empty(), "Escape runs nothing");
+        let dialog = console
+            .workspace
+            .read_with(&console.cx, |workspace, cx| {
+                workspace.active_modal::<crate::sql_exec::ExecDialog>(cx)
+            })
+            .expect("the dialog is back");
+        assert_eq!(
+            dialog.read_with(&console.cx, |dialog, cx| dialog.text(cx)),
+            script,
+            "with the script that was pasted into it"
+        );
+
+        console.click("BUTTON-Run");
+        console.click("BUTTON-Run Anyway");
+        assert_eq!(console.calls(), ["DROP TABLE a", "SELECT 1"]);
+        assert!(
+            console.workspace.read_with(&console.cx, |workspace, cx| {
+                workspace
+                    .active_modal::<crate::sql_exec::ExecDialog>(cx)
+                    .is_none()
+            }),
+            "the dialog does not come back after the script has run"
+        );
+    }
+
+    #[gpui::test]
+    async fn an_export_of_such_a_statement_asks_before_it_asks_for_a_file(cx: &mut TestAppContext) {
+        let sql = "DELETE FROM orders RETURNING id";
+        let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+        let export = |console: &mut ChooserConsole| {
+            console
+                .workspace
+                .update_in(&mut console.cx, |workspace, window, cx| {
+                    execute_current_sql_query_to_file(workspace, window, cx);
+                });
+            console.cx.run_until_parked();
+        };
+        export(&mut console);
+        assert!(question(&mut console).is_some());
+        console.press("escape");
+        assert!(!console.cx.did_prompt_for_new_path());
+
+        export(&mut console);
+        console.click("BUTTON-Run Anyway");
+        assert!(console.cx.did_prompt_for_new_path());
+        assert!(console.calls().is_empty(), "no file has been picked yet");
+    }
+
+    #[gpui::test]
+    async fn explain_analyze_asks_because_it_runs_the_statement(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "DELETE FROM orders", 0..0).await;
+        console
+            .workspace
+            .update_in(&mut console.cx, |workspace, window, cx| {
+                explain_analyze_current_sql_query(workspace, window, cx);
+            });
+        console.cx.run_until_parked();
+        assert!(question(&mut console).is_some());
+        console.press("escape");
+        assert!(console.calls().is_empty());
+    }
+
+    #[gpui::test]
+    async fn running_a_statement_again_from_the_history_asks_again(cx: &mut TestAppContext) {
+        let sql = "DELETE FROM orders";
+        let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+        console.press("ctrl-enter");
+        console.click("BUTTON-Run Anyway");
+        assert_eq!(console.calls().len(), 1);
+
+        let result = console.result_view().expect("the result tab is open");
+        for (answer, runs) in [("BUTTON-Cancel", 1), ("BUTTON-Run Anyway", 2)] {
+            result.update_in(&mut console.cx, |view, window, cx| {
+                let handle = view.focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            console.cx.run_until_parked();
+            console
+                .cx
+                .dispatch_action(crate::result_view::OpenQueryHistory);
+            console.cx.run_until_parked();
+            console.click("QUERY_HISTORY_ROW-0");
+            assert!(question(&mut console).is_some());
+            console.click(answer);
+            assert_eq!(console.calls().len(), runs, "after {answer}");
+        }
+    }
+
+    struct NamesProvider;
+
+    #[async_trait::async_trait]
+    impl db_client::DbProvider for NamesProvider {
+        async fn ping(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> anyhow::Result<Vec<db_client::DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(&self, _database: &str) -> anyhow::Result<Vec<db_client::TableInfo>> {
+            Ok(Vec::new())
+        }
+        async fn describe_table(
+            &self,
+            _database: &str,
+            _table: &str,
+        ) -> anyhow::Result<Vec<db_client::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn execute_query(
+            &self,
+            _database: &str,
+            sql: &str,
+        ) -> anyhow::Result<db_client::schema::QueryResult> {
+            let (columns, rows) = if sql.contains("old_names") {
+                (["ID", "Name"], [["1", "ann"], ["2", "bob"], ["3", "cid"]])
+            } else {
+                (["id", "name"], [["1", "ann"], ["2", "BOB"], ["4", "dan"]])
+            };
+            Ok(db_client::schema::QueryResult {
+                columns: columns.map(str::to_string).to_vec(),
+                rows: rows
+                    .map(|row| row.map(|cell| Some(cell.to_string())).to_vec())
+                    .to_vec(),
+                rows_affected: 0,
+                execution_time_ms: 0,
+                timing: None,
+                raw_documents: None,
+            })
+        }
+        async fn get_table_ddl(&self, _database: &str, _table: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[gpui::test]
+    async fn two_open_results_are_compared_from_the_view_menu(cx: &mut TestAppContext) {
+        let script = "SELECT * FROM old_names;\nSELECT * FROM new_names;";
+        let mut console =
+            ChooserConsole::open_on(cx, script, 0..0, Some(std::sync::Arc::new(NamesProvider)))
+                .await;
+        console.press("ctrl-enter");
+        let first = console.result_view().expect("the first result is open");
+        first.update(&mut console.cx, |view, _| view.set_pinned_for_test(true));
+
+        let second_statement = script.find("SELECT * FROM new_names").expect("marker");
+        console
+            .editor
+            .update_in(&mut console.cx, |editor, window, cx| {
+                editor.change_selections(editor::SelectionEffects::no_scroll(), window, cx, |s| {
+                    let cursor = editor::MultiBufferOffset(second_statement);
+                    s.select_ranges([cursor..cursor]);
+                });
+            });
+        console.focus_editor();
+        console.press("ctrl-enter");
+
+        console.click("BUTTON-View");
+        console.cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        console.click("MENU_ITEM-Compare with…");
+        let picker = console
+            .workspace
+            .read_with(&console.cx, |workspace, cx| {
+                workspace.active_modal::<ComparePickerView>(cx)
+            })
+            .expect("the list of the other results is open");
+        assert_eq!(
+            picker.read_with(&console.cx, |picker, _| picker
+                .candidates_for_test()
+                .to_vec()),
+            ["chooser — Results · 3 rows"],
+            "the other result is offered, and this one is not"
+        );
+        console.click("BUTTON-chooser — Results · 3 rows");
+
+        let comparison = console
+            .workspace
+            .read_with(&console.cx, |workspace, cx| {
+                workspace.items_of_type::<CompareDataView>(cx).next()
+            })
+            .expect("the comparison opens as a tab");
+        let counts = |console: &ChooserConsole| {
+            comparison
+                .read_with(&console.cx, |view, _| view.counts_for_test())
+                .expect("the comparison is done")
+        };
+        assert_eq!(
+            counts(&console),
+            [2, 2, 0, 1],
+            "without a key whole rows are compared"
+        );
+        assert!(console.cx.debug_bounds("COMPARE_ROW-Removed-1").is_some());
+
+        let key = console
+            .cx
+            .debug_bounds("COMPARE_KEY-id")
+            .expect("the key columns can be picked");
+        console.cx.simulate_click(
+            gpui::point(key.left() + px(8.), key.center().y),
+            gpui::Modifiers::none(),
+        );
+        console.cx.run_until_parked();
+        assert_eq!(
+            comparison.read_with(&console.cx, |view, _| view.key_for_test()),
+            ["id"]
+        );
+        assert_eq!(counts(&console), [1, 1, 1, 1]);
+        for row in [
+            "COMPARE_ROW-Unchanged-0",
+            "COMPARE_ROW-Changed-1",
+            "COMPARE_ROW-Removed-2",
+            "COMPARE_ROW-Added-3",
+        ] {
+            assert!(console.cx.debug_bounds(row).is_some(), "{row} is not drawn");
+        }
     }
 }

@@ -31,6 +31,7 @@ mod statement_chooser;
 mod store;
 mod table_copy;
 mod tracked;
+mod whole_table_question;
 mod widgets;
 
 pub use panel::{

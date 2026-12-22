@@ -1,3 +1,5 @@
+use crate::compare_data::{CompareDataView, Comparison, LoadedRows};
+use crate::panel::{ComparePickCallback, ComparePickerView};
 use crate::store::DatabaseStore;
 use db_client::{
     ConnectionId, DatabaseDriver, RowSelection, TableName,
@@ -20,6 +22,7 @@ use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use terminal_view::terminal_panel::TerminalPanel;
 use ui::{
     Button, ButtonCommon, ButtonStyle, Checkbox, Chip, Color, CommonAnimationExt, ContextMenu,
     CopyButton, Divider, Icon, IconButton, IconName, IconSize, Label, LabelSize, PopoverMenu,
@@ -28,6 +31,7 @@ use ui::{
 use util::ResultExt as _;
 
 use crate::tracked::Tracked;
+use crate::whole_table_question::{OnAnswer, WholeTableQuestion, changes_to_ask_about};
 use crate::widgets::popup_surface;
 use workspace::{Item, Workspace};
 
@@ -120,6 +124,8 @@ actions!(
         GoToRow,
         /// Copies the aggregate summary of the selected column to the clipboard.
         CopyAggregation,
+        /// Compares the loaded rows of this result with those of another open result.
+        CompareWithResult,
         /// Toggles whether find hides rows without a match.
         ToggleFindFilterRows,
         /// Toggles the transposed view (columns become rows, records become columns).
@@ -3129,6 +3135,51 @@ impl ResultView {
 
     pub fn is_pinned(&self) -> bool {
         self.pinned
+    }
+
+    /// The loaded rows, when there are any columns to compare them by.
+    fn compared_side(&self, cx: &App) -> Option<ComparedSide> {
+        let result = self
+            .result
+            .clone()
+            .filter(|result| !result.columns.is_empty())?;
+        let mut rows = LoadedRows::of(&result);
+        rows.may_have_more |= self.is_loading;
+        Some(ComparedSide {
+            title: self.title.clone(),
+            rows,
+            key: self.known_primary_key(cx),
+            result,
+        })
+    }
+
+    /// The key of the table behind the result where it has been read already.
+    fn known_primary_key(&self, cx: &App) -> Vec<String> {
+        if let Some(key) = self.primary_key_columns.as_ref() {
+            return key.clone();
+        }
+        let (Some(store), Some(connection_id), Some(database), Some(table)) = (
+            self.store.as_ref().and_then(|store| store.upgrade()),
+            self.connection_id,
+            self.database.clone(),
+            self.table_name.clone(),
+        ) else {
+            return Vec::new();
+        };
+        store
+            .read(cx)
+            .connections()
+            .iter()
+            .find(|connection| connection.config.id == connection_id)
+            .and_then(|connection| connection.expanded_tables.get(&(database, table)))
+            .map(|columns| {
+                columns
+                    .iter()
+                    .filter(|column| column.column_key.as_deref() == Some("PRI"))
+                    .map(|column| column.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn toggle_pinned(&mut self, cx: &mut Context<Self>) {
@@ -7035,10 +7086,47 @@ impl ResultView {
                     return;
                 };
                 let database = this.database.clone().unwrap_or_default();
-                this.clear_table_context();
-                this.run_sql(store, connection_id, database, sql_owned.clone(), cx);
-                let _ = window;
+                let run = {
+                    let store = store.clone();
+                    let sql = sql_owned.clone();
+                    move |this: &mut Self, cx: &mut Context<Self>| {
+                        this.clear_table_context();
+                        this.run_sql(store, connection_id, database, sql, cx);
+                        cx.notify();
+                    }
+                };
                 cx.notify();
+                let changes = store
+                    .upgrade()
+                    .map(|store| {
+                        changes_to_ask_about(&store, connection_id, [sql_owned.as_str()], cx)
+                    })
+                    .unwrap_or_default();
+                if changes.is_empty() {
+                    run(this, cx);
+                    return;
+                }
+                let (Some(store), Some(workspace)) =
+                    (store.upgrade(), Workspace::for_window(window, cx))
+                else {
+                    return;
+                };
+                let view = cx.weak_entity();
+                let on_confirm: OnAnswer = Box::new(move |_, cx| {
+                    view.update(cx, run).log_err();
+                });
+                workspace.update(cx, |workspace, cx| {
+                    WholeTableQuestion::open(
+                        workspace,
+                        &store,
+                        connection_id,
+                        changes,
+                        on_confirm,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
             }))
             .into_any_element()
     }
@@ -8263,6 +8351,7 @@ impl ResultView {
         let weak_for_gutter = weak_this.clone();
         let weak_for_header = weak_this.clone();
         let weak_for_copy_menu = weak_this.clone();
+        let weak_for_comparison = weak_this.clone();
 
         div()
             .flex()
@@ -8558,6 +8647,7 @@ impl ResultView {
                     .child(
                         PopoverMenu::new("view-dropdown")
                             .menu(move |window, cx| {
+                                let compared = weak_for_comparison.clone();
                                 Some(ContextMenu::build(window, cx, move |menu, _, _cx| {
                                     menu
                                         .action_checked("Value Editor", Box::new(ToggleValueEditor), value_editor_open)
@@ -8572,6 +8662,9 @@ impl ResultView {
                                         .action("Go to Row", Box::new(GoToRow))
                                         .action("Copy Aggregation", Box::new(CopyAggregation))
                                         .action("Preview Pending Changes", Box::new(PreviewPendingChanges))
+                                        .entry("Compare with…", Some(Box::new(CompareWithResult)), move |window, cx| {
+                                            choose_result_to_compare_with(&compared, window, cx);
+                                        })
                                         .separator()
                                         .action_checked("Pin Tab", Box::new(TogglePinResult), pinned)
                                         .action("Reset View", Box::new(ResetView))
@@ -11780,6 +11873,117 @@ const SCROLLBAR_THUMB_INSET: f32 = 3.0;
 
 // Maps a window coordinate on a scrollbar gutter to a scroll offset and applies
 // it (jump-to-position), used when the empty track is clicked outside the thumb.
+const NO_OTHER_RESULT: &str =
+    "No other result is open. Pin this tab to keep it, then run another statement.";
+
+struct ComparedSide {
+    title: SharedString,
+    result: Arc<QueryResult>,
+    rows: LoadedRows,
+    key: Vec<String>,
+}
+
+/// Every result tab of the window: those of the bottom dock, where the consoles
+/// put theirs, and those among the documents.
+fn open_results(workspace: &Entity<Workspace>, cx: &App) -> Vec<Entity<ResultView>> {
+    let workspace = workspace.read(cx);
+    let mut results: Vec<Entity<ResultView>> = Vec::new();
+    if let Some(dock) = workspace.panel::<TerminalPanel>(cx) {
+        for pane in dock.read(cx).panes() {
+            results.extend(pane.read(cx).items_of_type::<ResultView>());
+        }
+    }
+    results.extend(workspace.items_of_type::<ResultView>(cx));
+    results
+}
+
+/// Offers the other open results, whatever connection they came from, and opens
+/// the comparison with the one picked.
+fn choose_result_to_compare_with(view: &WeakEntity<ResultView>, window: &mut Window, cx: &mut App) {
+    let (Some(view), Some(workspace)) = (view.upgrade(), Workspace::for_window(window, cx)) else {
+        return;
+    };
+    let mut others: Vec<(String, WeakEntity<ResultView>)> = Vec::new();
+    for other in open_results(&workspace, cx) {
+        if other == view {
+            continue;
+        }
+        let Some(side) = other.read(cx).compared_side(cx) else {
+            continue;
+        };
+        let label = format!("{} · {} rows", side.title, side.rows.count);
+        let mut unique_label = label.clone();
+        let mut copy = 1;
+        while others.iter().any(|(taken, _)| *taken == unique_label) {
+            copy += 1;
+            unique_label = format!("{label} ({copy})");
+        }
+        others.push((unique_label, other.downgrade()));
+    }
+    let labels: Vec<String> = others.iter().map(|(label, _)| label.clone()).collect();
+    let title = view.read(cx).title.to_string();
+    let view = view.downgrade();
+    let on_pick: ComparePickCallback = Arc::new(move |picked, window, cx| {
+        let other = others
+            .iter()
+            .find(|(label, _)| *label == picked)
+            .and_then(|(_, other)| other.upgrade());
+        let (Some(left), Some(right)) = (view.upgrade(), other) else {
+            return;
+        };
+        window.defer(cx, move |window, cx| {
+            open_comparison(&left, &right, window, cx);
+        });
+    });
+    workspace.update(cx, |workspace, cx| {
+        workspace.toggle_modal(window, cx, |_window, cx| {
+            ComparePickerView::new(title, labels, on_pick, cx).when_nothing_to_pick(NO_OTHER_RESULT)
+        });
+    });
+}
+
+fn open_comparison(
+    left: &Entity<ResultView>,
+    right: &Entity<ResultView>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (Some(left), Some(right), Some(workspace)) = (
+        left.read(cx).compared_side(cx),
+        right.read(cx).compared_side(cx),
+        Workspace::for_window(window, cx),
+    ) else {
+        return;
+    };
+    let comparison = Comparison {
+        title: format!("Compare: {} vs {}", left.title, right.title).into(),
+        key: shared_key(&left.key, &right.key),
+        left: left.result,
+        right: right.result,
+        left_rows: left.rows,
+        right_rows: right.rows,
+    };
+    workspace.update(cx, |workspace, cx| {
+        let view = cx.new(|cx| CompareDataView::new(comparison, window, cx));
+        workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+    });
+}
+
+/// The key both sides have, or none when only one is known or they differ.
+fn shared_key(left: &[String], right: &[String]) -> Vec<String> {
+    let has = |names: &[String], name: &String| {
+        names
+            .iter()
+            .any(|other| other.to_lowercase() == name.to_lowercase())
+    };
+    let is_the_same = left.len() == right.len() && left.iter().all(|name| has(right, name));
+    if is_the_same {
+        left.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 fn scroll_axis_to(handle: &impl ui::ScrollableHandle, vertical: bool, window_pos: f32) {
     let viewport = handle.viewport();
     let content = handle.content_size();
@@ -12561,6 +12765,12 @@ impl Render for ResultView {
             }))
             .on_action(cx.listener(|this, _: &CopyAggregation, _window, cx| {
                 this.copy_aggregation_to_clipboard(cx);
+            }))
+            .on_action(cx.listener(|_, _: &CompareWithResult, window, cx| {
+                let view = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    choose_result_to_compare_with(&view, window, cx);
+                });
             }))
             .on_action(cx.listener(|this, _: &ToggleFindFilterRows, _window, cx| {
                 this.toggle_find_filter_rows(cx);
@@ -20686,5 +20896,18 @@ mod tests {
                  it moved to, not leave the previous popup dangling"
             );
         });
+    }
+
+    #[test]
+    fn results_are_paired_by_a_key_only_when_both_have_the_same_one() {
+        let key =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+        assert_eq!(
+            shared_key(&key(&["Id", "tenant"]), &key(&["TENANT", "id"])),
+            key(&["Id", "tenant"])
+        );
+        assert!(shared_key(&key(&["id"]), &key(&[])).is_empty());
+        assert!(shared_key(&key(&["id"]), &key(&["id", "tenant"])).is_empty());
+        assert!(shared_key(&key(&["id"]), &key(&["name"])).is_empty());
     }
 }

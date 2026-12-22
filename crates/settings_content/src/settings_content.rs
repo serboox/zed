@@ -812,6 +812,12 @@ pub struct DatabaseConsoleSettingsContent {
     ///
     /// Default: ask
     pub subquery_choice: Option<SubqueryChoice>,
+    /// Whether a statement that changes a whole table -- an `UPDATE` or a
+    /// `DELETE` without a condition, a `TRUNCATE`, a `DROP` of a table, a schema
+    /// or a database -- is asked about before it runs.
+    ///
+    /// Default: true
+    pub confirm_whole_table_changes: Option<bool>,
 }
 
 /// Which part of a statement a console runs when the cursor is inside a

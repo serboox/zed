@@ -252,6 +252,20 @@ fn apply_changes(editor: &mut Editor, changes: Vec<ChangedRanges>, cx: &mut Cont
     }
 }
 
+/// The colors of `text` for an element that draws it without an editor.
+pub(crate) fn highlighted_ranges(
+    text: &str,
+    driver: DatabaseDriver,
+    cx: &App,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let syntax = cx.theme().syntax();
+    let default_text = cx.theme().colors().text;
+    highlight_tokens(text, driver)
+        .into_iter()
+        .map(|token| (token.range, token.kind.style(syntax, default_text)))
+        .collect()
+}
+
 /// Tokenizes SQL for syntax coloring, one statement at a time.
 ///
 /// Each statement is tokenized over its own byte slice, so a malformed

@@ -24,6 +24,7 @@ use crate::schema::{
     CheckConstraintInfo, ColumnInfo, DatabaseInfo, IndexInfo, QueryResult, TableInfo, TableKind,
     UserInfo,
 };
+use crate::whole_table::Operation;
 
 const JSON_CONTENT: &str = "application/json";
 const ACCESS_MODE_HEADER: &str = "access-mode";
@@ -1561,6 +1562,50 @@ fn check_call(after: &[CypherToken]) -> Result<()> {
         "the procedure `{name}` is not known to only read, so it is refused in a read-only query"
     ))
     .into())
+}
+
+/// What `text` does to everything it matches, when nothing narrows the match: no
+/// `WHERE`, no `LIMIT` and no properties in the pattern.
+pub(crate) fn unrestricted_change(text: &str) -> Option<Operation> {
+    let tokens = cypher_tokens(text).ok()?;
+    if let [CypherToken::Word(first), CypherToken::Word(second), ..] = tokens.as_slice()
+        && first == "DROP"
+        && second == "DATABASE"
+    {
+        return Some(Operation::DropDatabase);
+    }
+    let mut matches_something = false;
+    for (position, token) in tokens.iter().enumerate() {
+        let before = position
+            .checked_sub(1)
+            .and_then(|previous| tokens.get(previous));
+        match token {
+            // The brace of `CALL { ... }` and `CALL (n) { ... }` opens a query.
+            CypherToken::Symbol('{') => {
+                let opens_a_query = match before {
+                    Some(CypherToken::Word(word)) => word == "CALL",
+                    Some(CypherToken::Symbol(symbol)) => *symbol == ')',
+                    _ => false,
+                };
+                if !opens_a_query {
+                    return None;
+                }
+            }
+            CypherToken::Word(word) if !names_something(&tokens, position) => match word.as_str() {
+                "WHERE" | "LIMIT" => return None,
+                // `ON MATCH SET` belongs to a `MERGE`.
+                "MATCH" => {
+                    matches_something |=
+                        !matches!(before, Some(CypherToken::Word(word)) if word == "ON");
+                }
+                "DELETE" if matches_something => return Some(Operation::Delete),
+                "SET" | "REMOVE" if matches_something => return Some(Operation::Update),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The words of a query in upper case, with comments left out.

@@ -20,6 +20,7 @@ use crate::interrupt::{
 use crate::provider::{DbProvider, RowSink};
 use crate::read_only::{self, NotARead};
 use crate::schema::{ColumnInfo, DatabaseInfo, QueryResult, TableInfo, TableKind};
+use crate::whole_table::Operation;
 
 /// The most of one reply that is read into memory.
 const MAX_REPLY_BYTES: usize = 256 * 1024 * 1024;
@@ -920,6 +921,28 @@ enum QueryText {
 }
 
 impl ConsoleRequest {
+    fn takes_every_document(&self) -> bool {
+        let is_narrowed_by_the_address = self.query.as_deref().is_some_and(|query| {
+            query
+                .split('&')
+                .any(|part| part.starts_with("q=") || part.starts_with("max_docs="))
+        });
+        if is_narrowed_by_the_address {
+            return false;
+        }
+        let Some(document) = self.documents.first() else {
+            return true;
+        };
+        let Ok(body) = serde_json::from_str::<Value>(document) else {
+            return false;
+        };
+        let takes_all = match body.get("query") {
+            Some(query) => query.get("match_all").is_some(),
+            None => true,
+        };
+        takes_all && body.get("max_docs").is_none()
+    }
+
     fn new(method: Method, target: &str, documents: Vec<String>) -> Result<Self> {
         if target.contains("://") {
             anyhow::bail!("Write only the path of the request, without the server: `{target}`");
@@ -1116,6 +1139,37 @@ fn parse_query_text(text: &str) -> Result<QueryText> {
             "`{}` is not something this server can run; {ACCEPTED_QUERIES}",
             split_line(text).0.chars().take(80).collect::<String>()
         ),
+    })
+}
+
+/// Whether a request of `text` drops an index, or deletes or updates every
+/// document of one, and which index that is.
+pub(crate) fn whole_index_change(text: &str) -> Option<(Operation, String)> {
+    let Ok(QueryText::Requests(requests)) = parse_query_text(text) else {
+        return None;
+    };
+    requests.iter().find_map(|request| {
+        let segments: Vec<&str> = request.path.split('/').collect();
+        match segments.as_slice() {
+            [index]
+                if request.method == Method::DELETE
+                    && !index.is_empty()
+                    && !index.starts_with('_') =>
+            {
+                Some((Operation::DropTable, index.to_string()))
+            }
+            [index, action] if request.method == Method::POST => {
+                let operation = match *action {
+                    "_delete_by_query" => Operation::Delete,
+                    "_update_by_query" => Operation::Update,
+                    _ => return None,
+                };
+                request
+                    .takes_every_document()
+                    .then(|| (operation, index.to_string()))
+            }
+            _ => None,
+        }
     })
 }
 
