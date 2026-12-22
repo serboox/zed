@@ -617,7 +617,9 @@ pub struct BrowserToolsPanel {
     numbering: bool,
 
     answers: Rc<RefCell<Answers>>,
-    _collector: Task<()>,
+    /// Asks the page again and picks up its answers, while the panel is on
+    /// screen.
+    collector: Option<Task<()>>,
     _typing: Vec<Subscription>,
 }
 
@@ -667,29 +669,6 @@ impl BrowserToolsPanel {
                 })
             })
             .collect();
-            let answers: Rc<RefCell<Answers>> = Rc::default();
-            // The page answers on a turn of the engine's own, so the answers are
-            // left in a box and picked up from here.
-            let collector = cx.spawn({
-                let answers = answers.clone();
-                async move |panel, cx| {
-                    loop {
-                        cx.background_executor().timer(ASK_AGAIN).await;
-                        let anything = !answers.borrow().got.is_empty();
-                        let carried = panel
-                            .update(cx, |panel, cx| {
-                                if anything {
-                                    panel.take_answers(cx);
-                                }
-                                panel.ask_the_page(cx);
-                            })
-                            .is_ok();
-                        if !carried {
-                            return;
-                        }
-                    }
-                }
-            });
             Self {
                 focus_handle: cx.focus_handle(),
                 workspace,
@@ -736,11 +715,40 @@ impl BrowserToolsPanel {
                 ruled: false,
                 measuring: false,
                 numbering: false,
-                answers,
-                _collector: collector,
+                answers: Rc::default(),
+                collector: None,
                 _typing: typing,
             }
         })
+    }
+
+    /// Keeps asking the page for as long as the panel is on screen. Every
+    /// workspace holds this panel, and most of them never open it.
+    fn collect_while_looked_at(&mut self, cx: &mut Context<Self>) {
+        if !self.being_looked_at() {
+            self.collector = None;
+            return;
+        }
+        if self.collector.is_some() {
+            return;
+        }
+        // The page answers on a turn of the engine's own, so the answers are
+        // left in a box and picked up from here.
+        self.collector = Some(cx.spawn(async move |panel, cx| {
+            loop {
+                cx.background_executor().timer(ASK_AGAIN).await;
+                let carried = panel.update(cx, |panel, cx| {
+                    let anything = !panel.answers.borrow().got.is_empty();
+                    if anything {
+                        panel.take_answers(cx);
+                    }
+                    panel.ask_the_page(cx);
+                });
+                if carried.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     /// The page being read, if the reader is reading one.
@@ -3232,6 +3240,9 @@ impl EventEmitter<PanelEvent> for BrowserToolsPanel {}
 
 impl Render for BrowserToolsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Being drawn is the only sign of being on screen that a panel its dock
+        // never told anything gets.
+        self.collect_while_looked_at(cx);
         let showing = self.showing;
         let body = match showing {
             Tools::Elements => self.render_elements(cx),
@@ -3409,6 +3420,7 @@ impl Panel for BrowserToolsPanel {
     /// is filled by the time the reader has looked at it.
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.told_active = Some(active);
+        self.collect_while_looked_at(cx);
         // Put off until the dock has finished: it says this from inside its own
         // update of the workspace, and asking the page anything means reading
         // the workspace to find it.
@@ -4495,6 +4507,11 @@ mod tests {
                 panel.read_with(cx, |panel, _| panel.told_active),
                 Some(active),
                 "the panel has to hear the dock either way"
+            );
+            assert_eq!(
+                panel.read_with(cx, |panel, _| panel.collector.is_some()),
+                active,
+                "the timer runs only while the panel is on screen"
             );
         }
         // And it is still there to be drawn afterwards.

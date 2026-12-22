@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
 
+use anyhow::Context as _;
 use util::ResultExt as _;
 
 /// One language the index can read: the grammar that parses it, the query that
@@ -40,24 +41,31 @@ pub fn by_suffix() -> HashMap<String, String> {
     claimed
 }
 
-/// Whether a suffix claims a file name.
+/// What claims a file name by its suffix.
 ///
 /// The dot is part of the test, not decoration: matching a bare suffix makes
 /// every `.txt` a Perl file, because Perl claims `t` for its test scripts and
 /// `notes.txt` ends with a `t`. A whole file name may also be the suffix --
 /// `go.mod` is claimed that way.
-fn claims(name: &str, suffix: &str) -> bool {
-    name == suffix || name.ends_with(&format!(".{suffix}"))
+///
+/// Looked up rather than compared with every suffix there is, since it is asked
+/// of every file of a project: the longest part of the name first.
+fn claimed_by<'a, Claimant>(
+    name: &str,
+    claimant_of: impl Fn(&str) -> Option<&'a Claimant>,
+) -> Option<&'a Claimant> {
+    std::iter::once(name)
+        .chain(
+            name.match_indices('.')
+                .filter_map(|(at, dot)| name.get(at + dot.len()..)),
+        )
+        .find_map(claimant_of)
 }
 
 /// The language a file name belongs to, by the longest suffix that fits -- so
 /// `.d.ts` wins over `.ts` where two languages claim both.
 pub fn of_file<'a>(name: &str, by_suffix: &'a HashMap<String, String>) -> Option<&'a str> {
-    by_suffix
-        .iter()
-        .filter(|(suffix, _)| claims(name, suffix))
-        .max_by_key(|(suffix, _)| suffix.len())
-        .map(|(_, language)| language.as_str())
+    claimed_by(name, |suffix| by_suffix.get(suffix)).map(String::as_str)
 }
 
 /// The language that claims the file at `path` by its name, out of every
@@ -105,13 +113,21 @@ pub fn suffixes_of(languages: &[Readable]) -> HashMap<&str, usize> {
 /// than the wrong colours it costs the editor: it parses the file with the
 /// wrong grammar and records whatever that produces as the project's symbols.
 pub fn claimant_by_first_line(first_line: &str, languages: &[Readable]) -> Option<usize> {
-    languages
-        .iter()
+    longest_first_line(
+        first_line,
+        languages
+            .iter()
+            .map(|language| language.first_line.as_ref()),
+    )
+}
+
+fn longest_first_line<'a>(
+    first_line: &str,
+    patterns: impl Iterator<Item = Option<&'a regex::Regex>>,
+) -> Option<usize> {
+    patterns
         .enumerate()
-        .filter_map(|(at, language)| {
-            let found = language.first_line.as_ref()?.find(first_line)?;
-            Some((at, found.len()))
-        })
+        .filter_map(|(at, pattern)| Some((at, pattern?.find(first_line)?.len())))
         // `max_by_key` keeps the last of equal keys, so the position is part of
         // the key, reversed, to keep the first instead.
         .max_by_key(|(at, length)| (*length, std::cmp::Reverse(*at)))
@@ -136,11 +152,7 @@ pub fn first_line_of(path: &std::path::Path) -> Option<String> {
 /// Which of them claims a file name, by the longest suffix that fits -- so
 /// `.d.ts` wins over `.ts` where two languages claim both.
 pub fn claimant(name: &str, claimed: &HashMap<&str, usize>) -> Option<usize> {
-    claimed
-        .iter()
-        .filter(|(suffix, _)| claims(name, suffix))
-        .max_by_key(|(suffix, _)| suffix.len())
-        .map(|(_, at)| *at)
+    claimed_by(name, |suffix| claimed.get(suffix)).copied()
 }
 
 /// Every language the editor ships that already has an outline query, which is
@@ -295,16 +307,124 @@ pub fn readable() -> (Vec<Readable>, Vec<String>) {
     (readable, refused)
 }
 
-/// One of the languages [`readable`] gives, for whoever reads no other.
-pub(crate) fn readable_named(name: &str) -> anyhow::Result<Readable> {
-    let grammars: HashMap<String, tree_sitter::Language> = grammars::native_grammars()
-        .into_iter()
-        .map(|(name, grammar)| (name.to_string(), grammar))
-        .collect();
-    match read_as(name, &grammars) {
-        Some(Ok(language)) => Ok(language),
-        Some(Err(trouble)) => anyhow::bail!("{name}: {trouble}"),
-        None => anyhow::bail!("{name} has no outline query"),
+/// One of the languages [`readable`] gives, compiled once for as long as the
+/// process lives.
+pub(crate) fn readable_named(name: &str) -> anyhow::Result<&'static Readable> {
+    let languages = Shipped::languages();
+    let at = languages
+        .named(name)
+        .with_context(|| format!("{name} has no outline query"))?;
+    languages
+        .compiled(at)
+        .with_context(|| format!("the outline query of {name} does not compile"))
+}
+
+/// Every language [`readable`] gives, known by what its configuration says and
+/// compiled only when a file of it is really read: most passes read no file at
+/// all, and most projects are of a few languages.
+pub(crate) struct Shipped {
+    languages: Vec<ShippedLanguage>,
+    by_suffix: HashMap<String, usize>,
+    written: String,
+}
+
+struct ShippedLanguage {
+    name: String,
+    first_line: Option<regex::Regex>,
+    compiled: OnceLock<Option<Readable>>,
+}
+
+impl Shipped {
+    pub(crate) fn languages() -> &'static Self {
+        static SHIPPED: LazyLock<Shipped> = LazyLock::new(Shipped::load);
+        &SHIPPED
+    }
+
+    fn load() -> Self {
+        let mut languages = Vec::new();
+        let mut by_suffix = HashMap::new();
+        let mut written = String::new();
+        for name in grammars::embedded_languages() {
+            let Some(outline) = grammars::load_queries(&name).outline else {
+                continue;
+            };
+            let matcher = grammars::load_config(&name).matcher;
+            written.push_str(&format!(
+                "{name}\n{:?}\n{:?}\n{outline}\n{}\n",
+                matcher.path_suffixes,
+                matcher
+                    .first_line_pattern
+                    .as_ref()
+                    .map(regex::Regex::as_str),
+                crate::per_language::references_query(&name).unwrap_or_default(),
+            ));
+            for suffix in &matcher.path_suffixes {
+                by_suffix.insert(suffix.to_string(), languages.len());
+            }
+            languages.push(ShippedLanguage {
+                name,
+                first_line: matcher.first_line_pattern,
+                compiled: OnceLock::new(),
+            });
+        }
+        Self {
+            languages,
+            by_suffix,
+            written,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.languages.is_empty()
+    }
+
+    /// Everything about these languages that is written rather than compiled
+    /// into the program. A development build reads it from the checkout.
+    pub(crate) fn written(&self) -> &str {
+        &self.written
+    }
+
+    fn named(&self, name: &str) -> Option<usize> {
+        self.languages
+            .iter()
+            .position(|language| language.name == name)
+    }
+
+    /// Which of them a file is of, by its name and else by its first line.
+    pub(crate) fn language_of(&self, path: &std::path::Path) -> Option<usize> {
+        let name = path.file_name()?.to_str()?;
+        if let Some(at) = claimed_by(name, |suffix| self.by_suffix.get(suffix)) {
+            return Some(*at);
+        }
+        longest_first_line(
+            &first_line_of(path)?,
+            self.languages
+                .iter()
+                .map(|language| language.first_line.as_ref()),
+        )
+    }
+
+    pub(crate) fn compiled(&self, at: usize) -> Option<&Readable> {
+        let language = self.languages.get(at)?;
+        language
+            .compiled
+            .get_or_init(|| {
+                let grammars: HashMap<String, tree_sitter::Language> = grammars::native_grammars()
+                    .into_iter()
+                    .map(|(name, grammar)| (name.to_string(), grammar))
+                    .collect();
+                match read_as(&language.name, &grammars)? {
+                    Ok(readable) => Some(readable),
+                    Err(trouble) => {
+                        log::warn!(
+                            "files of {} are left out of the index -- {trouble}",
+                            language.name
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 }
 
@@ -458,6 +578,37 @@ mod tests {
     }
 
     #[test]
+    fn what_is_known_of_the_languages_uncompiled_is_what_compiling_them_says() {
+        let shipped = Shipped::languages();
+        let (readable, _) = readable();
+        assert_eq!(shipped.languages.len(), readable.len());
+        let claimed = suffixes_of(&readable);
+        assert_eq!(shipped.by_suffix.len(), claimed.len());
+        for (suffix, at) in claimed {
+            assert_eq!(shipped.by_suffix.get(suffix), Some(&at), "{suffix}");
+        }
+        for (at, language) in readable.iter().enumerate() {
+            let compiled = shipped.compiled(at).expect("the query compiles");
+            assert_eq!(compiled.name, language.name);
+            assert!(compiled.grammar == language.grammar);
+            assert_eq!(
+                compiled.outline.capture_names(),
+                language.outline.capture_names()
+            );
+        }
+    }
+
+    #[test]
+    fn a_language_is_compiled_once() {
+        let once = readable_named("rust").expect("Rust is shipped");
+        assert!(std::ptr::eq(
+            once,
+            readable_named("rust").expect("Rust is shipped")
+        ));
+        assert!(readable_named("no such language").is_err());
+    }
+
+    #[test]
     fn a_language_that_borrows_a_grammar_is_parsed_by_the_one_its_config_names() {
         for language in readable().0 {
             let named = grammars::load_config(&language.name)
@@ -505,6 +656,9 @@ mod tests {
         two.insert("go.mod".to_string(), "gomod".to_string());
         assert_eq!(of_file("go.mod", &two), Some("gomod"));
         assert_eq!(of_file("main.go", &two), Some("go"));
+        assert_eq!(of_file("one.two.go", &two), Some("go"));
+        assert_eq!(of_file("cargo", &two), None);
+        assert_eq!(of_file("go", &two), Some("go"));
     }
 
     #[test]

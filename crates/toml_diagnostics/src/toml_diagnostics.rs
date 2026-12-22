@@ -43,10 +43,9 @@ pub fn init(cx: &mut App) {
     completing::init(cx);
     formatting::init(cx);
     cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
-        let project = workspace.project().clone();
         let watching = schema_documents::watch(&TOML, workspace, cx);
-        workspace.register_action(move |_, _: &Validate, _, cx| {
-            schema_documents::recheck_everything(&TOML, &watching, &project, cx);
+        workspace.register_action(move |workspace, _: &Validate, _, cx| {
+            schema_documents::recheck_everything(&TOML, &watching, workspace, cx);
         });
     })
     .detach();

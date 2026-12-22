@@ -144,6 +144,7 @@ pub struct TerminalView {
     /// Whether the task in the terminal was seen running, so that the end of a
     /// run is told from a task that had already ended when the tab was made.
     task_was_running: bool,
+    painted_log_lines: log_colors::PaintedLines,
     rename_editor: Option<Entity<Editor>>,
     rename_editor_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -285,6 +286,7 @@ impl TerminalView {
             ime_state: None,
             self_handle: cx.entity().downgrade(),
             task_was_running,
+            painted_log_lines: log_colors::PaintedLines::default(),
             rename_editor: None,
             rename_editor_subscription: None,
             _subscriptions: subscriptions,
@@ -455,7 +457,14 @@ impl TerminalView {
     /// lens reads, which is when colouring the logs has something to go by.
     pub fn shows_structured_logs(&self, cx: &App) -> bool {
         let content = &self.terminal.read(cx).last_content;
-        log_colors::looks_structured(&log_colors::rows_of(&content.cells, content.columns))
+        log_colors::looks_structured(
+            &log_colors::rows_of(&content.cells, content.columns),
+            &self.painted_log_lines,
+        )
+    }
+
+    pub(crate) fn painted_log_lines(&self) -> &log_colors::PaintedLines {
+        &self.painted_log_lines
     }
 
     pub fn custom_title(&self) -> Option<&str> {
@@ -2903,6 +2912,7 @@ mod tests {
                 let colors = log_colors::LogColors::paint(
                     &log_colors::rows_of(&content.cells, content.columns),
                     content.columns,
+                    &log_colors::PaintedLines::default(),
                 );
                 let lay_out = |colors: Option<&log_colors::LogColors>| {
                     TerminalElement::layout_grid(
@@ -2965,6 +2975,7 @@ mod tests {
             log_colors::LogColors::paint(
                 &log_colors::rows_of(&content.cells, content.columns),
                 content.columns,
+                &log_colors::PaintedLines::default(),
             )
         });
 

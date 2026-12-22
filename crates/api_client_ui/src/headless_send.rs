@@ -48,6 +48,7 @@ pub async fn send(
     cx: &mut AsyncApp,
 ) -> Result<HeadlessOutcome> {
     let request = request_to_send(store, &send, cx)?;
+    store.update(cx, |store, cx| store.save_now(cx));
 
     if !request.pre_request_script.trim().is_empty() {
         let (before_environment, before_collection) =
@@ -152,6 +153,7 @@ pub async fn send(
                         request: resolved,
                         outcome: HistoryExchangeOutcome::Error(message.clone()),
                         environment_name,
+                        bodies_dropped: false,
                     },
                 );
                 store.record_history_entry(entry, cx);
@@ -232,6 +234,7 @@ pub async fn send(
                 request: resolved,
                 outcome: HistoryExchangeOutcome::Success(ResponseData::from_summary(summary)),
                 environment_name,
+                bodies_dropped: false,
             },
         );
         store.record_history_entry(entry, cx);

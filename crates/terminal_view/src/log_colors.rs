@@ -1,5 +1,6 @@
-use std::{ops::Range, sync::LazyLock};
+use std::{cell::RefCell, mem, ops::Range, rc::Rc, sync::LazyLock};
 
+use collections::HashMap;
 use itertools::Itertools as _;
 use log_lens::{Level, read_line};
 use regex::Regex;
@@ -9,6 +10,7 @@ const RECENT_LINES_TO_JUDGE: usize = 24;
 const JSON_START_CANDIDATES: usize = 4;
 const LEVEL_WORD_CANDIDATES: usize = 3;
 const TAB_WIDTH: usize = 8;
+const LINES_IN_A_GENERATION: usize = 512;
 
 static TIME: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
@@ -128,9 +130,56 @@ pub fn rows_of(cells: &[IndexedCell], columns: usize) -> Vec<Row> {
         .collect()
 }
 
+/// The parts of the lines painted lately, by their text.
+///
+/// The screen is laid out again for every blink of the cursor and every line of
+/// output, and nearly all of its lines are the ones it had before. Kept in two
+/// generations: when the newer one is full the older is dropped, and what is
+/// still on the screen moves to the newer one as it is asked for.
+#[derive(Default)]
+pub struct PaintedLines {
+    generations: RefCell<Generations>,
+}
+
+#[derive(Default)]
+struct Generations {
+    newer: HashMap<String, PaintedLine>,
+    older: HashMap<String, PaintedLine>,
+    #[cfg(test)]
+    lines_read: usize,
+}
+
+/// `None` where the log lens does not read the line.
+type PaintedLine = Option<Rc<[Option<Part>]>>;
+
+impl PaintedLines {
+    fn parts_of(&self, line: String) -> PaintedLine {
+        let mut generations = self.generations.borrow_mut();
+        let generations = &mut *generations;
+        if let Some(painted) = generations.newer.get(&line) {
+            return painted.clone();
+        }
+        let painted = match generations.older.remove(&line) {
+            Some(painted) => painted,
+            None => {
+                #[cfg(test)]
+                {
+                    generations.lines_read += 1;
+                }
+                paint_line(&line).map(Rc::from)
+            }
+        };
+        if generations.newer.len() >= LINES_IN_A_GENERATION {
+            generations.older = mem::take(&mut generations.newer);
+        }
+        generations.newer.insert(line, painted.clone());
+        painted
+    }
+}
+
 /// Whether the lines at the bottom of the screen are in a format the log lens
 /// reads, which is when colouring them has something to go by.
-pub fn looks_structured(rows: &[Row]) -> bool {
+pub fn looks_structured(rows: &[Row], lines: &PaintedLines) -> bool {
     logical_lines(rows)
         .into_iter()
         .rev()
@@ -138,7 +187,7 @@ pub fn looks_structured(rows: &[Row]) -> bool {
         .map(|(text, _)| text)
         .filter(|text| !text.is_empty())
         .take(RECENT_LINES_TO_JUDGE)
-        .any(|text| read_line(&text).is_some())
+        .any(|text| lines.parts_of(text).is_some())
 }
 
 /// The colour each cell of the screen is to be painted in, where the text on
@@ -149,7 +198,7 @@ pub struct LogColors {
 }
 
 impl LogColors {
-    pub fn paint(rows: &[Row], columns: usize) -> Self {
+    pub fn paint(rows: &[Row], columns: usize, lines: &PaintedLines) -> Self {
         let mut colors = vec![None; rows.len() * columns];
         for range in logical_lines(rows) {
             let first_row = range.start;
@@ -157,10 +206,10 @@ impl LogColors {
                 continue;
             };
             let (text, positions) = logical_text(line_rows);
-            let Some(painted) = paint_line(&text) else {
+            let Some(painted) = lines.parts_of(text) else {
                 continue;
             };
-            for (part, position) in painted.into_iter().zip(positions) {
+            for (part, position) in painted.iter().zip(positions) {
                 let Some(part) = part else {
                     continue;
                 };
@@ -636,13 +685,13 @@ mod tests {
             row(ZAP_LINE, columns, false),
             row("", columns, false),
         ];
-        assert!(looks_structured(&structured));
+        assert!(looks_structured(&structured, &PaintedLines::default()));
 
         let ordinary = [
             row("$ ./run-api", columns, false),
             row("Compiling terminal_view v0.1.0", columns, false),
         ];
-        assert!(!looks_structured(&ordinary));
+        assert!(!looks_structured(&ordinary, &PaintedLines::default()));
     }
 
     /// A line longer than the terminal is wide takes several rows, and the
@@ -661,7 +710,7 @@ mod tests {
             .collect();
         assert!(rows.len() > 2, "the line has to need several rows");
 
-        let colors = LogColors::paint(&rows, columns);
+        let colors = LogColors::paint(&rows, columns, &PaintedLines::default());
 
         let key_position = ZAP_LINE.find("\"port\"").expect("the key is in the line");
         let key_column = char_index(ZAP_LINE, key_position);
@@ -694,9 +743,9 @@ mod tests {
             ],
             columns,
         )];
-        assert!(looks_structured(&rows));
+        assert!(looks_structured(&rows, &PaintedLines::default()));
 
-        let colors = LogColors::paint(&rows, columns);
+        let colors = LogColors::paint(&rows, columns, &PaintedLines::default());
 
         assert_eq!(
             colors.color_at(0, 32),
@@ -726,9 +775,9 @@ mod tests {
             r#"level=info msg="启动""#,
             columns,
         )];
-        assert!(looks_structured(&rows));
+        assert!(looks_structured(&rows, &PaintedLines::default()));
 
-        let colors = LogColors::paint(&rows, columns);
+        let colors = LogColors::paint(&rows, columns, &PaintedLines::default());
 
         assert_eq!(
             colors.color_at(0, 0),
@@ -775,7 +824,7 @@ mod tests {
             cell.plain = false;
         }
 
-        let colors = LogColors::paint(&rows, columns);
+        let colors = LogColors::paint(&rows, columns, &PaintedLines::default());
 
         assert_eq!(colors.color_at(0, level_column), None);
         assert_eq!(
@@ -787,7 +836,81 @@ mod tests {
 
     #[test]
     fn nothing_is_painted_on_a_screen_of_no_width() {
-        let colors = LogColors::paint(&[row(ZAP_LINE, 0, false)], 0);
+        let colors = LogColors::paint(&[row(ZAP_LINE, 0, false)], 0, &PaintedLines::default());
         assert_eq!(colors.color_at(0, 0), None);
+    }
+
+    fn lines_read(lines: &PaintedLines) -> usize {
+        lines.generations.borrow().lines_read
+    }
+
+    fn colors_of(rows: &[Row], columns: usize, lines: &PaintedLines) -> Vec<Option<NamedColor>> {
+        LogColors::paint(rows, columns, lines).colors
+    }
+
+    #[test]
+    fn a_line_still_on_the_screen_is_not_read_again() {
+        let columns = 120;
+        let screen = |first: usize| -> Vec<Row> {
+            (first..first + 40)
+                .map(|number| match number % 3 {
+                    0 => row("ordinary output", columns, false),
+                    _ => row(
+                        &format!("2026-10-28 09:01:09,123 INFO app: request k={number}"),
+                        columns,
+                        false,
+                    ),
+                })
+                .collect()
+        };
+        let lines = PaintedLines::default();
+        let painted = colors_of(&screen(0), columns, &lines);
+        let read_at_first = lines_read(&lines);
+        assert!(looks_structured(&screen(0), &lines));
+        assert_eq!(colors_of(&screen(0), columns, &lines), painted);
+        assert_eq!(lines_read(&lines), read_at_first);
+
+        // One line scrolled out and one new line in.
+        let scrolled = colors_of(&screen(1), columns, &lines);
+        assert_eq!(lines_read(&lines), read_at_first + 1);
+        assert_eq!(
+            scrolled,
+            colors_of(&screen(1), columns, &PaintedLines::default())
+        );
+    }
+
+    #[test]
+    fn the_same_text_keeps_the_colours_the_program_chose() {
+        let columns = 60;
+        let text = "2026-10-28 09:01:09,123 ERROR app: boom";
+        let lines = PaintedLines::default();
+        let plain = [row(text, columns, false)];
+        let mut coloured = [row(text, columns, false)];
+        for cell in &mut coloured[0].cells {
+            cell.plain = false;
+        }
+        assert!(
+            colors_of(&plain, columns, &lines)
+                .iter()
+                .any(Option::is_some)
+        );
+        assert!(
+            colors_of(&coloured, columns, &lines)
+                .iter()
+                .all(Option::is_none)
+        );
+    }
+
+    #[test]
+    fn the_painted_lines_do_not_pile_up() {
+        let lines = PaintedLines::default();
+        for number in 0..LINES_IN_A_GENERATION * 5 {
+            lines.parts_of(format!("2026-10-28 09:01:09,123 INFO app: k={number}"));
+        }
+        let generations = lines.generations.borrow();
+        assert!(
+            generations.newer.len() + generations.older.len() <= LINES_IN_A_GENERATION * 2,
+            "lines long gone from the screen are still kept"
+        );
     }
 }

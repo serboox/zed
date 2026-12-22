@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 mod fixing;
+mod packages;
 mod watching;
 
 pub use watching::{Check, init};
@@ -21,6 +22,9 @@ pub struct Reported {
     /// The fixes the compiler computed for this diagnostic and handed over
     /// with it, in the order it listed them.
     pub fixes: Vec<Fix>,
+    /// The directory of the package that was being compiled, which decides
+    /// when a later check that says nothing here means the problem is gone.
+    pub package: Option<PathBuf>,
 }
 
 /// A fix the compiler wrote itself, offered word for word as it gave it.
@@ -66,6 +70,8 @@ const ONLY_GRADE_OFFERED: &str = "MachineApplicable";
 #[derive(Deserialize)]
 struct Line {
     reason: String,
+    #[serde(default)]
+    manifest_path: Option<PathBuf>,
     #[serde(default)]
     message: Option<Message>,
 }
@@ -170,6 +176,11 @@ pub fn what_the_compiler_reported(
         reported.push(Reported {
             path,
             fixes,
+            package: line
+                .manifest_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
             diagnostic: lsp::Diagnostic {
                 range,
                 severity: Some(severity),

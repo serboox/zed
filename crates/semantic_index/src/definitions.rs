@@ -113,16 +113,25 @@ pub fn in_file(
     parser: &mut tree_sitter::Parser,
 ) -> Result<Vec<Definition>> {
     parser.set_language(&language.grammar)?;
-    let Some(tree) = languages::parsed(parser, &language.name, contents) else {
-        return Ok(Vec::new());
-    };
+    Ok(match languages::parsed(parser, &language.name, contents) {
+        Some(tree) => in_tree(path, contents, language, &tree),
+        None => Vec::new(),
+    })
+}
 
+/// The same for a file somebody has already parsed.
+pub(crate) fn in_tree(
+    path: &str,
+    contents: &[u8],
+    language: &Readable,
+    tree: &tree_sitter::Tree,
+) -> Vec<Definition> {
     let item = capture_named(&language.outline, "item");
     let name = capture_named(&language.outline, "name");
     let (Some(item), Some(name)) = (item, name) else {
         // A query with no `item` or no `name` describes something other than
         // definitions; it is not a failure, there is simply nothing to record.
-        return Ok(Vec::new());
+        return Vec::new();
     };
 
     let mut found = Vec::new();
@@ -237,7 +246,7 @@ pub fn in_file(
             }
         }
     }
-    Ok(found)
+    found
 }
 
 fn declared(

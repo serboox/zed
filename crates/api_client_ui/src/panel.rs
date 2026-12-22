@@ -8,12 +8,14 @@ use api_client::{
 };
 use editor::{Editor, EditorEvent};
 use gpui::{
-    AnyElement, App, AsyncWindowContext, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptLevel,
-    Render, ScrollHandle, SharedString, Styled, Subscription, WeakEntity, Window, div,
+    AnyElement, App, AsyncWindowContext, Context, DragMoveEvent, Empty, Entity, EventEmitter,
+    FocusHandle, Focusable, IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, PromptLevel, Render, SharedString, Styled, Subscription,
+    UniformList, UniformListScrollHandle, WeakEntity, Window, div, uniform_list,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 use ui::{
     ContextMenu, Icon, IconName, IconSize, Label, LabelSize, ScrollAxes, Scrollbars, Tooltip,
@@ -93,34 +95,45 @@ impl Render for DraggedApiItemPreview {
     }
 }
 
-enum TreeNode {
+/// Borrowed from the store: the tree is built on every render, and a copy of
+/// each request would bring its body and its examples along.
+enum TreeNode<'a> {
     Collection {
-        collection: Collection,
-        children: Vec<TreeNode>,
+        collection: &'a Collection,
+        children: Vec<TreeNode<'a>>,
     },
     Folder {
-        folder: Folder,
-        children: Vec<TreeNode>,
+        folder: &'a Folder,
+        children: Vec<TreeNode<'a>>,
     },
-    Request(Request),
+    Request(&'a Request),
+}
+
+/// One line of the tree as it is painted.
+struct TreeRow {
+    entity: SelectedEntity,
+    depth: usize,
+    /// How wide the row is, in characters. Only compared with the other rows:
+    /// the widest one decides how far the tree scrolls sideways.
+    width_estimate: usize,
 }
 
 /// Builds the Collection -> Folder -> Request tree in the exact order it is
 /// painted, so `flatten_navigable_entities` (keyboard nav) never drifts from
 /// what is actually on screen. Mirrors `db_client_ui::panel::build_folder_tree`.
-fn build_tree(
-    collections: &[Collection],
-    folders: &[Folder],
-    requests: &[Request],
+fn build_tree<'a>(
+    collections: &'a [Collection],
+    folders: &'a [Folder],
+    requests: &'a [Request],
     order: TreeOrder,
-) -> Vec<TreeNode> {
-    fn build_children(
+) -> Vec<TreeNode<'a>> {
+    fn build_children<'a>(
         collection_id: CollectionId,
         parent_id: Option<FolderId>,
-        folders: &[Folder],
-        requests: &[Request],
+        folders: &'a [Folder],
+        requests: &'a [Request],
         order: TreeOrder,
-    ) -> Vec<TreeNode> {
+    ) -> Vec<TreeNode<'a>> {
         let mut folder_children: Vec<&Folder> = folders
             .iter()
             .filter(|f| f.collection_id == collection_id && f.parent_id == parent_id)
@@ -140,7 +153,7 @@ fn build_tree(
                 dragged.push((
                     folder.order,
                     TreeNode::Folder {
-                        folder: folder.clone(),
+                        folder,
                         children: build_children(
                             collection_id,
                             Some(folder.id),
@@ -152,7 +165,7 @@ fn build_tree(
                 ));
             }
             for request in request_children {
-                dragged.push((request.order, TreeNode::Request(request.clone())));
+                dragged.push((request.order, TreeNode::Request(request)));
             }
             dragged.sort_by_key(|(order, _)| *order);
             return dragged.into_iter().map(|(_, node)| node).collect();
@@ -166,15 +179,11 @@ fn build_tree(
         let mut nodes: Vec<TreeNode> = folder_children
             .into_iter()
             .map(|folder| TreeNode::Folder {
-                folder: folder.clone(),
+                folder,
                 children: build_children(collection_id, Some(folder.id), folders, requests, order),
             })
             .collect();
-        nodes.extend(
-            request_children
-                .into_iter()
-                .map(|request| TreeNode::Request(request.clone())),
-        );
+        nodes.extend(request_children.into_iter().map(TreeNode::Request));
         nodes
     }
 
@@ -186,7 +195,7 @@ fn build_tree(
     ordered_collections
         .into_iter()
         .map(|collection| TreeNode::Collection {
-            collection: collection.clone(),
+            collection,
             children: build_children(collection.id, None, folders, requests, order),
         })
         .collect()
@@ -213,36 +222,79 @@ fn flatten_navigable_entities(
     expanded_collections: &HashSet<CollectionId>,
     expanded_folders: &HashSet<FolderId>,
 ) -> Vec<SelectedEntity> {
-    let mut flat = Vec::new();
-    for node in nodes {
-        match node {
-            TreeNode::Collection {
-                collection,
-                children,
-            } => {
-                flat.push(SelectedEntity::Collection(collection.id));
-                if expanded_collections.contains(&collection.id) {
-                    flat.extend(flatten_navigable_entities(
-                        children,
-                        expanded_collections,
-                        expanded_folders,
-                    ));
-                }
+    flatten_rows(nodes, expanded_collections, expanded_folders)
+        .into_iter()
+        .map(|row| row.entity)
+        .collect()
+}
+
+fn flatten_rows(
+    nodes: &[TreeNode],
+    expanded_collections: &HashSet<CollectionId>,
+    expanded_folders: &HashSet<FolderId>,
+) -> Vec<TreeRow> {
+    const CHARACTERS_PER_LEVEL: usize = 2;
+    const DEPRECATED_CHARACTERS: usize = "DEPRECATED".len() + 2;
+
+    fn add(
+        nodes: &[TreeNode],
+        depth: usize,
+        expanded_collections: &HashSet<CollectionId>,
+        expanded_folders: &HashSet<FolderId>,
+        rows: &mut Vec<TreeRow>,
+    ) {
+        for node in nodes {
+            let (entity, name, deprecated, method_length, open_children) = match node {
+                TreeNode::Collection {
+                    collection,
+                    children,
+                } => (
+                    SelectedEntity::Collection(collection.id),
+                    &collection.name,
+                    collection.deprecated,
+                    0,
+                    expanded_collections
+                        .contains(&collection.id)
+                        .then_some(children),
+                ),
+                TreeNode::Folder { folder, children } => (
+                    SelectedEntity::Folder(folder.id),
+                    &folder.name,
+                    folder.deprecated,
+                    0,
+                    expanded_folders.contains(&folder.id).then_some(children),
+                ),
+                TreeNode::Request(request) => (
+                    SelectedEntity::Request(request.id),
+                    &request.name,
+                    request.deprecated,
+                    request.method.as_str().len(),
+                    None,
+                ),
+            };
+            rows.push(TreeRow {
+                entity,
+                depth,
+                width_estimate: depth * CHARACTERS_PER_LEVEL
+                    + name.chars().count()
+                    + method_length
+                    + if deprecated { DEPRECATED_CHARACTERS } else { 0 },
+            });
+            if let Some(children) = open_children {
+                add(
+                    children,
+                    depth + 1,
+                    expanded_collections,
+                    expanded_folders,
+                    rows,
+                );
             }
-            TreeNode::Folder { folder, children } => {
-                flat.push(SelectedEntity::Folder(folder.id));
-                if expanded_folders.contains(&folder.id) {
-                    flat.extend(flatten_navigable_entities(
-                        children,
-                        expanded_collections,
-                        expanded_folders,
-                    ));
-                }
-            }
-            TreeNode::Request(request) => flat.push(SelectedEntity::Request(request.id)),
         }
     }
-    flat
+
+    let mut rows = Vec::new();
+    add(nodes, 0, expanded_collections, expanded_folders, &mut rows);
+    rows
 }
 
 /// "3 requests", "2 folders and 5 requests" -- what a delete takes with it,
@@ -277,11 +329,11 @@ fn request_matches_search(request: &Request, query_lowercase: &str) -> bool {
 /// either matches by name itself or has at least one matching descendant, so
 /// a match is never hidden behind a collapsed, filtered-out ancestor. Returns
 /// `nodes` unchanged when there is nothing to filter by.
-fn filter_tree(
-    nodes: Vec<TreeNode>,
+fn filter_tree<'a>(
+    nodes: Vec<TreeNode<'a>>,
     query_lowercase: &str,
     method_filters: &HashSet<String>,
-) -> Vec<TreeNode> {
+) -> Vec<TreeNode<'a>> {
     if query_lowercase.is_empty() && method_filters.is_empty() {
         return nodes;
     }
@@ -323,7 +375,7 @@ fn filter_tree(
             }
             TreeNode::Request(request) => {
                 let text_matches =
-                    query_lowercase.is_empty() || request_matches_search(&request, query_lowercase);
+                    query_lowercase.is_empty() || request_matches_search(request, query_lowercase);
                 let method_matches =
                     method_filters.is_empty() || method_filters.contains(request.method.as_str());
                 (text_matches && method_matches).then_some(TreeNode::Request(request))
@@ -420,10 +472,12 @@ pub struct ApiClientPanel {
     expanded_folders: HashSet<FolderId>,
     selected_entity: Option<SelectedEntity>,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
-    tree_scroll_handle: ScrollHandle,
+    tree_scroll_handle: UniformListScrollHandle,
     drag_target: Option<ApiDropTarget>,
     search_editor: Entity<Editor>,
     active_method_filters: HashSet<String>,
+    #[cfg(test)]
+    rows_built: std::cell::Cell<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -520,10 +574,12 @@ impl ApiClientPanel {
                     expanded_folders: tree_view_state.expanded_folders,
                     selected_entity: None,
                     context_menu: None,
-                    tree_scroll_handle: ScrollHandle::new(),
+                    tree_scroll_handle: UniformListScrollHandle::new(),
                     drag_target: None,
                     search_editor,
                     active_method_filters: HashSet::new(),
+                    #[cfg(test)]
+                    rows_built: std::cell::Cell::new(0),
                     _subscriptions: vec![store_subscription, search_subscription],
                 }
             })
@@ -2247,424 +2303,438 @@ impl ApiClientPanel {
             .into_any_element()
     }
 
-    fn render_tree_nodes(
-        &self,
-        nodes: Vec<TreeNode>,
-        depth: usize,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut elements = Vec::new();
-        for node in nodes {
-            match node {
-                TreeNode::Collection {
-                    collection,
-                    children,
-                } => {
-                    let collection_id = collection.id;
-                    let collection_name = collection.name.clone();
-                    let is_collapsed = !self.expanded_collections.contains(&collection_id);
-                    let is_selected =
-                        self.selected_entity == Some(SelectedEntity::Collection(collection_id));
-                    let is_before_target =
-                        self.drag_target == Some(ApiDropTarget::BeforeCollection(collection_id));
-                    let is_after_target =
-                        self.drag_target == Some(ApiDropTarget::AfterCollection(collection_id));
-                    let panel = cx.entity();
-                    let row = h_flex()
-                        .id(ElementId::from(SharedString::from(format!(
-                            "api-client-collection-row-{collection_id}"
-                        ))))
-                        .debug_selector(move || {
-                            format!("api-client-collection-row-{collection_id}")
-                        })
-                        .w_full()
-                        .relative()
-                        .pl(px(8. + depth as f32 * 16.))
-                        .py_1()
-                        .gap_1()
-                        .when(is_selected, |row| {
-                            row.bg(cx.theme().colors().element_selected)
-                        })
-                        .hover(|row| row.bg(cx.theme().colors().element_hover))
-                        .when(is_before_target, |row| {
-                            row.border_t_2()
-                                .border_color(cx.theme().colors().text_accent)
-                        })
-                        .when(is_after_target, |row| {
-                            row.border_b_2()
-                                .border_color(cx.theme().colors().text_accent)
-                        })
-                        .when(is_selected, |row| {
-                            // Absolutely positioned so the accent never perturbs
-                            // row layout (a real border would shift every child
-                            // right by its width). Mirrors db_client_ui's
-                            // selection accent stripe.
-                            row.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(2.))
-                                    .bg(cx.theme().colors().text_accent),
-                            )
-                        })
-                        .child(
-                            Icon::new(if is_collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .size(IconSize::XSmall),
-                        )
-                        .child(Icon::new(IconName::FileTree).size(IconSize::XSmall))
-                        .child(
-                            Label::new(collection.name.clone())
-                                .size(LabelSize::Small)
-                                .map(|label| match collection.deprecated {
-                                    true => label.strikethrough().color(Color::Muted),
-                                    false => label,
-                                }),
-                        )
-                        .when(collection.deprecated, |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(move || {
-                                        format!("api-client-collection-deprecated-{collection_id}")
-                                    })
-                                    .flex_none()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(cx.theme().status().warning_background)
-                                    .child(
-                                        Label::new("DEPRECATED")
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Warning),
-                                    ),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.selected_entity = Some(SelectedEntity::Collection(collection_id));
-                            this.toggle_collection_expanded(collection_id, cx);
-                        }))
-                        .on_drag(DraggedApiItem::Collection(collection_id), {
-                            let collection_name = collection_name.clone();
-                            move |_, _, _, cx| {
-                                Self::drag_preview(
-                                    collection_name.clone().into(),
-                                    IconName::FileTree,
-                                    cx,
-                                )
-                            }
-                        })
-                        .on_drag_move(cx.listener(
-                            move |this, event: &DragMoveEvent<DraggedApiItem>, _, cx| {
-                                if !event.bounds.contains(&event.event.position) {
-                                    return;
-                                }
-                                let relative_y = (event.event.position.y - event.bounds.origin.y)
-                                    / event.bounds.size.height;
-                                let new_target =
-                                    Self::collection_drop_zone(relative_y, collection_id);
-                                if this.drag_target != Some(new_target) {
-                                    this.drag_target = Some(new_target);
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                        .on_drop(cx.listener(move |this, item: &DraggedApiItem, _, cx| {
-                            let target = this
-                                .drag_target
-                                .unwrap_or(ApiDropTarget::AfterCollection(collection_id));
-                            this.handle_drop(*item, target, cx);
-                        }));
-                    let menu = right_click_menu(ElementId::from(SharedString::from(format!(
-                        "api-client-collection-menu-{collection_id}"
+    fn render_tree_row(&self, row: &TreeRow, cx: &Context<Self>) -> Option<AnyElement> {
+        let store = self.store.read(cx);
+        let depth = row.depth;
+        let menu = match row.entity {
+            SelectedEntity::Collection(collection_id) => {
+                let collection = store
+                    .collections
+                    .iter()
+                    .find(|collection| collection.id == collection_id)?;
+                let collection_name = collection.name.clone();
+                let is_collapsed = !self.expanded_collections.contains(&collection_id);
+                let is_selected =
+                    self.selected_entity == Some(SelectedEntity::Collection(collection_id));
+                let is_before_target =
+                    self.drag_target == Some(ApiDropTarget::BeforeCollection(collection_id));
+                let is_after_target =
+                    self.drag_target == Some(ApiDropTarget::AfterCollection(collection_id));
+                let panel = cx.entity();
+                let row = h_flex()
+                    .id(ElementId::from(SharedString::from(format!(
+                        "api-client-collection-row-{collection_id}"
                     ))))
-                    .trigger(move |_is_open, _window, _cx| row)
-                    .menu(move |window, cx| {
-                        let panel_handle = panel.clone();
-                        panel.update(cx, |panel, cx| {
-                            panel.collection_context_menu(panel_handle, collection_id, window, cx)
-                        })
-                    });
-                    elements.push(menu.into_any_element());
-                    if !is_collapsed {
-                        elements.extend(self.render_tree_nodes(children, depth + 1, cx));
-                    }
-                }
-                TreeNode::Folder { folder, children } => {
-                    let folder_id = folder.id;
-                    let collection_id = folder.collection_id;
-                    let folder_name = folder.name.clone();
-                    let is_collapsed = !self.expanded_folders.contains(&folder_id);
-                    let is_selected =
-                        self.selected_entity == Some(SelectedEntity::Folder(folder_id));
-                    let is_reparent_target =
-                        self.drag_target == Some(ApiDropTarget::Folder(folder_id));
-                    let is_before_target =
-                        self.drag_target == Some(ApiDropTarget::BeforeFolder(folder_id));
-                    let is_after_target =
-                        self.drag_target == Some(ApiDropTarget::AfterFolder(folder_id));
-                    let panel = cx.entity();
-                    let row = h_flex()
-                        .id(ElementId::from(SharedString::from(format!(
-                            "api-client-folder-row-{folder_id}"
-                        ))))
-                        .debug_selector(move || format!("api-client-folder-row-{folder_id}"))
-                        .w_full()
-                        .relative()
-                        .pl(px(8. + depth as f32 * 16.))
-                        .py_1()
-                        .gap_1()
-                        .when(is_selected, |row| {
-                            row.bg(cx.theme().colors().element_selected)
-                        })
-                        .hover(|row| row.bg(cx.theme().colors().element_hover))
-                        .when(is_reparent_target, |row| {
-                            row.bg(cx.theme().colors().drop_target_background)
-                        })
-                        .when(is_before_target, |row| {
-                            row.border_t_2()
-                                .border_color(cx.theme().colors().text_accent)
-                        })
-                        .when(is_after_target, |row| {
-                            row.border_b_2()
-                                .border_color(cx.theme().colors().text_accent)
-                        })
-                        .when(is_selected, |row| {
-                            row.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(2.))
-                                    .bg(cx.theme().colors().text_accent),
-                            )
-                        })
-                        .child(
-                            Icon::new(if is_collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .size(IconSize::XSmall),
+                    .debug_selector(move || format!("api-client-collection-row-{collection_id}"))
+                    .w_full()
+                    .relative()
+                    .pl(px(8. + depth as f32 * 16.))
+                    .py_1()
+                    .gap_1()
+                    .when(is_selected, |row| {
+                        row.bg(cx.theme().colors().element_selected)
+                    })
+                    .hover(|row| row.bg(cx.theme().colors().element_hover))
+                    .when(is_before_target, |row| {
+                        row.border_t_2()
+                            .border_color(cx.theme().colors().text_accent)
+                    })
+                    .when(is_after_target, |row| {
+                        row.border_b_2()
+                            .border_color(cx.theme().colors().text_accent)
+                    })
+                    .when(is_selected, |row| {
+                        // Absolutely positioned so the accent never perturbs
+                        // row layout (a real border would shift every child
+                        // right by its width). Mirrors db_client_ui's
+                        // selection accent stripe.
+                        row.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(cx.theme().colors().text_accent),
                         )
-                        .child(Icon::new(IconName::Folder).size(IconSize::XSmall))
-                        .child(
-                            Label::new(folder.name.clone())
-                                .size(LabelSize::Small)
-                                // Struck through rather than dimmed, as a
-                                // request is: a dimmed row reads as one that is
-                                // broken, and everything under this one sends.
-                                .map(|label| match folder.deprecated {
-                                    true => label.strikethrough().color(Color::Muted),
-                                    false => label,
-                                }),
+                    })
+                    .child(
+                        Icon::new(if is_collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::XSmall),
+                    )
+                    .child(Icon::new(IconName::FileTree).size(IconSize::XSmall))
+                    .child(
+                        Label::new(collection.name.clone())
+                            .size(LabelSize::Small)
+                            .map(|label| match collection.deprecated {
+                                true => label.strikethrough().color(Color::Muted),
+                                false => label,
+                            }),
+                    )
+                    .when(collection.deprecated, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("api-client-collection-deprecated-{collection_id}")
+                                })
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(cx.theme().status().warning_background)
+                                .child(
+                                    Label::new("DEPRECATED")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Warning),
+                                ),
                         )
-                        .when(folder.deprecated, |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(move || {
-                                        format!("api-client-folder-deprecated-{folder_id}")
-                                    })
-                                    .flex_none()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(cx.theme().status().warning_background)
-                                    .child(
-                                        Label::new("DEPRECATED")
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Warning),
-                                    ),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.selected_entity = Some(SelectedEntity::Folder(folder_id));
-                            this.toggle_folder_expanded(folder_id, cx);
-                        }))
-                        .on_drag(DraggedApiItem::Folder(folder_id), {
-                            let folder_name = folder_name.clone();
-                            move |_, _, _, cx| {
-                                Self::drag_preview(folder_name.clone().into(), IconName::Folder, cx)
-                            }
-                        })
-                        .on_drag_move(cx.listener(
-                            move |this, event: &DragMoveEvent<DraggedApiItem>, _, cx| {
-                                if !event.bounds.contains(&event.event.position) {
-                                    return;
-                                }
-                                let relative_y = (event.event.position.y - event.bounds.origin.y)
-                                    / event.bounds.size.height;
-                                let new_target = Self::folder_drop_zone(relative_y, folder_id);
-                                if this.drag_target != Some(new_target) {
-                                    this.drag_target = Some(new_target);
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                        .on_drop(cx.listener(move |this, item: &DraggedApiItem, _, cx| {
-                            let target =
-                                this.drag_target.unwrap_or(ApiDropTarget::Folder(folder_id));
-                            this.handle_drop(*item, target, cx);
-                        }));
-                    let menu = right_click_menu(ElementId::from(SharedString::from(format!(
-                        "api-client-folder-menu-{folder_id}"
-                    ))))
-                    .trigger(move |_is_open, _window, _cx| row)
-                    .menu(move |window, cx| {
-                        let panel_handle = panel.clone();
-                        panel.update(cx, |panel, cx| {
-                            panel.folder_context_menu(
-                                panel_handle,
-                                folder_id,
-                                collection_id,
-                                window,
+                    })
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.selected_entity = Some(SelectedEntity::Collection(collection_id));
+                        this.toggle_collection_expanded(collection_id, cx);
+                    }))
+                    .on_drag(DraggedApiItem::Collection(collection_id), {
+                        let collection_name = collection_name.clone();
+                        move |_, _, _, cx| {
+                            Self::drag_preview(
+                                collection_name.clone().into(),
+                                IconName::FileTree,
                                 cx,
                             )
-                        })
-                    });
-                    elements.push(menu.into_any_element());
-                    if !is_collapsed {
-                        elements.extend(self.render_tree_nodes(children, depth + 1, cx));
-                    }
-                }
-                TreeNode::Request(request) => {
-                    let request_id = request.id;
-                    let request_name = request.name.clone();
-                    let is_selected =
-                        self.selected_entity == Some(SelectedEntity::Request(request_id));
-                    let is_before_target =
-                        self.drag_target == Some(ApiDropTarget::BeforeRequest(request_id));
-                    let is_after_target =
-                        self.drag_target == Some(ApiDropTarget::AfterRequest(request_id));
-                    let panel = cx.entity();
-                    let method_label = request.method.as_str().to_string();
-                    let method_color = RequestView::method_color(&request.method);
-                    let deprecated = request.deprecated;
-                    let row = h_flex()
-                        .id(ElementId::from(SharedString::from(format!(
-                            "api-client-request-row-{request_id}"
-                        ))))
-                        .debug_selector(move || format!("api-client-request-row-{request_id}"))
-                        .w_full()
-                        .relative()
-                        .pl(px(24. + depth as f32 * 16.))
-                        .py_1()
-                        .gap_2()
-                        .items_center()
-                        .when(is_selected, |row| {
-                            row.bg(cx.theme().colors().element_selected)
-                        })
-                        .hover(|row| row.bg(cx.theme().colors().element_hover))
-                        .when(is_before_target, |row| {
-                            row.border_t_2()
-                                .border_color(cx.theme().colors().text_accent)
-                        })
-                        .when(is_after_target, |row| {
-                            row.border_b_2()
-                                .border_color(cx.theme().colors().text_accent)
-                        })
-                        .when(is_selected, |row| {
-                            row.child(
-                                div()
-                                    .id(ElementId::from(SharedString::from(format!(
-                                        "api-client-request-row-accent-{request_id}"
-                                    ))))
-                                    .debug_selector(move || {
-                                        format!("api-client-request-row-accent-{request_id}")
-                                    })
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(2.))
-                                    .bg(cx.theme().colors().text_accent),
-                            )
-                        })
-                        .child(RequestView::render_method_badge(
-                            method_label.clone().into(),
-                            method_color,
-                            cx,
-                        ))
-                        .child(
-                            Label::new(request.name.clone())
-                                .size(LabelSize::Small)
-                                // Struck through rather than hidden or dimmed:
-                                // the request still sends, and whoever is
-                                // moving off it has to be able to read it.
-                                .map(|label| match deprecated {
-                                    true => label.strikethrough().color(Color::Muted),
-                                    false => label,
-                                }),
-                        )
-                        .when(deprecated, |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(move || {
-                                        format!("api-client-request-deprecated-{request_id}")
-                                    })
-                                    .flex_none()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(cx.theme().status().warning_background)
-                                    .child(
-                                        Label::new("DEPRECATED")
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Warning),
-                                    ),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.selected_entity = Some(SelectedEntity::Request(request_id));
-                            this.open_request(request_id, window, cx);
-                        }))
-                        .on_drag(DraggedApiItem::Request(request_id), {
-                            let request_name = request_name.clone();
-                            move |_, _, _, cx| {
-                                Self::drag_preview(
-                                    request_name.clone().into(),
-                                    IconName::ArrowRight,
-                                    cx,
-                                )
+                        }
+                    })
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<DraggedApiItem>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
                             }
-                        })
-                        .on_drag_move(cx.listener(
-                            move |this, event: &DragMoveEvent<DraggedApiItem>, _, cx| {
-                                if !event.bounds.contains(&event.event.position) {
-                                    return;
-                                }
-                                let relative_y = (event.event.position.y - event.bounds.origin.y)
-                                    / event.bounds.size.height;
-                                let new_target = Self::request_drop_zone(relative_y, request_id);
-                                if this.drag_target != Some(new_target) {
-                                    this.drag_target = Some(new_target);
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                        .on_drop(cx.listener(move |this, item: &DraggedApiItem, _, cx| {
-                            let target = this
-                                .drag_target
-                                .unwrap_or(ApiDropTarget::AfterRequest(request_id));
-                            this.handle_drop(*item, target, cx);
-                        }));
-                    let menu = right_click_menu(ElementId::from(SharedString::from(format!(
-                        "api-client-request-menu-{request_id}"
-                    ))))
-                    .trigger(move |_is_open, _window, _cx| row)
-                    .menu(move |window, cx| {
-                        let panel_handle = panel.clone();
-                        panel.update(cx, |panel, cx| {
-                            panel.request_context_menu(panel_handle, request_id, window, cx)
-                        })
-                    });
-                    elements.push(menu.into_any_element());
-                }
+                            let relative_y = (event.event.position.y - event.bounds.origin.y)
+                                / event.bounds.size.height;
+                            let new_target = Self::collection_drop_zone(relative_y, collection_id);
+                            if this.drag_target != Some(new_target) {
+                                this.drag_target = Some(new_target);
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(move |this, item: &DraggedApiItem, _, cx| {
+                        let target = this
+                            .drag_target
+                            .unwrap_or(ApiDropTarget::AfterCollection(collection_id));
+                        this.handle_drop(*item, target, cx);
+                    }));
+                let menu = right_click_menu(ElementId::from(SharedString::from(format!(
+                    "api-client-collection-menu-{collection_id}"
+                ))))
+                .trigger(move |_is_open, _window, _cx| row)
+                .menu(move |window, cx| {
+                    let panel_handle = panel.clone();
+                    panel.update(cx, |panel, cx| {
+                        panel.collection_context_menu(panel_handle, collection_id, window, cx)
+                    })
+                });
+                menu.into_any_element()
             }
-        }
-        elements
+            SelectedEntity::Folder(folder_id) => {
+                let folder = store.folders.iter().find(|folder| folder.id == folder_id)?;
+                let collection_id = folder.collection_id;
+                let folder_name = folder.name.clone();
+                let is_collapsed = !self.expanded_folders.contains(&folder_id);
+                let is_selected = self.selected_entity == Some(SelectedEntity::Folder(folder_id));
+                let is_reparent_target = self.drag_target == Some(ApiDropTarget::Folder(folder_id));
+                let is_before_target =
+                    self.drag_target == Some(ApiDropTarget::BeforeFolder(folder_id));
+                let is_after_target =
+                    self.drag_target == Some(ApiDropTarget::AfterFolder(folder_id));
+                let panel = cx.entity();
+                let row = h_flex()
+                    .id(ElementId::from(SharedString::from(format!(
+                        "api-client-folder-row-{folder_id}"
+                    ))))
+                    .debug_selector(move || format!("api-client-folder-row-{folder_id}"))
+                    .w_full()
+                    .relative()
+                    .pl(px(8. + depth as f32 * 16.))
+                    .py_1()
+                    .gap_1()
+                    .when(is_selected, |row| {
+                        row.bg(cx.theme().colors().element_selected)
+                    })
+                    .hover(|row| row.bg(cx.theme().colors().element_hover))
+                    .when(is_reparent_target, |row| {
+                        row.bg(cx.theme().colors().drop_target_background)
+                    })
+                    .when(is_before_target, |row| {
+                        row.border_t_2()
+                            .border_color(cx.theme().colors().text_accent)
+                    })
+                    .when(is_after_target, |row| {
+                        row.border_b_2()
+                            .border_color(cx.theme().colors().text_accent)
+                    })
+                    .when(is_selected, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(cx.theme().colors().text_accent),
+                        )
+                    })
+                    .child(
+                        Icon::new(if is_collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::XSmall),
+                    )
+                    .child(Icon::new(IconName::Folder).size(IconSize::XSmall))
+                    .child(
+                        Label::new(folder.name.clone())
+                            .size(LabelSize::Small)
+                            // Struck through rather than dimmed, as a
+                            // request is: a dimmed row reads as one that is
+                            // broken, and everything under this one sends.
+                            .map(|label| match folder.deprecated {
+                                true => label.strikethrough().color(Color::Muted),
+                                false => label,
+                            }),
+                    )
+                    .when(folder.deprecated, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("api-client-folder-deprecated-{folder_id}")
+                                })
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(cx.theme().status().warning_background)
+                                .child(
+                                    Label::new("DEPRECATED")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Warning),
+                                ),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.selected_entity = Some(SelectedEntity::Folder(folder_id));
+                        this.toggle_folder_expanded(folder_id, cx);
+                    }))
+                    .on_drag(DraggedApiItem::Folder(folder_id), {
+                        let folder_name = folder_name.clone();
+                        move |_, _, _, cx| {
+                            Self::drag_preview(folder_name.clone().into(), IconName::Folder, cx)
+                        }
+                    })
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<DraggedApiItem>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            let relative_y = (event.event.position.y - event.bounds.origin.y)
+                                / event.bounds.size.height;
+                            let new_target = Self::folder_drop_zone(relative_y, folder_id);
+                            if this.drag_target != Some(new_target) {
+                                this.drag_target = Some(new_target);
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(move |this, item: &DraggedApiItem, _, cx| {
+                        let target = this.drag_target.unwrap_or(ApiDropTarget::Folder(folder_id));
+                        this.handle_drop(*item, target, cx);
+                    }));
+                let menu = right_click_menu(ElementId::from(SharedString::from(format!(
+                    "api-client-folder-menu-{folder_id}"
+                ))))
+                .trigger(move |_is_open, _window, _cx| row)
+                .menu(move |window, cx| {
+                    let panel_handle = panel.clone();
+                    panel.update(cx, |panel, cx| {
+                        panel.folder_context_menu(
+                            panel_handle,
+                            folder_id,
+                            collection_id,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+                menu.into_any_element()
+            }
+            SelectedEntity::Request(request_id) => {
+                let request = store
+                    .requests
+                    .iter()
+                    .find(|request| request.id == request_id)?;
+                let request_name = request.name.clone();
+                let is_selected = self.selected_entity == Some(SelectedEntity::Request(request_id));
+                let is_before_target =
+                    self.drag_target == Some(ApiDropTarget::BeforeRequest(request_id));
+                let is_after_target =
+                    self.drag_target == Some(ApiDropTarget::AfterRequest(request_id));
+                let panel = cx.entity();
+                let method_label = request.method.as_str().to_string();
+                let method_color = RequestView::method_color(&request.method);
+                let deprecated = request.deprecated;
+                let row = h_flex()
+                    .id(ElementId::from(SharedString::from(format!(
+                        "api-client-request-row-{request_id}"
+                    ))))
+                    .debug_selector(move || format!("api-client-request-row-{request_id}"))
+                    .w_full()
+                    .relative()
+                    .pl(px(24. + depth as f32 * 16.))
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .when(is_selected, |row| {
+                        row.bg(cx.theme().colors().element_selected)
+                    })
+                    .hover(|row| row.bg(cx.theme().colors().element_hover))
+                    .when(is_before_target, |row| {
+                        row.border_t_2()
+                            .border_color(cx.theme().colors().text_accent)
+                    })
+                    .when(is_after_target, |row| {
+                        row.border_b_2()
+                            .border_color(cx.theme().colors().text_accent)
+                    })
+                    .when(is_selected, |row| {
+                        row.child(
+                            div()
+                                .id(ElementId::from(SharedString::from(format!(
+                                    "api-client-request-row-accent-{request_id}"
+                                ))))
+                                .debug_selector(move || {
+                                    format!("api-client-request-row-accent-{request_id}")
+                                })
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(cx.theme().colors().text_accent),
+                        )
+                    })
+                    .child(RequestView::render_method_badge(
+                        method_label.clone().into(),
+                        method_color,
+                        cx,
+                    ))
+                    .child(
+                        Label::new(request.name.clone())
+                            .size(LabelSize::Small)
+                            // Struck through rather than hidden or dimmed:
+                            // the request still sends, and whoever is
+                            // moving off it has to be able to read it.
+                            .map(|label| match deprecated {
+                                true => label.strikethrough().color(Color::Muted),
+                                false => label,
+                            }),
+                    )
+                    .when(deprecated, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("api-client-request-deprecated-{request_id}")
+                                })
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(cx.theme().status().warning_background)
+                                .child(
+                                    Label::new("DEPRECATED")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Warning),
+                                ),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.selected_entity = Some(SelectedEntity::Request(request_id));
+                        this.open_request(request_id, window, cx);
+                    }))
+                    .on_drag(DraggedApiItem::Request(request_id), {
+                        let request_name = request_name.clone();
+                        move |_, _, _, cx| {
+                            Self::drag_preview(
+                                request_name.clone().into(),
+                                IconName::ArrowRight,
+                                cx,
+                            )
+                        }
+                    })
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<DraggedApiItem>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            let relative_y = (event.event.position.y - event.bounds.origin.y)
+                                / event.bounds.size.height;
+                            let new_target = Self::request_drop_zone(relative_y, request_id);
+                            if this.drag_target != Some(new_target) {
+                                this.drag_target = Some(new_target);
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(move |this, item: &DraggedApiItem, _, cx| {
+                        let target = this
+                            .drag_target
+                            .unwrap_or(ApiDropTarget::AfterRequest(request_id));
+                        this.handle_drop(*item, target, cx);
+                    }));
+                let menu = right_click_menu(ElementId::from(SharedString::from(format!(
+                    "api-client-request-menu-{request_id}"
+                ))))
+                .trigger(move |_is_open, _window, _cx| row)
+                .menu(move |window, cx| {
+                    let panel_handle = panel.clone();
+                    panel.update(cx, |panel, cx| {
+                        panel.request_context_menu(panel_handle, request_id, window, cx)
+                    })
+                });
+                menu.into_any_element()
+            }
+        };
+        #[cfg(test)]
+        self.rows_built.set(self.rows_built.get() + 1);
+        Some(div().w_full().child(menu).into_any_element())
+    }
+
+    fn render_tree(&self, rows: Vec<TreeRow>, cx: &mut Context<Self>) -> UniformList {
+        let widest = rows
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, row)| row.width_estimate)
+            .map(|(index, _)| index);
+        uniform_list(
+            "api-client-tree-rows",
+            rows.len(),
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                rows.get(range)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|row| {
+                        this.render_tree_row(row, cx)
+                            .unwrap_or_else(|| Empty.into_any_element())
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .with_width_from_item(widest)
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .track_scroll(&self.tree_scroll_handle)
+        .flex_1()
+        .min_h_0()
+        .w_full()
     }
 }
 
@@ -2677,7 +2747,7 @@ impl Render for ApiClientPanel {
         let variable_query = self.variable_search_query(&query).map(str::to_string);
         let filter_active = !query.trim().is_empty() || !self.active_method_filters.is_empty();
 
-        let (tree_elements, variable_results, no_filter_matches) = if let Some(variable_query) =
+        let (tree_rows, variable_results, no_filter_matches) = if let Some(variable_query) =
             variable_query.as_deref()
         {
             let results = search_variables(store, &variable_query.to_lowercase());
@@ -2692,11 +2762,12 @@ impl Render for ApiClientPanel {
             );
             let filtered_nodes = filter_tree(nodes, &query_lowercase, &self.active_method_filters);
             let no_matches = filter_active && !is_empty && tree_has_no_requests(&filtered_nodes);
-            (
-                self.render_tree_nodes(filtered_nodes, 0, cx),
-                None,
-                no_matches,
-            )
+            let rows = flatten_rows(
+                &filtered_nodes,
+                &self.expanded_collections,
+                &self.expanded_folders,
+            );
+            (rows, None, no_matches)
         };
         let environment_switcher = self.render_environment_switcher(cx);
 
@@ -2800,12 +2871,10 @@ impl Render for ApiClientPanel {
                     }),
             )
             .child(
-                div()
+                v_flex()
                     .id("api-client-tree")
                     .flex_1()
                     .min_h_0()
-                    .overflow_scroll()
-                    .track_scroll(&self.tree_scroll_handle)
                     .when(is_empty, |tree| {
                         tree.child(
                             v_flex()
@@ -2841,10 +2910,16 @@ impl Render for ApiClientPanel {
                                 ),
                         )
                     })
-                    .children(tree_elements)
+                    .when(!tree_rows.is_empty(), |tree| {
+                        tree.child(self.render_tree(tree_rows, cx))
+                    })
                     .children(variable_results.map(|results| {
                         v_flex()
                             .id("api-client-variable-results")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_scroll()
+                            .track_scroll(&self.tree_scroll_handle.0.borrow().base_handle)
                             .debug_selector(|| "api-client-variable-results".to_string())
                             .p_1()
                             .gap_0p5()
@@ -3280,10 +3355,10 @@ mod tests {
         request.url = "{{baseUrl}}/v1/icons/{{platform}}".to_string();
 
         let nodes = vec![TreeNode::Collection {
-            collection,
+            collection: &collection,
             children: vec![TreeNode::Folder {
-                folder,
-                children: vec![TreeNode::Request(request)],
+                folder: &folder,
+                children: vec![TreeNode::Request(&request)],
             }],
         }];
 
@@ -3312,8 +3387,8 @@ mod tests {
         delete.method = api_client::HttpMethod::Delete;
 
         let nodes = vec![TreeNode::Collection {
-            collection,
-            children: vec![TreeNode::Request(get), TreeNode::Request(delete)],
+            collection: &collection,
+            children: vec![TreeNode::Request(&get), TreeNode::Request(&delete)],
         }];
         let mut chips = HashSet::default();
         chips.insert("DELETE".to_string());
@@ -3685,6 +3760,68 @@ mod tests {
                 "the choice is the store's, so it is remembered for the next session"
             );
         });
+    }
+
+    /// A tree far taller than the panel builds the rows in sight and no others,
+    /// and the wheel reaches both of its ends.
+    #[gpui::test]
+    async fn only_the_rows_in_sight_are_built(cx: &mut TestAppContext) {
+        const REQUESTS: usize = 400;
+        let (workspace, panel, mut cx) = build_panel(cx).await;
+        let store = panel.read_with(&cx, |panel, _| panel.store.clone());
+        let (first, last) = store.update(&mut cx, |store, cx| {
+            let collection_id = store.create_collection("Sample API".into(), cx);
+            let ids: Vec<RequestId> = (0..REQUESTS)
+                .map(|index| {
+                    store.create_request(collection_id, format!("Request {index}"), None, cx)
+                })
+                .collect();
+            (ids[0], ids[REQUESTS - 1])
+        });
+        let collection_id = store.read_with(&cx, |store, _| store.collections[0].id);
+        panel.update(&mut cx, |panel, cx| {
+            panel.expanded_collections.insert(collection_id);
+            cx.notify();
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.toggle_panel_focus::<ApiClientPanel>(window, cx);
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(600.)));
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, _| panel.rows_built.set(0));
+        draw(&mut cx);
+        let built = panel.read_with(&cx, |panel, _| panel.rows_built.get());
+        assert!(built > 0, "the tree must be on screen");
+        assert!(
+            built < REQUESTS / 4,
+            "a frame built {built} rows of {REQUESTS}"
+        );
+
+        let selector =
+            |id: RequestId| -> &'static str { format!("api-client-request-row-{id}").leak() };
+        let pointer = debug_center(&mut cx, selector(first));
+        assert!(cx.debug_bounds(selector(last)).is_none());
+
+        wheel(&mut cx, pointer, -100_000.);
+        let panel_bottom = px(600.);
+        let last_bounds = cx
+            .debug_bounds(selector(last))
+            .expect("the wheel must reach the last row");
+        assert!(last_bounds.bottom() <= panel_bottom);
+        assert!(cx.debug_bounds(selector(first)).is_none());
+
+        wheel(&mut cx, pointer, 100_000.);
+        assert_eq!(debug_center(&mut cx, selector(first)), pointer);
+    }
+
+    fn wheel(cx: &mut VisualTestContext, position: Point<Pixels>, delta: f32) {
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+            ..Default::default()
+        });
+        draw(cx);
     }
 
     /// The names a reader sees, top to bottom, however deep the tree goes.

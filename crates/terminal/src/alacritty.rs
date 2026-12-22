@@ -36,10 +36,10 @@ use vte::ansi::{Handler, Processor, Rgb, StdSyncHandler};
 use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
 
 use crate::{
-    Cell, Color, Content, Cursor, CursorShape, GridLinesChange, HoveredWord, Hyperlink,
-    HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll, Search,
-    Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent, TerminalBounds,
-    ViMotion,
+    Cell, Color, Content, ContentFromRow, Cursor, CursorShape, GridLinesChange, HoveredWord,
+    Hyperlink, HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll,
+    Search, Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent,
+    TerminalBounds, ViMotion,
     pty_info::ProcessIdGetter,
     terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape},
 };
@@ -999,6 +999,40 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     let start = AlacPoint::new(term.topmost_line(), Column(0));
     let end = AlacPoint::new(term.bottommost_line(), term.last_column());
     term.bounds_to_string(start, end)
+}
+
+/// The text from `row` down, where rows are counted from the oldest one kept.
+pub(super) fn content_text_from_row(term: &Term<ZedListener>, row: usize) -> ContentFromRow {
+    let grid = term.grid();
+    let topmost = term.topmost_line().0;
+    let bottommost = term.bottommost_line().0;
+    let screen_start = find_logical_line_start(grid, 0, topmost);
+    let start = find_logical_line_start(
+        grid,
+        topmost.saturating_add(row as i32).min(bottommost),
+        topmost,
+    );
+    let text_between = |first: i32, last: i32| {
+        term.bounds_to_string(
+            AlacPoint::new(Line(first), Column(0)),
+            AlacPoint::new(Line(last), term.last_column()),
+        )
+    };
+    let (text, screen_offset, resume) = if start < screen_start {
+        let mut text = text_between(start, screen_start - 1);
+        text.push('\n');
+        let screen_offset = text.len();
+        text.push_str(&text_between(screen_start, bottommost));
+        (text, screen_offset, screen_start)
+    } else {
+        (text_between(start, bottommost), 0, start)
+    };
+    ContentFromRow {
+        text,
+        first_row: (start - topmost) as usize,
+        screen_row: (resume - topmost) as usize,
+        screen_offset,
+    }
 }
 
 pub(super) fn total_lines(term: &Term<ZedListener>) -> usize {

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 /// How much of a machine a run is using, as far as this platform will say.
@@ -510,8 +511,9 @@ impl Watcher {
         self.last = None;
     }
 
-    /// How long to wait before reading again. Once a second is what a reader can
-    /// follow; more often only spends processor time watching processor time.
+    /// How long to wait before reading again while somebody watches the numbers.
+    /// Once a second is what a reader can follow; more often only spends
+    /// processor time watching processor time.
     pub const HOW_OFTEN: Duration = Duration::from_secs(1);
 }
 
@@ -562,18 +564,61 @@ pub fn everything_running() -> Option<Vec<Sample>> {
         if !name.chars().all(|character| character.is_ascii_digit()) {
             continue;
         }
-        let stat = fs::read_to_string(entry.path().join("stat"));
-        let statm = fs::read_to_string(entry.path().join("statm"));
-        if let (Ok(stat), Ok(statm)) = (stat, statm)
-            && let Some(sample) = sample_of(&stat, &statm)
-        {
-            samples.push(sample);
-        }
+        samples.extend(sample_in(&entry.path()));
     }
     match samples.is_empty() {
         true => None,
         false => Some(samples),
     }
+}
+
+/// The process whose directory in `/proc` this is, while it is still there.
+fn sample_in(directory: &Path) -> Option<Sample> {
+    let stat = fs::read_to_string(directory.join("stat")).ok()?;
+    let statm = fs::read_to_string(directory.join("statm")).ok()?;
+    sample_of(&stat, &statm)
+}
+
+/// Whether this kernel lists the children of a thread. It is a build option,
+/// and without it the only way to find a tree is to read every process.
+static CHILDREN_ARE_LISTED: LazyLock<bool> =
+    LazyLock::new(|| Path::new("/proc/thread-self/children").exists());
+
+/// The processes in the trees under `roots`, with their threads.
+///
+/// The trees are walked down from their roots, so the cost is that of the runs
+/// and not of everything else on the machine. Where the kernel does not list
+/// children, every process comes back, and only those in the trees have their
+/// threads read. Nothing at all comes back when the machine did not answer.
+pub fn running_under(roots: &[u32]) -> Option<Vec<Sample>> {
+    if !*CHILDREN_ARE_LISTED {
+        let mut everything = everything_running()?;
+        read_threads_under(&mut everything, roots);
+        return Some(everything);
+    }
+    let mut samples = Vec::new();
+    let mut taken = HashSet::new();
+    let mut to_visit = roots.to_vec();
+    while let Some(pid) = to_visit.pop() {
+        if !taken.insert(pid) {
+            continue;
+        }
+        let Some(mut sample) = sample_in(Path::new(&format!("/proc/{pid}"))) else {
+            continue;
+        };
+        sample.thread_samples = threads_of(pid);
+        for thread in &sample.thread_samples {
+            let children = fs::read_to_string(format!("/proc/{pid}/task/{}/children", thread.tid));
+            to_visit.extend(
+                children
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .filter_map(|child| child.parse::<u32>().ok()),
+            );
+        }
+        samples.push(sample);
+    }
+    Some(samples)
 }
 
 /// Reads the threads of the processes in the trees under `roots`, and of no
@@ -1509,6 +1554,57 @@ mod tests {
             everything.len() > in_the_tree.len(),
             "the machine holds processes besides this one's tree"
         );
+    }
+
+    /// Walking down from the root finds what a look at the whole machine finds
+    /// in the same tree, grandchildren and threads included, and reads nothing
+    /// that is not in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tree_is_read_without_reading_the_rest_of_the_machine() {
+        let mut starter = smol::process::Command::new("sh")
+            .args(["-c", "sh -c 'sleep 60 & wait' & wait"])
+            .spawn()
+            .expect("sh starts");
+        let root = starter.id();
+        let pids = |samples: &[Sample]| {
+            let mut pids: Vec<u32> = samples.iter().map(|sample| sample.pid).collect();
+            pids.sort_unstable();
+            pids
+        };
+        let mut expected = Vec::new();
+        for _ in 0..200 {
+            let everything = everything_running().expect("the machine answers");
+            expected = pids(&tree_of(root, &everything));
+            if expected.len() == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let read = running_under(&[root]).expect("the machine answers");
+        signal(&processes_under(root), libc::SIGKILL);
+        smol::block_on(starter.status()).expect("the shell is reaped");
+
+        assert_eq!(expected.len(), 3, "a shell, its shell and the sleep");
+        assert_eq!(pids(&tree_of(root, &read)), expected);
+        assert!(
+            read.iter()
+                .filter(|sample| expected.contains(&sample.pid))
+                .all(|sample| !sample.thread_samples.is_empty()),
+            "each process carries its threads"
+        );
+        if *CHILDREN_ARE_LISTED {
+            assert_eq!(pids(&read), expected, "nothing beside the tree is read");
+        }
+    }
+
+    #[test]
+    fn a_run_that_has_ended_is_not_a_machine_that_did_not_answer() {
+        if everything_running().is_none() {
+            return;
+        }
+        let read = running_under(&[u32::MAX]).expect("the machine answers");
+        assert!(tree_of(u32::MAX, &read).is_empty());
     }
 
     #[test]

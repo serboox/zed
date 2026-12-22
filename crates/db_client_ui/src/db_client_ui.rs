@@ -30,6 +30,7 @@ mod sql_validator;
 mod statement_chooser;
 mod store;
 mod table_copy;
+mod tracked;
 mod widgets;
 
 pub use panel::{

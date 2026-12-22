@@ -16,9 +16,8 @@ use crate::{Fix, Reported};
 /// The fixes the last run found, kept so that a reader whose cursor is on a
 /// finding can be offered the one the analyzer already computed for it.
 ///
-/// Replaced whole each time rather than merged: one run covers the whole
-/// module, so a file the new report says nothing about has no fixes, and
-/// keeping the old ones would offer a fix for a finding that is gone.
+/// Replaced file by file: a run may cover only some packages, and the fixes of
+/// the others go with diagnostics that are still on screen.
 #[derive(Default)]
 pub struct Fixes {
     by_file: HashMap<PathBuf, Vec<Anchored>>,
@@ -36,16 +35,24 @@ struct Anchored {
 
 impl Fixes {
     pub fn remember(&mut self, reported: &[Reported]) {
-        let mut by_file: HashMap<PathBuf, Vec<Anchored>> = HashMap::new();
+        self.forget(reported.iter().map(|one| &one.path));
         for one in reported {
             for fix in &one.fixes {
-                by_file.entry(one.path.clone()).or_default().push(Anchored {
-                    at: one.diagnostic.range,
-                    fix: fix.clone(),
-                });
+                self.by_file
+                    .entry(one.path.clone())
+                    .or_default()
+                    .push(Anchored {
+                        at: one.diagnostic.range,
+                        fix: fix.clone(),
+                    });
             }
         }
-        self.by_file = by_file;
+    }
+
+    pub fn forget<'a>(&mut self, files: impl IntoIterator<Item = &'a PathBuf>) {
+        for file in files {
+            self.by_file.remove(file);
+        }
     }
 }
 

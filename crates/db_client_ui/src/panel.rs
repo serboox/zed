@@ -22,6 +22,7 @@ use crate::native_dump::{
 };
 use crate::result_view::{ResultView, format_query_error};
 use crate::sql_completion_provider::install_on_editor;
+use crate::sql_highlight::install_sql_highlighting;
 use crate::statement_chooser::{
     DatabaseConsoleSettings, OnChoose, StatementChoice, StatementChooser, choices_at_cursor,
 };
@@ -37,17 +38,15 @@ use db_client::{
     ProcedureKind, QueryLanguage, QueryResult, RowSelection, TableName,
     schema::{ColumnInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo, SequenceInfo, TriggerInfo},
 };
-use editor::{
-    Editor, EditorEvent, GotoDefinitionKind, HighlightKey, SemanticsProvider, ToOffset, ToPoint,
-};
+use editor::{Editor, EditorEvent, GotoDefinitionKind, SemanticsProvider, ToOffset, ToPoint};
 use futures::future::Shared;
 use gpui::{
     AnyElement, App, AsyncApp, AsyncWindowContext, ClickEvent, Context, DismissEvent,
-    DragMoveEvent, ElementId, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    InteractiveElement, IntoElement, ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
-    Window, anchored, deferred, div, px, uniform_list,
+    DragMoveEvent, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, PromptLevel, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, anchored, deferred,
+    div, px, uniform_list,
 };
 use language::{Anchor, Buffer, BufferId, BufferRow};
 use multi_buffer::MultiBuffer;
@@ -105,6 +104,7 @@ fn tree_indent(level: usize) -> Pixels {
 /// `render_row` turns a single descriptor into an element on demand, so
 /// `uniform_list` only ever builds the rows in the visible range instead of the
 /// whole (potentially enormous) expanded tree every frame.
+#[cfg_attr(test, derive(Debug))]
 enum DbTreeRow {
     Folder {
         folder: Folder,
@@ -261,6 +261,96 @@ enum DbTreeRow {
         event: EventInfo,
         depth: usize,
     },
+}
+
+/// The rows of the tree, and which of them is the widest.
+struct TreeRows {
+    rows: Vec<DbTreeRow>,
+    widest_index: Option<usize>,
+}
+
+/// Everything the rows are built from. What the reader folded and unfolded is
+/// kept whole and compared: a few short sets, against thousands of rows.
+struct TreeRowsInputs {
+    connections_revision: u64,
+    folders_revision: u64,
+    filter: String,
+    filter_is_regex: bool,
+    collapsed_folders: HashSet<FolderId>,
+    collapsed_connections: HashSet<ConnectionId>,
+    views_expanded: HashSet<(ConnectionId, String)>,
+    procedures_expanded: HashSet<(ConnectionId, String)>,
+    sequences_expanded: HashSet<(ConnectionId, String)>,
+    events_expanded: HashSet<(ConnectionId, String)>,
+    table_indexes_expanded: HashSet<(ConnectionId, String, String)>,
+    table_fks_expanded: HashSet<(ConnectionId, String, String)>,
+    table_triggers_expanded: HashSet<(ConnectionId, String, String)>,
+    server_objects_expanded: HashSet<ConnectionId>,
+    server_users: HashMap<ConnectionId, Vec<(String, String)>>,
+}
+
+impl TreeRowsInputs {
+    fn of(panel: &DatabasePanel, filter: String, store: &DatabaseStore) -> Self {
+        Self {
+            connections_revision: store.connections.revision(),
+            folders_revision: store.folders.revision(),
+            filter,
+            filter_is_regex: panel.table_filter_is_regex,
+            collapsed_folders: panel.collapsed_folders.clone(),
+            collapsed_connections: panel.collapsed_connections.clone(),
+            views_expanded: panel.views_expanded.clone(),
+            procedures_expanded: panel.procedures_expanded.clone(),
+            sequences_expanded: panel.sequences_expanded.clone(),
+            events_expanded: panel.events_expanded.clone(),
+            table_indexes_expanded: panel.table_indexes_expanded.clone(),
+            table_fks_expanded: panel.table_fks_expanded.clone(),
+            table_triggers_expanded: panel.table_triggers_expanded.clone(),
+            server_objects_expanded: panel.server_objects_expanded.clone(),
+            server_users: panel.server_users.clone(),
+        }
+    }
+
+    fn still_hold(&self, panel: &DatabasePanel, filter: &str, store: &DatabaseStore) -> bool {
+        let Self {
+            connections_revision,
+            folders_revision,
+            filter: built_filter,
+            filter_is_regex,
+            collapsed_folders,
+            collapsed_connections,
+            views_expanded,
+            procedures_expanded,
+            sequences_expanded,
+            events_expanded,
+            table_indexes_expanded,
+            table_fks_expanded,
+            table_triggers_expanded,
+            server_objects_expanded,
+            server_users,
+        } = self;
+        *connections_revision == store.connections.revision()
+            && *folders_revision == store.folders.revision()
+            && built_filter == filter
+            && *filter_is_regex == panel.table_filter_is_regex
+            && *collapsed_folders == panel.collapsed_folders
+            && *collapsed_connections == panel.collapsed_connections
+            && *views_expanded == panel.views_expanded
+            && *procedures_expanded == panel.procedures_expanded
+            && *sequences_expanded == panel.sequences_expanded
+            && *events_expanded == panel.events_expanded
+            && *table_indexes_expanded == panel.table_indexes_expanded
+            && *table_fks_expanded == panel.table_fks_expanded
+            && *table_triggers_expanded == panel.table_triggers_expanded
+            && *server_objects_expanded == panel.server_objects_expanded
+            && *server_users == panel.server_users
+    }
+}
+
+#[derive(Default)]
+struct TreeRowsCache {
+    built: RefCell<Option<(TreeRowsInputs, Rc<TreeRows>)>>,
+    #[cfg(test)]
+    builds: std::cell::Cell<usize>,
 }
 
 // Total tree rows the panel actually built (via `render_row`) across all draw
@@ -3123,127 +3213,6 @@ fn connection_dialect(
     connection_driver(store, connection_id, cx).and_then(crate::sql_ast::dialect_for_driver)
 }
 
-/// When true, SQL-dialect consoles are colored by our own resilient
-/// per-statement tokenizer instead of tree-sitter. This is the only in-process
-/// way to keep coloring correct after a malformed region (e.g. a pasted
-/// PHP-interpolated string), which otherwise makes tree-sitter paint the rest
-/// of the buffer as one string. Flip to `false` to fall back to tree-sitter.
-const SQL_CONSOLE_CUSTOM_HIGHLIGHT: bool = true;
-
-const DB_SQL_HIGHLIGHT_KEYS: [HighlightKey; 9] = [
-    HighlightKey::DbSqlKeyword,
-    HighlightKey::DbSqlDataType,
-    HighlightKey::DbSqlFunction,
-    HighlightKey::DbSqlString,
-    HighlightKey::DbSqlNumber,
-    HighlightKey::DbSqlComment,
-    HighlightKey::DbSqlOperator,
-    HighlightKey::DbSqlIdentifier,
-    HighlightKey::DbSqlVariable,
-];
-
-const SQL_HIGHLIGHT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// Above this buffer size the resilient tokenizer is skipped. Re-coloring a
-/// large paste (e.g. a multi-row INSERT) rebuilds thousands of highlight
-/// anchors that the editor then intersects on every render frame, which stalls
-/// typing and scrolling; tree-sitter still provides baseline coloring past this
-/// point.
-const SQL_HIGHLIGHT_MAX_BYTES: usize = 128 * 1024;
-
-/// Re-colors `editor` from our resilient tokenizer on open and, debounced,
-/// after edits. Whole-buffer re-tokenization is a linear scan, but building the
-/// per-token anchors and highlight ranges is not free at large sizes, so edits
-/// coalesce through a timer and buffers past `SQL_HIGHLIGHT_MAX_BYTES` fall back
-/// to tree-sitter.
-fn install_sql_highlighting(editor: Entity<Editor>, driver: DatabaseDriver, cx: &mut App) {
-    if !SQL_CONSOLE_CUSTOM_HIGHLIGHT {
-        return;
-    }
-    apply_sql_highlights(&editor, driver, cx);
-    let pending_highlight: Rc<RefCell<Option<Task<()>>>> = Rc::new(RefCell::new(None));
-    cx.subscribe(&editor, move |editor, event, cx| {
-        if !matches!(event, EditorEvent::BufferEdited) {
-            return;
-        }
-        let task = cx.spawn(async move |cx| {
-            cx.background_executor().timer(SQL_HIGHLIGHT_DEBOUNCE).await;
-            editor.update(cx, |editor, cx| {
-                apply_sql_highlights_inner(editor, driver, cx);
-            });
-        });
-        *pending_highlight.borrow_mut() = Some(task);
-    })
-    .detach();
-}
-
-fn apply_sql_highlights(editor: &Entity<Editor>, driver: DatabaseDriver, cx: &mut App) {
-    editor.update(cx, |editor, cx| {
-        apply_sql_highlights_inner(editor, driver, cx);
-    });
-}
-
-fn apply_sql_highlights_inner(
-    editor: &mut Editor,
-    driver: DatabaseDriver,
-    cx: &mut Context<Editor>,
-) {
-    for key in DB_SQL_HIGHLIGHT_KEYS {
-        editor.clear_highlights(key, cx);
-    }
-    let text = editor.text(cx);
-    if text.len() > SQL_HIGHLIGHT_MAX_BYTES {
-        return;
-    }
-    let tokens = crate::sql_highlight::highlight_tokens(&text, driver);
-    if tokens.is_empty() {
-        return;
-    }
-    let snapshot = editor.buffer().read(cx).snapshot(cx);
-    let syntax = cx.theme().syntax().clone();
-    let default_text = cx.theme().colors().text;
-
-    let mut ranges_by_kind: HashMap<crate::sql_highlight::SqlTokenKind, Vec<_>> =
-        HashMap::default();
-    for token in tokens {
-        let range = snapshot.anchor_before(editor::MultiBufferOffset(token.range.start))
-            ..snapshot.anchor_after(editor::MultiBufferOffset(token.range.end));
-        ranges_by_kind.entry(token.kind).or_default().push(range);
-    }
-    for (kind, ranges) in ranges_by_kind {
-        let (key, style) = sql_highlight_style(kind, &syntax, default_text);
-        editor.highlight_text(key, ranges, style, cx);
-    }
-}
-
-fn sql_highlight_style(
-    kind: crate::sql_highlight::SqlTokenKind,
-    syntax: &theme::SyntaxTheme,
-    default_text: gpui::Hsla,
-) -> (HighlightKey, HighlightStyle) {
-    use crate::sql_highlight::SqlTokenKind;
-    let (key, capture) = match kind {
-        SqlTokenKind::Keyword => (HighlightKey::DbSqlKeyword, Some("keyword")),
-        SqlTokenKind::DataType => (HighlightKey::DbSqlDataType, Some("type")),
-        SqlTokenKind::Function => (HighlightKey::DbSqlFunction, Some("function")),
-        SqlTokenKind::String => (HighlightKey::DbSqlString, Some("string")),
-        SqlTokenKind::Number => (HighlightKey::DbSqlNumber, Some("number")),
-        SqlTokenKind::Comment => (HighlightKey::DbSqlComment, Some("comment")),
-        SqlTokenKind::Operator => (HighlightKey::DbSqlOperator, Some("operator")),
-        SqlTokenKind::Variable => (HighlightKey::DbSqlVariable, Some("variable")),
-        SqlTokenKind::Identifier => (HighlightKey::DbSqlIdentifier, None),
-    };
-    let mut style = capture
-        .and_then(|name| syntax.style_for_name(name))
-        .unwrap_or_default();
-    // Force an explicit color on every token so tree-sitter's string-bleed on
-    // malformed input is masked on every glyph, not just recognized captures.
-    if style.color.is_none() {
-        style.color = Some(default_text);
-    }
-    (key, style)
-}
-
 /// A stable synthetic language-server id for diagnostics produced by the SQL
 /// validator, which has no real language server behind it. Chosen far above
 /// any id a real running language server would be assigned, to avoid ever
@@ -4806,6 +4775,7 @@ pub struct DatabasePanel {
     export: ExportUiState,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     tree_scroll_handle: UniformListScrollHandle,
+    tree_rows: TreeRowsCache,
     // True until the first `DatabaseStoreEvent` after load carries the
     // disk-loaded folders/connections. There's nothing to restore no
     // persisted collapse state was found, so as soon as real ids exist,
@@ -5787,6 +5757,7 @@ impl DatabasePanel {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     initial_collapse_pending,
                     position: dock_position_from_str(restored.dock_position.as_deref()),
                     pending_tree_state_serialization: Task::ready(None),
@@ -9002,6 +8973,30 @@ impl DatabasePanel {
         is_selected
     }
 
+    /// The rows of the tree, built again only when something they show changed:
+    /// a frame asks for them several times over.
+    fn visible_rows(&self, cx: &Context<Self>) -> Rc<TreeRows> {
+        let filter = self.table_filter_editor.read(cx).text(cx);
+        let store = self.store.read(cx);
+        if let Some((inputs, rows)) = self.tree_rows.built.borrow().as_ref()
+            && inputs.still_hold(self, &filter, store)
+        {
+            return rows.clone();
+        }
+        #[cfg(test)]
+        self.tree_rows.builds.set(self.tree_rows.builds.get() + 1);
+        let rows = self.build_visible_rows(cx);
+        let widest_index = rows
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, row)| row_width_metric(row))
+            .map(|(index, _)| index);
+        let rows = Rc::new(TreeRows { rows, widest_index });
+        let inputs = TreeRowsInputs::of(self, filter, store);
+        *self.tree_rows.built.borrow_mut() = Some((inputs, rows.clone()));
+        rows
+    }
+
     /// Walks the currently-expanded tree once and produces one `DbTreeRow` per
     /// visible row, in the exact paint order the old nested renderer used. This
     /// is O(visible rows) data shuffling with no element construction; the
@@ -9148,11 +9143,28 @@ impl DatabasePanel {
                     };
                     let tbl_key = (db_name.clone(), table.name.clone());
                     let table_expanded = conn.expanded_table_set.contains(&tbl_key);
-                    let columns: Vec<ColumnInfo> = conn
+                    let columns: Arc<[ColumnInfo]> = conn
                         .expanded_tables
                         .get(&tbl_key)
                         .cloned()
                         .unwrap_or_default();
+                    let is_view = matches!(table.kind, db_client::TableKind::View);
+
+                    rows.push(DbTreeRow::Table {
+                        id,
+                        driver: conn.config.driver,
+                        database: db_name.clone(),
+                        name: table.name.clone(),
+                        is_view,
+                        highlight_indices,
+                        columns: columns.clone(),
+                        depth: depth + 2,
+                        expanded: table_expanded,
+                    });
+                    if !table_expanded {
+                        continue;
+                    }
+
                     let idx_data = conn
                         .table_indexes
                         .get(&tbl_key)
@@ -9164,27 +9176,9 @@ impl DatabasePanel {
                         .get(&tbl_key)
                         .cloned()
                         .unwrap_or_default();
-                    let is_view = matches!(table.kind, db_client::TableKind::View);
-                    let columns_arc: Arc<[ColumnInfo]> = Arc::from(columns);
-
-                    rows.push(DbTreeRow::Table {
-                        id,
-                        driver: conn.config.driver,
-                        database: db_name.clone(),
-                        name: table.name.clone(),
-                        is_view,
-                        highlight_indices,
-                        columns: columns_arc.clone(),
-                        depth: depth + 2,
-                        expanded: table_expanded,
-                    });
-                    if !table_expanded {
-                        continue;
-                    }
-
                     let fk_columns: HashSet<String> =
                         fk_data.iter().map(|fk| fk.from_column.clone()).collect();
-                    for column in columns_arc.iter() {
+                    for column in columns.iter() {
                         let is_fk = fk_columns.contains(&column.name);
                         rows.push(DbTreeRow::Column {
                             id,
@@ -10101,7 +10095,7 @@ impl DatabasePanel {
                 let db_for_table = database.clone();
                 let table_name = name.clone();
                 let highlight_indices = highlight_indices.clone();
-                let table_columns: Option<Vec<ColumnInfo>> = Some(columns.to_vec());
+                let table_columns = columns.clone();
                 let entity = cx.entity();
                 let selected_node = self.selected_tree_node.clone();
                 let tbl_actions_group: SharedString =
@@ -10339,7 +10333,7 @@ impl DatabasePanel {
                                 .on_click(cx.listener({
                                     let db = db_for_table.clone();
                                     let tbl = table_name.clone();
-                                    let cols = table_columns.clone().unwrap_or_default();
+                                    let cols = table_columns.clone();
                                     let workspace = self.workspace.clone();
                                     move |this, _, window, cx| {
                                         let insert = Self::generate_insert_template(
@@ -10375,7 +10369,7 @@ impl DatabasePanel {
                     let db = db_for_table.clone();
                     let tbl = table_name.clone();
                     let workspace = self.workspace.clone();
-                    let cols = table_columns.clone().unwrap_or_default();
+                    let cols = table_columns.clone();
                     move |window: &mut Window, cx: &mut App| {
                         ContextMenu::build(window, cx, {
                             let entity = entity.clone();
@@ -11851,22 +11845,18 @@ impl DatabasePanel {
     fn render_tree_background(&self, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
         let is_top_level_target = self.drag_target == Some(DropTarget::TopLevel);
-        let rows = self.build_visible_rows(cx);
-        let row_count = rows.len();
-        let widest_index = rows
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, row)| row_width_metric(row))
-            .map(|(index, _)| index);
+        let tree = self.visible_rows(cx);
+        let row_count = tree.rows.len();
+        let widest_index = tree.widest_index;
         let show_empty_state = row_count == 0;
 
         let rows_list = uniform_list(
             "db-tree-rows",
             row_count,
             cx.processor(|this, range: Range<usize>, _window, cx| {
-                let rows = this.build_visible_rows(cx);
+                let tree = this.visible_rows(cx);
                 range
-                    .filter_map(|index| rows.get(index).map(|row| this.render_row(row, cx)))
+                    .filter_map(|index| tree.rows.get(index).map(|row| this.render_row(row, cx)))
                     .collect::<Vec<_>>()
             }),
         )
@@ -12347,6 +12337,8 @@ mod keybinding_precedence_tests {
 mod tests {
     use super::*;
     use crate::connection_view::ConnectionView;
+    use crate::sql_highlight::{SQL_HIGHLIGHT_DEBOUNCE, SQL_HIGHLIGHT_MAX_BYTES};
+    use editor::HighlightKey;
     use fs::FakeFs;
     use gpui::{TestAppContext, VisualTestContext, actions};
     use project::Project;
@@ -14362,6 +14354,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -14549,6 +14542,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -14792,6 +14786,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -14989,6 +14984,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15226,6 +15222,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15413,6 +15410,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15551,6 +15549,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15663,6 +15662,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15786,6 +15786,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15952,6 +15953,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -16135,6 +16137,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16219,6 +16222,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16481,6 +16485,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16566,6 +16571,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16676,6 +16682,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16917,6 +16924,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -17041,6 +17049,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -17159,6 +17168,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -17262,6 +17272,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -18884,6 +18895,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -18976,6 +18988,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -19124,6 +19137,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -19230,6 +19244,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -19576,7 +19591,8 @@ mod tests {
                             column_key: Some("PRI".to_string()),
                             default_value: None,
                             extra: String::new(),
-                        }],
+                        }]
+                        .into(),
                     );
                 }
             });
@@ -19595,6 +19611,213 @@ mod tests {
             let _ = window.draw(cx);
         });
         cx.run_until_parked();
+    }
+
+    fn draw_tree(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Checks what the tree shows against rows built on the spot, and returns
+    /// how many times the tree has built its own so far.
+    #[track_caller]
+    fn assert_tree_rows_are_current(
+        panel: &Entity<DatabasePanel>,
+        after: &str,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        panel.update(cx, |panel, cx| {
+            let shown = panel.visible_rows(cx);
+            let fresh = panel.build_visible_rows(cx);
+            assert_eq!(
+                format!("{:#?}", shown.rows),
+                format!("{fresh:#?}"),
+                "the tree after {after}"
+            );
+            panel.tree_rows.builds.get()
+        })
+    }
+
+    #[gpui::test]
+    async fn the_tree_builds_its_rows_again_only_when_they_change(cx: &mut TestAppContext) {
+        let config = db_client::ConnectionConfig {
+            label: "tree-cache".to_string(),
+            auto_connect: false,
+            ..Default::default()
+        };
+        let id = config.id;
+        let (panel, mut cx) = load_connected_panel(cx, config).await;
+        let workspace = panel
+            .read_with(&cx, |panel, _| panel.workspace.upgrade())
+            .expect("workspace handle must be live");
+        seed_expanded_tree(&panel, id, &mut cx);
+        focus_and_draw(&workspace, &mut cx);
+
+        let mut builds = assert_tree_rows_are_current(&panel, "the first draw", &mut cx);
+        assert!(builds > 0, "the tree was not drawn");
+        for _ in 0..5 {
+            draw_tree(&mut cx);
+        }
+        assert_eq!(
+            assert_tree_rows_are_current(&panel, "five more draws", &mut cx),
+            builds,
+            "a draw that changes nothing must not build the rows again"
+        );
+
+        fn connection(store: &mut DatabaseStore) -> &mut ActiveConnection {
+            store.connections.first_mut().expect("a connection")
+        }
+        type Change = fn(&mut DatabasePanel, ConnectionId, &mut Context<DatabasePanel>);
+        let changes: [(&str, Change); 10] = [
+            ("folding the connection", |panel, id, _| {
+                panel.collapsed_connections.insert(id);
+            }),
+            ("unfolding the connection", |panel, id, _| {
+                panel.collapsed_connections.remove(&id);
+            }),
+            ("folding a table", |panel, id, cx| {
+                panel.store.update(cx, |store, cx| {
+                    store
+                        .toggle_table_expanded(id, "shop".into(), "orders".into(), cx)
+                        .detach();
+                });
+            }),
+            ("unfolding the table", |panel, id, cx| {
+                panel.store.update(cx, |store, cx| {
+                    store
+                        .toggle_table_expanded(id, "shop".into(), "orders".into(), cx)
+                        .detach();
+                });
+            }),
+            ("columns arriving", |panel, _, cx| {
+                panel.store.update(cx, |store, _| {
+                    connection(store)
+                        .expanded_tables
+                        .insert(("shop".to_string(), "orders".to_string()), Arc::default());
+                });
+            }),
+            ("a view arriving", |panel, _, cx| {
+                panel.store.update(cx, |store, _| {
+                    connection(store)
+                        .db_views
+                        .insert("shop".to_string(), vec!["totals".to_string()]);
+                });
+            }),
+            ("unfolding the views", |panel, id, _| {
+                panel.views_expanded.insert((id, "shop".to_string()));
+            }),
+            ("unfolding the server objects", |panel, id, _| {
+                panel.server_objects_expanded.insert(id);
+            }),
+            ("users arriving", |panel, id, _| {
+                panel
+                    .server_users
+                    .insert(id, vec![("root".to_string(), "localhost".to_string())]);
+            }),
+            ("the connection failing", |panel, _, cx| {
+                panel.store.update(cx, |store, _| {
+                    connection(store).status = ConnectionStatus::Error("gone".to_string());
+                });
+            }),
+        ];
+        for (after, change) in changes {
+            panel.update(&mut cx, |panel, cx| change(panel, id, cx));
+            let builds_after = assert_tree_rows_are_current(&panel, after, &mut cx);
+            assert!(builds_after > builds, "{after} must build the rows again");
+            draw_tree(&mut cx);
+            builds = assert_tree_rows_are_current(&panel, after, &mut cx);
+        }
+
+        for (filter, is_regex) in [
+            ("zzz", false),
+            ("ord", false),
+            ("^ord", false),
+            ("^ord", true),
+        ] {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.table_filter_is_regex = is_regex;
+                panel
+                    .table_filter_editor
+                    .update(cx, |editor, cx| editor.set_text(filter, window, cx));
+            });
+            let builds_after = assert_tree_rows_are_current(&panel, filter, &mut cx);
+            assert!(builds_after > builds, "filter {filter:?} must build again");
+            builds = builds_after;
+        }
+    }
+
+    // A measurement, not a guard. It names nothing but what the panel had
+    // before its rows were kept, so the same function pasted into an older tree
+    // gives the other half of a comparison:
+    //
+    //   cargo test --release -p db_client_ui --lib frame_time_of_a_large_tree \
+    //     -- --ignored --nocapture
+    #[gpui::test]
+    #[ignore]
+    async fn frame_time_of_a_large_tree(cx: &mut TestAppContext) {
+        const TABLES: usize = 100;
+        const COLUMNS: usize = 35;
+        const FRAMES: u32 = 20;
+        let config = db_client::ConnectionConfig {
+            label: "tree-perf".to_string(),
+            auto_connect: false,
+            ..Default::default()
+        };
+        let id = config.id;
+        let (panel, mut cx) = load_connected_panel(cx, config).await;
+        let workspace = panel
+            .read_with(&cx, |panel, _| panel.workspace.upgrade())
+            .expect("workspace handle must be live");
+        seed_expanded_tree(&panel, id, &mut cx);
+        focus_and_draw(&workspace, &mut cx);
+
+        for unfolded in [false, true] {
+            panel.update(&mut cx, |panel, cx| {
+                panel.store.update(cx, |store, cx| {
+                    let conn = store.connections.first_mut().expect("a connection");
+                    let mut tables = Vec::new();
+                    for table in 0..TABLES {
+                        let name = format!("table_{table}");
+                        let key = ("shop".to_string(), name.clone());
+                        let columns: Vec<_> = (0..COLUMNS)
+                            .map(|column| db_client::schema::ColumnInfo {
+                                name: format!("column_{column}"),
+                                data_type: "varchar(255)".to_string(),
+                                is_nullable: true,
+                                column_key: None,
+                                default_value: None,
+                                extra: String::new(),
+                            })
+                            .collect();
+                        conn.expanded_tables.insert(key.clone(), columns.into());
+                        if unfolded {
+                            conn.expanded_table_set.insert(key);
+                        }
+                        tables.push(db_client::TableInfo {
+                            name,
+                            kind: db_client::TableKind::Table,
+                        });
+                    }
+                    conn.expanded_databases.insert("shop".to_string(), tables);
+                    cx.notify();
+                });
+            });
+            draw_tree(&mut cx);
+            let start = Instant::now();
+            for _ in 0..FRAMES {
+                draw_tree(&mut cx);
+            }
+            let took = start.elapsed() / FRAMES;
+            eprintln!(
+                "TREE COST: a frame, {} columns, tables {}: {:.3} ms",
+                TABLES * COLUMNS,
+                if unfolded { "unfolded" } else { "folded" },
+                took.as_secs_f64() * 1000.0
+            );
+        }
     }
 
     // Real clicks through the event pipeline must keep exactly one tree row
@@ -21312,6 +21535,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -21657,6 +21881,7 @@ mod tests {
                         export: ExportUiState::default(),
                         context_menu: None,
                         tree_scroll_handle: UniformListScrollHandle::new(),
+                        tree_rows: TreeRowsCache::default(),
                         _subscriptions: vec![sub],
                     }
                 });

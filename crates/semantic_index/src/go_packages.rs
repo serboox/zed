@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use crate::walk;
@@ -39,12 +39,17 @@ impl GoModules {
     /// One walk of the project, so it belongs in a background pass and not on
     /// the path of a keystroke.
     pub fn read(root: &Path) -> Self {
+        Self::among(root, &walk::files_under(root))
+    }
+
+    /// The same out of the files of a walk somebody else has made.
+    pub fn among(root: &Path, files: &[PathBuf]) -> Self {
         let mut modules = Vec::new();
-        for found in walk::files_under(root) {
+        for found in files {
             if found.file_name().is_none_or(|name| name != "go.mod") {
                 continue;
             }
-            let Some(directory) = directory_of(root, &found) else {
+            let Some(directory) = directory_of(root, found) else {
                 continue;
             };
             // The `go` tool builds neither, so a module declared in either is
@@ -56,7 +61,7 @@ impl GoModules {
             {
                 continue;
             }
-            let Ok(contents) = std::fs::read_to_string(&found) else {
+            let Ok(contents) = std::fs::read_to_string(found) else {
                 continue;
             };
             modules.extend(modules_declared_by(&contents, &directory));

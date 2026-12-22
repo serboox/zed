@@ -13,6 +13,7 @@ pub mod lsp_command;
 pub mod lsp_store;
 pub mod manifest_tree;
 pub mod prettier_store;
+pub mod project_checks;
 pub mod project_search;
 pub mod project_settings;
 mod registry_archive;

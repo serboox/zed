@@ -1360,7 +1360,13 @@ impl Element for TerminalElement {
                 let display_offset = *display_offset;
                 let log_colors = (TerminalSettings::get_global(cx).colorize_logs
                     && !mode.contains(Modes::ALT_SCREEN))
-                .then(|| LogColors::paint(&log_colors::rows_of(cells, *columns), *columns));
+                .then(|| {
+                    LogColors::paint(
+                        &log_colors::rows_of(cells, *columns),
+                        *columns,
+                        self.terminal_view.read(cx).painted_log_lines(),
+                    )
+                });
 
                 // searches, highlights to a single range representations
                 let mut relative_highlighted_ranges = Vec::new();

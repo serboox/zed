@@ -488,7 +488,7 @@ struct HeadersReached {
     is_too_much: bool,
     /// The names already looked for among all of `files`.
     asked: HashSet<String>,
-    readable: HashMap<&'static str, Readable>,
+    readable: HashMap<&'static str, &'static Readable>,
 }
 
 /// The file or the package a name is written in, on the way from package to
@@ -993,7 +993,7 @@ impl Dependencies {
         key: &str,
         store: &Symbols,
         files: &[SourceFile],
-        readable: &mut HashMap<&'static str, Readable>,
+        readable: &mut HashMap<&'static str, &'static Readable>,
     ) -> Result<bool> {
         let not_read_yet = || -> Result<Vec<SourceFile>> {
             let mut found = Vec::new();
@@ -1559,7 +1559,7 @@ fn read_all(
     root: &Path,
     of_a_package_in: &'static str,
     files: &[SourceFile],
-    readable: &mut HashMap<&'static str, Readable>,
+    readable: &mut HashMap<&'static str, &'static Readable>,
 ) -> Result<Vec<ReadFile>> {
     let mut to_read = Vec::with_capacity(files.len());
     for file in files {

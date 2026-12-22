@@ -1,5 +1,9 @@
+use crate::ResultExt as _;
 use anyhow::{Context as _, Result};
+use futures::AsyncReadExt as _;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 /// A wrapper around `smol::process::Child` that attempts to clean up subprocess
 /// trees: on Unix by using process groups, and on Windows by using job objects.
@@ -146,6 +150,136 @@ impl Child {
     }
 }
 
+/// How long an ended group has to clean up after itself -- `go` removes its
+/// work directory on an interrupt -- before it is killed outright.
+const TIME_TO_CLEAN_UP: Duration = Duration::from_secs(2);
+
+/// Ends the process group run by [`output_of_group`] at once, from any thread.
+///
+/// Dropping that future ends the group too, but a dropped task is only cleaned
+/// up when its executor next runs, which on quit may be never.
+#[derive(Clone, Default)]
+pub struct GroupStop(Arc<Mutex<GroupState>>);
+
+#[derive(Default)]
+struct GroupState {
+    stopped: bool,
+    group: Option<u32>,
+}
+
+impl GroupStop {
+    /// Interrupts the running group, and refuses to start another one.
+    pub fn stop(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopped = true;
+        // On Windows the job object ends the group, both when the future is
+        // dropped and when this process exits.
+        #[cfg(unix)]
+        if let Some(group) = state.group {
+            signal_group(group, libc::SIGINT);
+        }
+    }
+
+    fn spawn(&self, command: std::process::Command) -> Result<Child> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        anyhow::ensure!(!state.stopped, "stopped before it started");
+        let child = Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())?;
+        state.group = Some(child.id());
+        Ok(child)
+    }
+
+    fn forget_group(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).group = None;
+    }
+}
+
+#[cfg(unix)]
+fn signal_group(group: u32, signal: libc::c_int) {
+    // SAFETY: a plain system call. A group that is already gone is `ESRCH`,
+    // which is the outcome wanted.
+    unsafe {
+        libc::killpg(group as libc::pid_t, signal);
+    }
+}
+
+/// Runs `command` in a process group of its own and collects its output.
+///
+/// Dropping the future ends the whole group: killing only `cargo` would leave
+/// the `rustc`s it started running. `held` is dropped once the process is gone,
+/// so a lock passed here is not released to a second run while the first one is
+/// still ending.
+pub async fn output_of_group<Held: Send + 'static>(
+    command: std::process::Command,
+    stop: &GroupStop,
+    held: Held,
+) -> Result<std::process::Output> {
+    let child = stop.spawn(command)?;
+    let mut group = RunningGroup {
+        child: Some(child),
+        held: Some(held),
+        stop: stop.clone(),
+    };
+    let child = group.child.as_mut().context("the process has no handle")?;
+    let mut stdout_pipe = child.stdout.take().context("the process has no stdout")?;
+    let mut stderr_pipe = child.stderr.take().context("the process has no stderr")?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    futures::try_join!(
+        stdout_pipe.read_to_end(&mut stdout),
+        stderr_pipe.read_to_end(&mut stderr)
+    )
+    .context("reading the output of a process")?;
+    let status = child.status().await?;
+    stop.forget_group();
+    group.child = None;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+struct RunningGroup<Held: Send + 'static> {
+    child: Option<Child>,
+    held: Option<Held>,
+    stop: GroupStop,
+}
+
+impl<Held: Send + 'static> Drop for RunningGroup<Held> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        self.stop.forget_group();
+        let held = self.held.take();
+        #[cfg(unix)]
+        signal_group(child.id(), libc::SIGINT);
+        #[cfg(windows)]
+        child.kill().log_err();
+        smol::spawn(async move {
+            let exited = async {
+                child.status().await.log_err();
+                true
+            };
+            let out_of_time = async {
+                // A real process takes real time, so no test clock applies.
+                #[allow(clippy::disallowed_methods)]
+                smol::Timer::after(TIME_TO_CLEAN_UP).await;
+                false
+            };
+            let has_exited = futures_lite::future::or(exited, out_of_time).await;
+            // Also after a clean exit: a member of the group may have ignored
+            // the interrupt and outlived its leader.
+            child.kill().log_err();
+            if !has_exited {
+                child.status().await.log_err();
+            }
+            drop(held);
+        })
+        .detach();
+    }
+}
+
 #[cfg(windows)]
 mod windows_job {
     use crate::ResultExt as _;
@@ -231,6 +365,116 @@ mod windows_job {
                 CloseHandle(self.0).log_err();
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod group_tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Instant;
+
+    /// A shell that starts a `sleep` of its own, the way `cargo` starts
+    /// `rustc`, and writes down the pid of that `sleep`.
+    fn a_tree_that_sleeps(pid_file: &Path) -> std::process::Command {
+        a_shell_running(
+            r#"sh -c 'echo $$ > "$1"; exec sleep 30' sh "$1"; true"#,
+            pid_file,
+        )
+    }
+
+    /// The same, with a `sleep` that ignores the interrupt: a shell starts its
+    /// background jobs that way.
+    fn a_tree_that_ignores_the_interrupt(pid_file: &Path) -> std::process::Command {
+        a_shell_running(r#"sleep 30 & echo $! > "$1"; wait"#, pid_file)
+    }
+
+    fn a_shell_running(script: &str, pid_file: &Path) -> std::process::Command {
+        let mut command = crate::command::new_std_command("/bin/sh");
+        command.arg("-c").arg(script).arg("sh").arg(pid_file);
+        command
+    }
+
+    fn is_alive(pid: i32) -> bool {
+        // An orphan nobody has reaped yet still answers a signal, and is dead.
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        {
+            return false;
+        }
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn pid_in(pid_file: &Path) -> Option<i32> {
+        std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()
+    }
+
+    #[test]
+    fn dropping_the_output_ends_what_the_process_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("pid");
+        let stop = GroupStop::default();
+        let turn = Arc::new(());
+        let running = smol::spawn({
+            let command = a_tree_that_ignores_the_interrupt(&pid_file);
+            let turn = turn.clone();
+            async move { output_of_group(command, &stop, turn).await }
+        });
+        wait_until("the grandchild runs", || pid_in(&pid_file).is_some());
+        let grandchild = pid_in(&pid_file).unwrap();
+        assert!(is_alive(grandchild));
+        assert_eq!(Arc::strong_count(&turn), 2, "held while the process runs");
+
+        drop(running);
+
+        wait_until("the grandchild is gone", || !is_alive(grandchild));
+        wait_until("the turn is given back", || Arc::strong_count(&turn) == 1);
+    }
+
+    #[test]
+    fn stopping_ends_the_group_before_the_future_is_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("pid");
+        let stop = GroupStop::default();
+        let running = smol::spawn({
+            let command = a_tree_that_sleeps(&pid_file);
+            let stop = stop.clone();
+            async move { output_of_group(command, &stop, ()).await }
+        });
+        wait_until("the grandchild runs", || pid_in(&pid_file).is_some());
+        let grandchild = pid_in(&pid_file).unwrap();
+
+        stop.stop();
+
+        wait_until("the grandchild is gone", || !is_alive(grandchild));
+        let output = smol::block_on(running).unwrap();
+        assert!(!output.status.success());
+        let another = crate::command::new_std_command("true");
+        assert!(
+            smol::block_on(output_of_group(another, &stop, ())).is_err(),
+            "a stopped run must not start its next process"
+        );
+    }
+
+    #[test]
+    fn a_process_that_ends_by_itself_reports_all_it_wrote() {
+        let mut command = crate::command::new_std_command("/bin/sh");
+        command.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let output = smol::block_on(output_of_group(command, &GroupStop::default(), ())).unwrap();
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+        assert_eq!(output.status.code(), Some(3));
     }
 }
 

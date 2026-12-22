@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
-use gpui::{App, AsyncApp, Entity, Task, WeakEntity, actions};
+use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity, actions};
 use language::{Buffer, DiagnosticSourceKind};
 use project::Project;
 use project::buffer_store::BufferStoreEvent;
+use project::project_checks::{CheckScope, CheckTurn, ProjectChecks, stop_with_owner};
 
 use crate::what_oxlint_reported;
 
@@ -42,21 +43,35 @@ const LINTED_LANGUAGES: [&str; 3] = ["JavaScript", "TypeScript", "TSX"];
 
 /// The source of a project's lint diagnostics: what it last reported, and
 /// what it is running now.
-#[derive(Default)]
 struct Watching {
     /// Files that had diagnostics last time. A file that has been fixed has
     /// to be told so -- the editor keeps what it was last given until it is
     /// given something else, so a cleared file needs an empty report rather
     /// than silence.
     reported_in: HashSet<PathBuf>,
-    /// The lint in flight. Dropped, and so cancelled, when another starts.
-    running: Option<Task<()>>,
+    checks: ProjectChecks,
+}
+
+impl Default for Watching {
+    fn default() -> Self {
+        Self {
+            reported_in: HashSet::default(),
+            checks: ProjectChecks::new("oxlint"),
+        }
+    }
 }
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
         let project = workspace.project().clone();
         let watching = Rc::new(RefCell::new(Watching::default()));
+        stop_with_owner(
+            {
+                let watching = watching.clone();
+                move || watching.borrow_mut().checks.stop()
+            },
+            cx,
+        );
 
         // Every buffer already open, and every one opened later. Collected
         // first: reading the store borrows the context that watching one
@@ -68,10 +83,14 @@ pub fn init(cx: &mut App) {
         }
         let buffer_store = project.read(cx).buffer_store().clone();
         cx.subscribe(&buffer_store, {
-            let project = project.clone();
+            // The store belongs to the project, so a strong handle here would
+            // keep a closed project alive for good.
+            let project = project.downgrade();
             let watching = watching.clone();
             move |_: &mut workspace::Workspace, _, event, cx| {
-                if let BufferStoreEvent::BufferAdded(buffer) = event {
+                if let BufferStoreEvent::BufferAdded(buffer) = event
+                    && let Some(project) = project.upgrade()
+                {
                     watch_one(&project, buffer, &watching, cx);
                 }
             }
@@ -104,7 +123,7 @@ fn watch_one(
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
     cx.subscribe(buffer, {
-        let project = project.clone();
+        let project = project.downgrade();
         let watching = watching.clone();
         move |_: &mut workspace::Workspace, buffer, event, cx| {
             if !matches!(event, language::BufferEvent::Saved) {
@@ -117,6 +136,9 @@ fn watch_one(
             if !is_linted(&buffer, cx) {
                 return;
             }
+            let Some(project) = project.upgrade() else {
+                return;
+            };
             let lsp_store = project.read(cx).lsp_store();
             // Nested this way round because asking needs the buffer and the
             // application both, and the buffer's own update is what hands
@@ -144,7 +166,7 @@ fn is_linted(buffer: &Entity<Buffer>, cx: &App) -> bool {
         .is_some_and(|language| LINTED_LANGUAGES.contains(&language.name().as_ref()))
 }
 
-/// Starts a lint, cancelling whichever one was running. The previous answer
+/// Starts a lint, ending whichever one was running. The previous answer
 /// is about a file that has since changed, and finishing it would show the
 /// reader a finding they have already fixed.
 fn ask_oxlint(
@@ -155,12 +177,22 @@ fn ask_oxlint(
     let Some(root) = a_project_root(project, cx) else {
         return;
     };
+    let run = watching
+        .borrow_mut()
+        .checks
+        .replace(root, CheckScope::Whole, cx);
+    let stop = run.stop_handle();
     let project = project.downgrade();
     let held = watching.clone();
     let task = cx.spawn(async move |_, cx| {
         cx.background_executor().timer(SETTLE).await;
-        let output = match run_oxlint(&root).await {
-            Ok(output) => output,
+        let turn = run.wait_for_turn().await;
+        let root = turn.root.clone();
+        let asked = cx
+            .background_spawn(async move { run_oxlint(&turn).await })
+            .await;
+        let reported = match asked {
+            Ok(reported) => reported,
             Err(error) => {
                 // A project with no oxlint anywhere is the ordinary case, not
                 // a fault, so this stays out of the reader's way -- and
@@ -170,11 +202,11 @@ fn ask_oxlint(
                 return;
             }
         };
-        if let Err(error) = show_what_it_said(&project, &root, &output, &held, cx).await {
+        if let Err(error) = show_what_it_said(&project, reported, &held, cx) {
             log::warn!("showing what oxlint said: {error:#}");
         }
     });
-    watching.borrow_mut().running = Some(task);
+    watching.borrow_mut().checks.started(stop, task);
 }
 
 /// The root of the project this editor has open, or nothing where it has not
@@ -219,25 +251,23 @@ fn oxlint_binary() -> OsString {
     }
 }
 
-async fn run_oxlint(root: &Path) -> Result<String> {
+async fn run_oxlint(turn: &CheckTurn) -> Result<Vec<crate::Reported>> {
+    let root = turn.root.as_path();
     let oxlint = where_oxlint_is(root, |path| path.is_file(), || which::which("oxlint").ok())
         .context("oxlint is not in this project's node_modules or on PATH")?;
-    let asked = smol::process::Command::new(&oxlint)
-        .current_dir(root)
-        .args([
-            "--format",
-            "json",
-            // A worktree whose JavaScript is all ignored is a clean project,
-            // not a failed run.
-            "--no-error-on-unmatched-pattern",
-            ".",
-        ])
-        // Kept off the terminal: the reader asked for diagnostics, not for a
-        // lint log.
-        .stderr(std::process::Stdio::null())
-        .output()
-        .await
-        .with_context(|| format!("running {} in {}", oxlint.display(), root.display()))?;
+    let asked = turn
+        .output(
+            &oxlint,
+            [
+                "--format",
+                "json",
+                // A worktree whose JavaScript is all ignored is a clean
+                // project, not a failed run.
+                "--no-error-on-unmatched-pattern",
+                ".",
+            ],
+        )
+        .await?;
     let output = String::from_utf8(asked.stdout).context("oxlint's report is not text")?;
     // oxlint exits 1 both for a file with an error in it and for a run it
     // could not make at all, so the exit code says nothing on its own. What
@@ -246,7 +276,8 @@ async fn run_oxlint(root: &Path) -> Result<String> {
     if output.trim().is_empty() {
         return Err(anyhow!("oxlint said nothing in {}", root.display()));
     }
-    Ok(output)
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
+    what_oxlint_reported(&output, root, read).context("oxlint wrote something other than a report")
 }
 
 /// What to tell the editor, and what to remember having told it.
@@ -280,16 +311,12 @@ fn what_to_tell(
 /// Files oxlint complained about, and files it stopped complaining about,
 /// both told to the editor. The second half is the one that is easy to
 /// forget: what the editor was last given it keeps.
-async fn show_what_it_said(
+fn show_what_it_said(
     project: &WeakEntity<Project>,
-    root: &Path,
-    output: &str,
+    reported: Vec<crate::Reported>,
     watching: &Rc<RefCell<Watching>>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let read = |path: &Path| std::fs::read_to_string(path).ok();
-    let reported = what_oxlint_reported(output, root, read)
-        .context("oxlint wrote something other than a report")?;
     let (telling, now_reported_in) = what_to_tell(reported, &watching.borrow().reported_in);
     watching.borrow_mut().reported_in = now_reported_in;
 

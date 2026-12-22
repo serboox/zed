@@ -1,11 +1,14 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity, actions};
+use gpui::{App, AsyncApp, Entity, WeakEntity, actions};
 use language::{Buffer, DiagnosticSourceKind};
 use project::Project;
-use project::buffer_store::BufferStoreEvent;
 use settings::Settings as _;
+use workspace::open_file_checks::{
+    ChecksInFlight, LARGEST_FILE_CHECKED, check_in_turn, watch_open_files,
+};
 
 use crate::{Accepted, TypoSettings, accepted_near, typos_in};
 
@@ -25,40 +28,26 @@ actions!(
 /// from every other source that is not a server.
 const TYPOS_SERVER_ID: language::LanguageServerId = language::LanguageServerId(usize::MAX - 1010);
 
+/// Idle time after a save before the file is checked, which collapses the burst
+/// one save arrives as: a format-on-save write, then the buffer's own.
+const SETTLE: Duration = Duration::from_millis(100);
+
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
-        let project = workspace.project().clone();
-
-        // Every buffer already open, and every one opened later. Collected
-        // first: reading the store borrows the context that watching one
-        // needs mutably.
-        let already_open: Vec<Entity<Buffer>> =
-            project.read(cx).buffer_store().read(cx).buffers().collect();
-        for buffer in already_open {
-            watch_one(&project, &buffer, cx);
-            check_one(&project, &buffer, cx);
-        }
-
-        let buffer_store = project.read(cx).buffer_store().clone();
-        cx.subscribe(&buffer_store, {
+        let project = workspace.project().downgrade();
+        let in_flight = ChecksInFlight::default();
+        watch_open_files(workspace, cx, {
             let project = project.clone();
-            move |_: &mut workspace::Workspace, _, event, cx| {
-                if let BufferStoreEvent::BufferAdded(buffer) = event {
-                    watch_one(&project, buffer, cx);
-                    check_one(&project, buffer, cx);
-                }
+            let in_flight = in_flight.clone();
+            move |buffer, cx| {
+                watch_one(&project, buffer, &in_flight, cx);
+                check_one(&project, buffer, &in_flight, cx);
             }
-        })
-        .detach();
+        });
 
-        workspace.register_action({
-            let project = project.clone();
-            move |_, _: &Check, _, cx| {
-                let open: Vec<Entity<Buffer>> =
-                    project.read(cx).buffer_store().read(cx).buffers().collect();
-                for buffer in open {
-                    check_one(&project, &buffer, cx);
-                }
+        workspace.register_action(move |workspace, _: &Check, _, cx| {
+            for buffer in workspace.open_files(cx) {
+                check_one(&project, &buffer, &in_flight, cx);
             }
         });
     })
@@ -72,18 +61,21 @@ pub fn init(cx: &mut App) {
 /// appears is checked before there is anything to check it as, and the
 /// reader would see nothing until their first save.
 fn watch_one(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
+    in_flight: &ChecksInFlight,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
+    in_flight.stop_when_closed(buffer, cx);
     cx.subscribe(buffer, {
         let project = project.clone();
+        let in_flight = in_flight.clone();
         move |_: &mut workspace::Workspace, buffer, event, cx| {
             if matches!(
                 event,
                 language::BufferEvent::Saved | language::BufferEvent::LanguageChanged(_)
             ) {
-                check_one(&project, &buffer, cx);
+                check_one(&project, &buffer, &in_flight, cx);
             }
         }
     })
@@ -97,35 +89,38 @@ fn watch_one(
 /// intend to fix, and reporting every unusual word in it would bury the
 /// findings that are about their own code.
 fn check_one(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
+    in_flight: &ChecksInFlight,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
     let Some(path) = local_path(buffer, cx) else {
         return;
     };
-    if buffer.read(cx).language().is_none() {
+    let read = buffer.read(cx);
+    if read.language().is_none() {
         return;
     }
-    let text = buffer.read(cx).text();
-    let enabled = TypoSettings::get_global(cx).enabled;
-    let project = project.downgrade();
-    cx.spawn(async move |_, cx| {
-        let found = cx
-            .background_spawn({
-                let path = path.clone();
-                async move {
-                    let looked_in = path.parent().unwrap_or(&path).to_path_buf();
-                    let accepted = accepted_near(&looked_in, |at| std::fs::read_to_string(at).ok());
-                    what_to_report(enabled, &text, &accepted)
-                }
-            })
-            .await;
+    let enabled = TypoSettings::get_global(cx).enabled && read.len() <= LARGEST_FILE_CHECKED;
+    let text = read.snapshot();
+    let file = buffer.entity_id();
+    let project = project.clone();
+    let check = cx.spawn(async move |workspace, cx| {
+        cx.background_executor().timer(SETTLE).await;
+        let found = {
+            let path = path.clone();
+            let check = async move {
+                let looked_in = path.parent().unwrap_or(&path).to_path_buf();
+                let accepted = accepted_near(&looked_in, |at| std::fs::read_to_string(at).ok());
+                what_to_report(enabled, &text.text(), &accepted)
+            };
+            check_in_turn(&workspace, file, check, cx).await
+        };
         if let Err(error) = show(&project, path, found, cx) {
             log::warn!("showing what typos said: {error:#}");
         }
-    })
-    .detach();
+    });
+    in_flight.replace(file, check);
 }
 
 /// What to tell the editor about one file's text.

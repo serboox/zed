@@ -1,5 +1,6 @@
 use crate::log_reader::{Field, Level, LogEvent, LogLine, LogParser};
 use collections::HashMap;
+use terminal::ContentFromRow;
 
 /// What a fresh read of the terminal turned out to be, relative to what was
 /// read before.
@@ -15,13 +16,16 @@ pub enum Advance {
     Restarted(String),
 }
 
+/// How far back to look for the lines already read once the scrollback is full
+/// and drops an old line for each new one, before the whole of it is read.
+const ROWS_DROPPED_AT_MOST: usize = 512;
+
 /// Finds the part of the terminal's text that has not been read yet.
 ///
-/// The terminal hands back its whole grid on every read, and a chatty service
-/// makes that thousands of lines. Lines only ever arrive at the bottom and only
-/// ever leave from the top, so the text already read is kept and the new read is
-/// matched against it: whatever follows the match is the only text the readers
-/// see.
+/// The terminal keeps thousands of lines, but a program can only change the
+/// ones on its screen. So the text read last time is kept from the top of the
+/// screen down, and the next read starts there: what follows the kept text is
+/// the only text the readers see.
 ///
 /// Matching on text alone cannot separate a run of byte-identical lines from a
 /// scroll through that run, so the least-scrolled reading is taken. A terminal
@@ -30,53 +34,126 @@ pub enum Advance {
 /// the two cases apart.
 #[derive(Default)]
 pub struct TerminalTail {
-    consumed: Option<String>,
+    last_read: Option<LastRead>,
+}
+
+struct LastRead {
+    row: usize,
+    /// The complete lines from `row` down.
+    lines: String,
 }
 
 impl TerminalTail {
-    /// Splits `content` into the complete lines that are new and the last,
-    /// still-unfinished line. The unfinished line is never consumed, so a line
-    /// the program is still writing is read again each time it grows.
-    pub fn advance<'a>(&mut self, content: &'a str) -> (Advance, &'a str) {
-        let content = without_trailing_blank_lines(content);
-        let (complete, provisional) = match content.rfind('\n') {
-            Some(at) => (&content[..at], &content[at + 1..]),
-            None => ("", content),
+    /// Splits what `content_from_row` has into the complete lines that are new
+    /// and the last, still-unfinished line. The unfinished line is never
+    /// consumed, so a line the program is still writing is read again each time
+    /// it grows.
+    pub fn advance(
+        &mut self,
+        mut content_from_row: impl FnMut(usize) -> ContentFromRow,
+    ) -> (Advance, String) {
+        if let Some(last_read) = self.last_read.take()
+            && !last_read.lines.is_empty()
+        {
+            let mut content = content_from_row(last_read.row);
+            let mut new = lines_after_prefix(complete_lines(&content.text), &last_read.lines)
+                .filter(|_| content.first_row == last_read.row)
+                .map(Advance::of_new_lines);
+            let looked_from = last_read.row.saturating_sub(ROWS_DROPPED_AT_MOST);
+            for row in [looked_from, 0] {
+                if new.is_some() || content.first_row == 0 {
+                    break;
+                }
+                content = content_from_row(row);
+                new = lines_after_last(complete_lines(&content.text), &last_read.lines)
+                    .map(Advance::of_new_lines);
+            }
+            let advance = new.unwrap_or_else(|| {
+                let lines = complete_lines(&content.text);
+                lines_after_overlap(lines, &last_read.lines).map_or_else(
+                    || Advance::Restarted(lines.to_string()),
+                    Advance::of_new_lines,
+                )
+            });
+            return (advance, self.remember(&content));
+        }
+        let content = content_from_row(0);
+        let complete = complete_lines(&content.text);
+        let advance = if complete.is_empty() {
+            Advance::Unchanged
+        } else {
+            Advance::Restarted(complete.to_string())
         };
-        let advance = self.advance_over_complete(complete);
-        (advance, provisional)
+        (advance, self.remember(&content))
     }
 
-    fn advance_over_complete(&mut self, complete: &str) -> Advance {
-        let consumed = self.consumed.replace(complete.to_string());
-        let Some(consumed) = consumed.filter(|consumed| !consumed.is_empty()) else {
-            return if complete.is_empty() {
-                Advance::Unchanged
-            } else {
-                Advance::Restarted(complete.to_string())
-            };
-        };
-        let mut from = 0;
-        loop {
-            let kept = &consumed[from..];
-            if let Some(appended) = complete.strip_prefix(kept) {
-                let appended = appended.strip_prefix('\n').unwrap_or(appended);
-                return if appended.is_empty() {
-                    Advance::Unchanged
-                } else {
-                    Advance::Appended(appended.to_string())
-                };
-            }
-            match kept.find('\n') {
-                Some(at) => from += at + 1,
-                None => return Advance::Restarted(complete.to_string()),
-            }
+    /// Keeps the lines the next read is matched against, and hands back the
+    /// unfinished one.
+    fn remember(&mut self, content: &ContentFromRow) -> String {
+        let complete = complete_lines(&content.text);
+        let on_screen = complete
+            .get(content.screen_offset..)
+            .filter(|lines| !lines.is_empty());
+        self.last_read = Some(match on_screen {
+            Some(lines) => LastRead {
+                row: content.screen_row,
+                lines: lines.to_string(),
+            },
+            // A cleared screen has nothing to match against, and the unfinished
+            // line may be above it.
+            None => LastRead {
+                row: content.first_row,
+                lines: complete.to_string(),
+            },
+        });
+        without_trailing_blank_lines(&content.text)
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+impl Advance {
+    fn of_new_lines(lines: &str) -> Self {
+        if lines.is_empty() {
+            Self::Unchanged
+        } else {
+            Self::Appended(lines.to_string())
         }
     }
+}
 
-    pub fn forget(&mut self) {
-        self.consumed = None;
+fn complete_lines(content: &str) -> &str {
+    without_trailing_blank_lines(content)
+        .rsplit_once('\n')
+        .map_or("", |(complete, _)| complete)
+}
+
+/// The lines below `read` where `lines` starts with it.
+fn lines_after_prefix<'a>(lines: &'a str, read: &str) -> Option<&'a str> {
+    let rest = lines.strip_prefix(read)?;
+    if rest.is_empty() {
+        return Some(rest);
     }
+    rest.strip_prefix('\n')
+}
+
+/// The lines below the end of `read` where `lines` starts somewhere inside it:
+/// a terminal without a scrollback drops lines right off its screen.
+fn lines_after_overlap<'a>(lines: &'a str, read: &str) -> Option<&'a str> {
+    let line_starts = std::iter::once(0).chain(read.match_indices('\n').map(|(at, _)| at + 1));
+    line_starts
+        .filter(|start| *start < read.len())
+        .find_map(|start| lines_after_prefix(lines, &read[start..]))
+}
+
+/// The lines below the last place where `lines` holds `read`.
+fn lines_after_last<'a>(lines: &'a str, read: &str) -> Option<&'a str> {
+    lines
+        .rmatch_indices(read)
+        .filter(|(at, _)| *at == 0 || lines[..*at].ends_with('\n'))
+        .find_map(|(at, _)| lines_after_prefix(&lines[at..], read))
 }
 
 /// The terminal pads its screen with blank rows below the cursor, and those rows

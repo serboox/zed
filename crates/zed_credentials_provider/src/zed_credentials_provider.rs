@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use credentials_provider::CredentialsProvider;
 use futures::FutureExt as _;
-use gpui::{App, AsyncApp, Global};
+use gpui::{App, AsyncApp, Global, Task};
 use release_channel::ReleaseChannel;
 
 /// An environment variable whose presence indicates that the system keychain
@@ -39,8 +42,21 @@ pub fn global(cx: &App) -> Arc<dyn CredentialsProvider> {
         .unwrap_or_else(|| new(cx))
 }
 
-fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
-    let use_development_provider = match ReleaseChannel::try_global(cx) {
+/// Starts writing a credential from code that already holds the app, such as a
+/// quit handler: there a [`CredentialsProvider`] would panic, because it
+/// borrows the app again through its `AsyncApp`.
+pub fn start_write(url: String, username: String, password: Vec<u8>, cx: &App) -> Task<Result<()>> {
+    if uses_development_provider(cx) {
+        let file = DEVELOPMENT_CREDENTIALS.clone();
+        cx.background_executor()
+            .spawn(async move { file.write(&url, &username, &password).map(|_| ()) })
+    } else {
+        cx.write_credentials(&url, &username, &password)
+    }
+}
+
+fn uses_development_provider(cx: &App) -> bool {
+    match ReleaseChannel::try_global(cx) {
         Some(ReleaseChannel::Dev) => {
             // In development we default to using the development
             // credentials provider to avoid getting spammed by relentless
@@ -53,10 +69,14 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
         Some(ReleaseChannel::Nightly | ReleaseChannel::Preview | ReleaseChannel::Stable) | None => {
             false
         }
-    };
+    }
+}
 
-    if use_development_provider {
-        Arc::new(DevelopmentCredentialsProvider::new())
+fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
+    if uses_development_provider(cx) {
+        Arc::new(DevelopmentCredentialsProvider {
+            file: DEVELOPMENT_CREDENTIALS.clone(),
+        })
     } else {
         Arc::new(KeychainCredentialsProvider)
     }
@@ -112,6 +132,141 @@ impl CredentialsProvider for KeychainCredentialsProvider {
     }
 }
 
+type Credentials = HashMap<String, (String, Vec<u8>)>;
+
+/// One per process: its lock is what keeps two writers from each rewriting the
+/// file without the other's change.
+static DEVELOPMENT_CREDENTIALS: LazyLock<Arc<DevelopmentCredentialsFile>> = LazyLock::new(|| {
+    Arc::new(DevelopmentCredentialsFile::new(
+        paths::config_dir().join("development_credentials"),
+    ))
+});
+
+struct DevelopmentCredentialsFile {
+    path: PathBuf,
+    last_read: Mutex<Option<ReadCredentials>>,
+}
+
+struct ReadCredentials {
+    modified_at: SystemTime,
+    length: u64,
+    credentials: Credentials,
+}
+
+impl DevelopmentCredentialsFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            last_read: Mutex::new(None),
+        }
+    }
+
+    fn load(&self) -> Result<Credentials> {
+        let json = std::fs::read(&self.path)?;
+        Ok(serde_json::from_slice(&json)?)
+    }
+
+    fn read(&self, url: &str) -> Option<(String, Vec<u8>)> {
+        let mut last_read = self
+            .last_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let metadata = std::fs::metadata(&self.path).ok()?;
+        let modified_at = metadata.modified().ok();
+        let is_current = last_read.as_ref().is_some_and(|read| {
+            Some(read.modified_at) == modified_at && read.length == metadata.len()
+        });
+        if !is_current {
+            let credentials = self.load().unwrap_or_default();
+            let Some(modified_at) = modified_at else {
+                return credentials.get(url).cloned();
+            };
+            *last_read = Some(ReadCredentials {
+                modified_at,
+                length: metadata.len(),
+                credentials,
+            });
+        }
+        last_read.as_ref()?.credentials.get(url).cloned()
+    }
+
+    /// Returns whether the file had to change.
+    fn write(&self, url: &str, username: &str, password: &[u8]) -> Result<bool> {
+        let mut last_read = self
+            .last_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Read again rather than taken from `last_read`: another process may
+        // have written since, and its credentials must survive this write.
+        let mut credentials = self.load().unwrap_or_default();
+        if credentials
+            .get(url)
+            .is_some_and(|(stored_username, stored_password)| {
+                stored_username == username && stored_password == password
+            })
+        {
+            return Ok(false);
+        }
+        credentials.insert(url.to_string(), (username.to_string(), password.to_vec()));
+        *last_read = None;
+        self.save(&credentials)?;
+        Ok(true)
+    }
+
+    fn delete(&self, url: &str) -> Result<()> {
+        let mut last_read = self
+            .last_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut credentials = self.load()?;
+        if credentials.remove(url).is_some() {
+            *last_read = None;
+            self.save(&credentials)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self, credentials: &Credentials) -> Result<()> {
+        replace_file(&self.path, &serde_json::to_vec(credentials)?)
+    }
+}
+
+/// Replaces a file in one step, so that a reader or a crash sees either the old
+/// contents or the new ones and never a part of them.
+pub fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
+    // A link to a file kept elsewhere stays a link: its target is replaced.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut temporary_name = path
+        .file_name()
+        .context("the path to write has no file name")?
+        .to_os_string();
+    temporary_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMPORARY_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary_path = path.with_file_name(temporary_name);
+
+    let written = write_new_file(&temporary_path, contents, &path)
+        .and_then(|()| std::fs::rename(&temporary_path, &path));
+    if written.is_err() {
+        // Nothing to add to the error being returned when this fails as well.
+        std::fs::remove_file(&temporary_path).ok();
+    }
+    written.with_context(|| format!("could not write {path:?}"))
+}
+
+static NEXT_TEMPORARY_FILE: AtomicUsize = AtomicUsize::new(0);
+
+fn write_new_file(path: &Path, contents: &[u8], replaces: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    // Before the contents, which may be secrets the old file kept private.
+    if let Ok(metadata) = std::fs::metadata(replaces) {
+        file.set_permissions(metadata.permissions())?;
+    }
+    file.write_all(contents)
+}
+
 /// A credentials provider that stores credentials in a local file.
 ///
 /// This MUST only be used in development, as this is not a secure way of storing
@@ -120,45 +275,20 @@ impl CredentialsProvider for KeychainCredentialsProvider {
 /// Its existence is purely to work around the annoyance of having to constantly
 /// re-allow access to the system keychain when developing Zed.
 struct DevelopmentCredentialsProvider {
-    path: PathBuf,
-}
-
-impl DevelopmentCredentialsProvider {
-    fn new() -> Self {
-        let path = paths::config_dir().join("development_credentials");
-
-        Self { path }
-    }
-
-    fn load_credentials(&self) -> Result<HashMap<String, (String, Vec<u8>)>> {
-        let json = std::fs::read(&self.path)?;
-        let credentials: HashMap<String, (String, Vec<u8>)> = serde_json::from_slice(&json)?;
-
-        Ok(credentials)
-    }
-
-    fn save_credentials(&self, credentials: &HashMap<String, (String, Vec<u8>)>) -> Result<()> {
-        let json = serde_json::to_string(credentials)?;
-        std::fs::write(&self.path, json)?;
-
-        Ok(())
-    }
+    file: Arc<DevelopmentCredentialsFile>,
 }
 
 impl CredentialsProvider for DevelopmentCredentialsProvider {
     fn read_credentials<'a>(
         &'a self,
         url: &'a str,
-        _cx: &'a AsyncApp,
+        cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<Option<(String, Vec<u8>)>>> + 'a>> {
-        async move {
-            Ok(self
-                .load_credentials()
-                .unwrap_or_default()
-                .get(url)
-                .cloned())
-        }
-        .boxed_local()
+        let file = self.file.clone();
+        let url = url.to_string();
+        cx.background_executor()
+            .spawn(async move { Ok(file.read(&url)) })
+            .boxed_local()
     }
 
     fn write_credentials<'a>(
@@ -166,28 +296,128 @@ impl CredentialsProvider for DevelopmentCredentialsProvider {
         url: &'a str,
         username: &'a str,
         password: &'a [u8],
-        _cx: &'a AsyncApp,
+        cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-        async move {
-            let mut credentials = self.load_credentials().unwrap_or_default();
-            credentials.insert(url.to_string(), (username.to_string(), password.to_vec()));
-
-            self.save_credentials(&credentials)
-        }
-        .boxed_local()
+        let file = self.file.clone();
+        let url = url.to_string();
+        let username = username.to_string();
+        let password = password.to_vec();
+        cx.background_executor()
+            .spawn(async move { file.write(&url, &username, &password).map(|_| ()) })
+            .boxed_local()
     }
 
     fn delete_credentials<'a>(
         &'a self,
         url: &'a str,
-        _cx: &'a AsyncApp,
+        cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-        async move {
-            let mut credentials = self.load_credentials()?;
-            credentials.remove(url);
+        let file = self.file.clone();
+        let url = url.to_string();
+        cx.background_executor()
+            .spawn(async move { file.delete(&url) })
+            .boxed_local()
+    }
+}
 
-            self.save_credentials(&credentials)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory of its own for one test, removed when the test ends.
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "zed_credentials_provider_{name}_{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
         }
-        .boxed_local()
+
+        fn credentials_file(&self) -> DevelopmentCredentialsFile {
+            DevelopmentCredentialsFile::new(self.0.join("development_credentials"))
+        }
+
+        fn file_names(&self) -> Vec<String> {
+            std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn a_secret_that_did_not_change_does_not_rewrite_the_file() {
+        let directory = TestDirectory::new("unchanged");
+        let file = directory.credentials_file();
+        assert!(file.write("one", "user", b"secret").unwrap());
+        assert!(!file.write("one", "user", b"secret").unwrap());
+        assert!(file.write("one", "user", b"other").unwrap());
+        assert_eq!(file.read("one"), Some(("user".into(), b"other".to_vec())));
+    }
+
+    #[test]
+    fn a_write_keeps_what_another_process_wrote() {
+        let directory = TestDirectory::new("two_processes");
+        let ours = directory.credentials_file();
+        let theirs = directory.credentials_file();
+        ours.write("ours", "", b"1").unwrap();
+        assert_eq!(ours.read("theirs"), None);
+        theirs.write("theirs", "", b"2").unwrap();
+        ours.write("ours", "", b"3").unwrap();
+        assert_eq!(ours.read("theirs"), Some((String::new(), b"2".to_vec())));
+        assert_eq!(theirs.read("ours"), Some((String::new(), b"3".to_vec())));
+    }
+
+    #[test]
+    fn deleting_removes_only_the_named_credential() {
+        let directory = TestDirectory::new("delete");
+        let file = directory.credentials_file();
+        file.write("one", "", b"1").unwrap();
+        file.write("two", "", b"2").unwrap();
+        file.delete("one").unwrap();
+        assert_eq!(file.read("one"), None);
+        assert_eq!(file.read("two"), Some((String::new(), b"2".to_vec())));
+    }
+
+    #[test]
+    fn replacing_a_file_leaves_no_temporary_file_behind() {
+        let directory = TestDirectory::new("temporary");
+        let path = directory.0.join("kept.json");
+        replace_file(&path, b"first").unwrap();
+        replace_file(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert_eq!(directory.file_names(), vec!["kept.json".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_permissions_and_a_link_to_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = TestDirectory::new("link");
+        let target = directory.0.join("target.json");
+        let link = directory.0.join("link.json");
+        std::fs::write(&target, b"first").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        replace_file(&link, b"second").unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

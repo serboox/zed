@@ -10,7 +10,6 @@ workspace = true
 
 [lib]
 path = "src/zed_credentials_provider.rs"
-test = false
 doctest = false
 
 [dependencies]

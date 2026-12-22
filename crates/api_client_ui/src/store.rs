@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -7,19 +8,21 @@ use api_client::{
     RequestId, TreeOrder,
 };
 use credentials_provider::CredentialsProvider;
-use gpui::{App, AsyncApp, Context, Entity, EventEmitter, Global};
+use gpui::{App, AsyncApp, Context, Entity, EventEmitter, Global, Subscription, Task};
 use serde::{Deserialize, Serialize};
 use util::ResultExt;
 use uuid::Uuid;
 
-const COLLECTIONS_FILE: &str = "api_collections.json";
-const ENVIRONMENTS_FILE: &str = "api_environments.json";
-const HISTORY_FILE: &str = "api_history.json";
+use crate::saving::{ConfigDirectory, RequestSecret, Saving, StoreFile};
 
 /// History is a flat log, not a database -- cap it so a heavily used client
 /// doesn't grow the JSON file without bound. Oldest entries are dropped
 /// first once the cap is hit.
 const MAX_HISTORY_ENTRIES: usize = 500;
+
+/// How much the kept requests and responses may hold together. Past it the
+/// oldest bodies are dropped; their entries stay and say so.
+const MAX_HISTORY_BODY_BYTES: usize = 50 * 1024 * 1024;
 
 /// A tree is at most this many folder levels deep, mirroring
 /// `db_client::MAX_FOLDER_DEPTH` — kept as an independent constant since
@@ -58,55 +61,75 @@ impl Default for StoredEnvironments {
     }
 }
 
-fn collections_file_path() -> std::path::PathBuf {
-    paths::config_dir().join(COLLECTIONS_FILE)
+/// What one file held, and whether the store may write it again.
+struct Loaded<T> {
+    value: T,
+    writable: bool,
 }
 
-fn environments_file_path() -> std::path::PathBuf {
-    paths::config_dir().join(ENVIRONMENTS_FILE)
+/// A file that cannot be read is moved aside, so that the next save does not
+/// replace the only copy of it with an empty one. When it cannot be moved
+/// either, it is left alone for the whole session.
+fn load_from_disk<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Loaded<T> {
+    let error = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => {
+                return Loaded {
+                    value,
+                    writable: true,
+                };
+            }
+            Err(error) => anyhow::Error::from(error),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Loaded {
+                value: T::default(),
+                writable: true,
+            };
+        }
+        Err(error) => anyhow::Error::from(error),
+    };
+    let aside = path.with_extension(format!("unreadable-{}.json", Uuid::new_v4()));
+    let writable = match std::fs::rename(path, &aside) {
+        Ok(()) => {
+            log::error!("could not read {path:?}, kept it as {aside:?}: {error:#}");
+            true
+        }
+        Err(rename_error) => {
+            log::error!(
+                "could not read {path:?}: {error:#}; it could not be moved aside \
+                 ({rename_error}), so nothing will be saved to it"
+            );
+            false
+        }
+    };
+    Loaded {
+        value: T::default(),
+        writable,
+    }
 }
 
-fn history_file_path() -> std::path::PathBuf {
-    paths::config_dir().join(HISTORY_FILE)
+/// One file as it stands at the moment of saving, turned into its text away
+/// from the thread that draws the windows.
+enum Snapshot {
+    Collections(StoredCollections),
+    Environments(StoredEnvironments),
+    History(Vec<HistoryEntry>),
 }
 
-fn load_collections_from_disk() -> StoredCollections {
-    std::fs::read(collections_file_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn load_environments_from_disk() -> StoredEnvironments {
-    std::fs::read(environments_file_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn load_history_from_disk() -> Vec<HistoryEntry> {
-    std::fs::read(history_file_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn save_collections_to_disk(stored: &StoredCollections) -> Result<()> {
-    let json = serde_json::to_vec_pretty(stored)?;
-    std::fs::write(collections_file_path(), json)?;
-    Ok(())
-}
-
-fn save_environments_to_disk(stored: &StoredEnvironments) -> Result<()> {
-    let json = serde_json::to_vec_pretty(stored)?;
-    std::fs::write(environments_file_path(), json)?;
-    Ok(())
-}
-
-fn save_history_to_disk(history: &[HistoryEntry]) -> Result<()> {
-    let json = serde_json::to_vec_pretty(history)?;
-    std::fs::write(history_file_path(), json)?;
-    Ok(())
+impl Snapshot {
+    fn into_contents(self) -> Result<Vec<u8>> {
+        Ok(match self {
+            Snapshot::Collections(mut stored) => {
+                for request in &mut stored.requests {
+                    redact_auth_secret(request);
+                }
+                serde_json::to_vec_pretty(&stored)?
+            }
+            Snapshot::Environments(stored) => serde_json::to_vec_pretty(&stored)?,
+            Snapshot::History(history) => serde_json::to_vec_pretty(&history)?,
+        })
+    }
 }
 
 /// Keychain key for a request's auth secret (Basic password, Bearer token, or
@@ -116,39 +139,26 @@ fn request_credentials_url(id: RequestId) -> String {
     format!("api_client://request/{id}")
 }
 
-/// Returns a copy of `request` with any inline auth secret cleared. The
-/// on-disk JSON must never hold a plaintext secret — it lives in the OS
-/// keychain instead, mirroring `db_client_ui::store::redact_password`.
-fn redact_auth_secret(request: &Request) -> Request {
+/// Clears any inline auth secret. The on-disk JSON must never hold a plaintext
+/// secret — it lives in the OS keychain instead, mirroring
+/// `db_client_ui::store::redact_password`.
+fn redact_auth_secret(request: &mut Request) {
     use api_client::AuthConfig;
-    let mut redacted = request.clone();
-    redacted.auth = match redacted.auth {
-        AuthConfig::Basic { username, .. } => AuthConfig::Basic {
-            username,
-            password: String::new(),
-        },
-        AuthConfig::Bearer { .. } => AuthConfig::Bearer {
-            token: String::new(),
-        },
-        AuthConfig::ApiKey { key, placement, .. } => AuthConfig::ApiKey {
-            key,
-            value: String::new(),
-            placement,
-        },
-        AuthConfig::OAuth2(mut oauth2) => {
+    match &mut request.auth {
+        AuthConfig::Basic { password, .. } => password.clear(),
+        AuthConfig::Bearer { token } => token.clear(),
+        AuthConfig::ApiKey { value, .. } => value.clear(),
+        AuthConfig::OAuth2(oauth2) => {
             oauth2.client_secret.clear();
             oauth2.access_token.clear();
             oauth2.refresh_token.clear();
-            AuthConfig::OAuth2(oauth2)
         }
-        AuthConfig::AwsSigV4(mut aws) => {
+        AuthConfig::AwsSigV4(aws) => {
             aws.secret_key.clear();
             aws.session_token.clear();
-            AuthConfig::AwsSigV4(aws)
         }
-        other => other,
-    };
-    redacted
+        _ => {}
+    }
 }
 
 /// OAuth2 has three secret-shaped fields (client secret, access token,
@@ -171,21 +181,18 @@ struct AwsSigV4Secrets {
     session_token: String,
 }
 
-async fn store_request_secret(
-    provider: &Arc<dyn CredentialsProvider>,
-    request: &Request,
-    cx: &AsyncApp,
-) -> Result<()> {
+/// What the keychain should hold for `request`, or `None` when it has no secret.
+fn request_secret(request: &Request) -> Option<RequestSecret> {
     use api_client::AuthConfig;
-    let (username, secret): (String, Vec<u8>) = match &request.auth {
+    match &request.auth {
         AuthConfig::Basic { username, password } if !password.is_empty() => {
-            (username.clone(), password.as_bytes().to_vec())
+            Some((username.clone(), password.as_bytes().to_vec()))
         }
         AuthConfig::Bearer { token } if !token.is_empty() => {
-            (String::new(), token.as_bytes().to_vec())
+            Some((String::new(), token.as_bytes().to_vec()))
         }
         AuthConfig::ApiKey { value, .. } if !value.is_empty() => {
-            (String::new(), value.as_bytes().to_vec())
+            Some((String::new(), value.as_bytes().to_vec()))
         }
         AuthConfig::OAuth2(oauth2)
             if !oauth2.client_secret.is_empty()
@@ -197,7 +204,7 @@ async fn store_request_secret(
                 access_token: oauth2.access_token.clone(),
                 refresh_token: oauth2.refresh_token.clone(),
             };
-            (String::new(), serde_json::to_vec(&secrets)?)
+            Some((String::new(), serde_json::to_vec(&secrets).log_err()?))
         }
         AuthConfig::AwsSigV4(aws)
             if !aws.secret_key.is_empty() || !aws.session_token.is_empty() =>
@@ -206,30 +213,35 @@ async fn store_request_secret(
                 secret_key: aws.secret_key.clone(),
                 session_token: aws.session_token.clone(),
             };
-            (String::new(), serde_json::to_vec(&secrets)?)
+            Some((String::new(), serde_json::to_vec(&secrets).log_err()?))
         }
-        _ => return Ok(()),
-    };
-    provider
-        .write_credentials(&request_credentials_url(request.id), &username, &secret, cx)
-        .await
+        _ => None,
+    }
 }
 
 /// Reads back a request's auth secret and fills it into whichever `AuthConfig`
 /// variant is already set on `request` (the variant/username/key themselves
 /// are plain JSON fields, only the secret payload lives in the keychain).
+/// Returns what the keychain holds.
 async fn read_request_secret(
     provider: &Arc<dyn CredentialsProvider>,
     request: &mut Request,
     cx: &AsyncApp,
-) -> Result<()> {
+) -> Result<Option<RequestSecret>> {
     use api_client::AuthConfig;
+    if matches!(
+        request.auth,
+        AuthConfig::Inherit | AuthConfig::None | AuthConfig::Jwt(_)
+    ) {
+        return Ok(None);
+    }
     let Some((username, secret)) = provider
         .read_credentials(&request_credentials_url(request.id), cx)
         .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
+    let stored = (username.clone(), secret.clone());
     match &mut request.auth {
         AuthConfig::Basic {
             username: u,
@@ -261,7 +273,7 @@ async fn read_request_secret(
         }
         _ => {}
     }
-    Ok(())
+    Ok(Some(stored))
 }
 
 pub enum ApiClientStoreEvent {
@@ -300,6 +312,29 @@ pub struct HistoryExchangeDetail {
     pub request: api_client::ResolvedRequest,
     pub outcome: HistoryExchangeOutcome,
     pub environment_name: Option<String>,
+    /// The bodies were let go of to stay within `MAX_HISTORY_BODY_BYTES`.
+    pub bodies_dropped: bool,
+}
+
+impl HistoryExchangeDetail {
+    fn body_bytes(&self) -> usize {
+        let request = self.request.body.as_ref().map_or(0, Vec::len);
+        let response = match &self.outcome {
+            HistoryExchangeOutcome::Success(response) => response.body.len(),
+            HistoryExchangeOutcome::Error(_) => 0,
+        };
+        request + response
+    }
+
+    fn drop_bodies(&mut self) {
+        self.bodies_dropped = true;
+        // Left as an empty body rather than none, which is what a request sent
+        // without one has.
+        self.request.body = self.request.body.take().map(|_| Vec::new());
+        if let HistoryExchangeOutcome::Success(response) = &mut self.outcome {
+            response.body = Vec::new();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +361,12 @@ pub struct ApiClientStore {
     /// Whether the saved collections have been read from disk. Until then an
     /// empty tree means "not read yet", not "there are none".
     loaded: bool,
+    saving: Saving,
+    /// The ids in `history_details` from the oldest to the newest, and the bytes
+    /// each one's bodies hold.
+    history_body_sizes: VecDeque<(Uuid, usize)>,
+    max_history_body_bytes: usize,
+    _subscriptions: [Subscription; 2],
 }
 
 pub struct GlobalApiClientStore(pub Entity<ApiClientStore>);
@@ -344,37 +385,66 @@ impl ApiClientStore {
                     .background_executor()
                     .spawn(async {
                         (
-                            load_collections_from_disk(),
-                            load_environments_from_disk(),
-                            load_history_from_disk(),
+                            load_from_disk::<StoredCollections>(&StoreFile::Collections.path()),
+                            load_from_disk::<StoredEnvironments>(&StoreFile::Environments.path()),
+                            load_from_disk::<Vec<HistoryEntry>>(&StoreFile::History.path()),
                         )
                     })
                     .await;
+                let unwritable = [
+                    (StoreFile::Collections, collections.writable),
+                    (StoreFile::Environments, environments.writable),
+                    (StoreFile::History, history.writable),
+                ]
+                .into_iter()
+                .filter_map(|(file, writable)| (!writable).then_some(file));
                 let StoredCollections {
                     collections,
                     folders,
                     mut requests,
                     tree_order,
-                } = collections;
+                } = collections.value;
+                let environments = environments.value;
+                let history = history.value;
                 let provider = cx.update(|cx| zed_credentials_provider::global(cx));
+                let mut stored_secrets = std::collections::HashMap::new();
                 for request in &mut requests {
-                    read_request_secret(&provider, request, cx).await.log_err();
+                    let stored = read_request_secret(&provider, request, cx).await.log_err();
+                    if let Some(stored) = stored.flatten() {
+                        stored_secrets.insert(request.id, stored);
+                    }
                 }
                 this.update(cx, |store, cx| {
-                    store.collections = collections;
+                    // Anything made while the files were being read goes after
+                    // what they held, rather than being replaced by it.
+                    store.collections.splice(0..0, collections);
                     store.tree_order = tree_order;
-                    store.folders = folders;
-                    store.requests = requests;
-                    store.environments = environments.environments;
+                    store.folders.splice(0..0, folders);
+                    store.requests.splice(0..0, requests);
+                    store.environments.splice(0..0, environments.environments);
                     store.global_environment = environments.global;
-                    store.history = history;
+                    store.history.extend(history);
+                    store.history.truncate(MAX_HISTORY_ENTRIES);
+                    store.saving.stored_secrets = stored_secrets;
+                    for file in unwritable {
+                        store.saving.leave_alone(file);
+                    }
                     store.loaded = true;
+                    store.save_now(cx);
                     cx.notify();
                 })
                 .ok();
             })
             .detach();
         }
+
+        let this = cx.weak_entity();
+        let subscriptions = [
+            cx.on_app_quit(Self::save_before_quitting),
+            cx.on_window_closed(move |cx, _| {
+                this.update(cx, |store, cx| store.save_now(cx)).ok();
+            }),
+        ];
 
         Self {
             collections: Vec::new(),
@@ -388,6 +458,13 @@ impl ApiClientStore {
             history_details: std::collections::HashMap::new(),
             http_client: reqwest::Client::new(),
             loaded: cfg!(test),
+            saving: match cfg!(test) {
+                true => Saving::default(),
+                false => Saving::new(Arc::new(ConfigDirectory)),
+            },
+            history_body_sizes: VecDeque::new(),
+            max_history_body_bytes: MAX_HISTORY_BODY_BYTES,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -428,48 +505,179 @@ impl ApiClientStore {
             .map(|global| global.0.clone())
     }
 
-    fn persist_collections(&self, cx: &mut Context<Self>) {
-        if cfg!(test) {
+    fn persist_collections(&mut self, cx: &mut Context<Self>) {
+        self.save_after_a_pause(StoreFile::Collections, cx);
+    }
+
+    fn persist_environments(&mut self, cx: &mut Context<Self>) {
+        self.save_after_a_pause(StoreFile::Environments, cx);
+    }
+
+    fn persist_history(&mut self, cx: &mut Context<Self>) {
+        self.save_after_a_pause(StoreFile::History, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_history_bodies_within(&mut self, bytes: usize) {
+        self.max_history_body_bytes = bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_to(&mut self, destination: Arc<dyn crate::saving::SaveDestination>) {
+        self.saving = Saving::new(destination);
+    }
+
+    fn save_after_a_pause(&mut self, file: StoreFile, cx: &mut Context<Self>) {
+        if self.saving.writer().is_none() {
             return;
         }
-        let requests = self.requests.clone();
-        let collections = self.collections.clone();
-        let folders = self.folders.clone();
-        let tree_order = self.tree_order;
-        cx.spawn(async move |_this, cx| {
-            let provider = cx.update(|cx| zed_credentials_provider::global(cx));
-            for request in &requests {
-                store_request_secret(&provider, request, cx).await.log_err();
-            }
-            let redacted: Vec<Request> = requests.iter().map(redact_auth_secret).collect();
-            cx.background_executor()
-                .spawn(async move {
-                    save_collections_to_disk(&StoredCollections {
-                        collections,
-                        folders,
-                        requests: redacted,
-                        tree_order,
-                    })
-                    .log_err();
+        let wait = self
+            .saving
+            .note_change(file, cx.background_executor().now());
+        self.saving.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |store, cx| store.save_now(cx)).ok();
+        }));
+    }
+
+    /// Writes every change that is still waiting for a pause in the typing.
+    pub fn save_now(&mut self, cx: &mut Context<Self>) {
+        // Until the files are read the store holds next to nothing, and saving
+        // it would replace them with that.
+        if !self.loaded || self.saving.writer().is_none() {
+            return;
+        }
+        let writes = self.start_writing_files(false, cx);
+        if writes.is_empty() {
+            return;
+        }
+        for (file, version, write) in writes {
+            cx.spawn(async move |this, cx| {
+                let succeeded = write.await.log_err().is_some();
+                this.update(cx, |store, _| {
+                    store.saving.finish_file(file, version, succeeded)
                 })
-                .await;
+                .ok();
+            })
+            .detach();
+        }
+        self.write_changed_secrets(cx);
+    }
+
+    /// The returned future does all that is left: while the app quits, nothing
+    /// spawned on the main thread runs any more.
+    fn save_before_quitting(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        let mut files = Vec::new();
+        let mut secrets = Vec::new();
+        if self.loaded
+            && let Some(writer) = self.saving.writer()
+        {
+            files = self.start_writing_files(true, cx);
+            secrets = self
+                .changed_secrets()
+                .into_iter()
+                .map(|(id, secret)| writer.write_secret(request_credentials_url(id), secret, cx))
+                .collect();
+        }
+        async move {
+            for (_, _, write) in files {
+                write.await.log_err();
+            }
+            for write in secrets {
+                write.await.log_err();
+            }
+        }
+    }
+
+    fn start_writing_files(
+        &mut self,
+        quitting: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<(StoreFile, u64, Task<Result<()>>)> {
+        let Some(writer) = self.saving.writer() else {
+            return Vec::new();
+        };
+        self.saving
+            .start_files(quitting)
+            .into_iter()
+            .map(|(file, version)| {
+                let snapshot = self.snapshot(file);
+                let writer = writer.clone();
+                let write = cx
+                    .background_executor()
+                    .spawn(async move { writer.write(file, version, &snapshot.into_contents()?) });
+                (file, version, write)
+            })
+            .collect()
+    }
+
+    fn snapshot(&self, file: StoreFile) -> Snapshot {
+        match file {
+            StoreFile::Collections => Snapshot::Collections(StoredCollections {
+                collections: self.collections.clone(),
+                folders: self.folders.clone(),
+                requests: self.requests.clone(),
+                tree_order: self.tree_order,
+            }),
+            StoreFile::Environments => Snapshot::Environments(StoredEnvironments {
+                environments: self.environments.clone(),
+                global: self.global_environment.clone(),
+            }),
+            StoreFile::History => Snapshot::History(self.history.clone()),
+        }
+    }
+
+    fn changed_secrets(&self) -> Vec<(RequestId, RequestSecret)> {
+        self.requests
+            .iter()
+            .filter_map(|request| {
+                let secret = request_secret(request)?;
+                let is_stored = self.saving.stored_secrets.get(&request.id) == Some(&secret);
+                (!is_stored).then_some((request.id, secret))
+            })
+            .collect()
+    }
+
+    /// One at a time, so that two values of one secret cannot land in the wrong
+    /// order.
+    fn write_changed_secrets(&mut self, cx: &mut Context<Self>) {
+        self.saving.secrets_to_write = self.changed_secrets().into();
+        if self.saving.secrets_to_write.is_empty() || self.saving.writing_secrets {
+            return;
+        }
+        self.saving.writing_secrets = true;
+        cx.spawn(async move |this, cx| {
+            while let Ok(Some((id, secret, write))) =
+                this.update(cx, |store, cx| store.start_next_secret(cx))
+            {
+                if write.await.log_err().is_some() {
+                    this.update(cx, |store, _| {
+                        store.saving.stored_secrets.insert(id, secret);
+                    })
+                    .ok();
+                }
+            }
         })
         .detach();
     }
 
-    fn persist_environments(&self, cx: &mut Context<Self>) {
-        if cfg!(test) {
-            return;
+    fn start_next_secret(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(RequestId, RequestSecret, Task<Result<()>>)> {
+        let writer = self.saving.writer()?;
+        while let Some((id, secret)) = self.saving.secrets_to_write.pop_front() {
+            if self.saving.stored_secrets.get(&id) == Some(&secret) {
+                continue;
+            }
+            // Unknown until the write ends: a secret put back to what it was
+            // meanwhile has to be written again.
+            self.saving.stored_secrets.remove(&id);
+            let write = writer.write_secret(request_credentials_url(id), secret.clone(), cx);
+            return Some((id, secret, write));
         }
-        let stored = StoredEnvironments {
-            environments: self.environments.clone(),
-            global: self.global_environment.clone(),
-        };
-        cx.background_executor()
-            .spawn(async move {
-                save_environments_to_disk(&stored).log_err();
-            })
-            .detach();
+        self.saving.writing_secrets = false;
+        None
     }
 
     /// Changes how the tree is ordered, and remembers it for the next session.
@@ -1507,18 +1715,6 @@ impl ApiClientStore {
 
     // ----- History -----
 
-    fn persist_history(&self, cx: &mut Context<Self>) {
-        if cfg!(test) {
-            return;
-        }
-        let history = self.history.clone();
-        cx.background_executor()
-            .spawn(async move {
-                save_history_to_disk(&history).log_err();
-            })
-            .detach();
-    }
-
     /// Appends a history entry and evicts the oldest ones past
     /// `MAX_HISTORY_ENTRIES`, newest-first in `self.history`. Any
     /// `history_details` entry whose owning `HistoryEntry` was just evicted
@@ -1530,6 +1726,8 @@ impl ApiClientStore {
         let live_ids: std::collections::HashSet<Uuid> =
             self.history.iter().map(|entry| entry.id).collect();
         self.history_details.retain(|id, _| live_ids.contains(id));
+        self.history_body_sizes
+            .retain(|(id, _)| live_ids.contains(id));
         cx.emit(ApiClientStoreEvent::HistoryChanged);
         cx.notify();
         self.persist_history(cx);
@@ -1540,7 +1738,22 @@ impl ApiClientStore {
     /// for the entry it belongs to; a stale or unknown `entry_id` is simply
     /// never looked up, so there is nothing to guard against here.
     pub fn record_history_detail(&mut self, entry_id: Uuid, detail: HistoryExchangeDetail) {
+        self.history_body_sizes.retain(|(id, _)| *id != entry_id);
+        self.history_body_sizes
+            .push_back((entry_id, detail.body_bytes()));
         self.history_details.insert(entry_id, detail);
+
+        let mut held: usize = self.history_body_sizes.iter().map(|(_, size)| size).sum();
+        while held > self.max_history_body_bytes
+            && let Some((oldest, size)) = self.history_body_sizes.pop_front()
+        {
+            held -= size;
+            if size > 0
+                && let Some(detail) = self.history_details.get_mut(&oldest)
+            {
+                detail.drop_bodies();
+            }
+        }
     }
 
     /// The full exchange behind a history entry, if it is still recent
@@ -1554,6 +1767,7 @@ impl ApiClientStore {
     pub fn clear_history(&mut self, cx: &mut Context<Self>) {
         self.history.clear();
         self.history_details.clear();
+        self.history_body_sizes.clear();
         cx.emit(ApiClientStoreEvent::HistoryChanged);
         cx.notify();
         self.persist_history(cx);
@@ -1618,10 +1832,238 @@ impl ApiClientStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saving::test_support::RecordedSaves;
+    use crate::saving::{SAVE_AFTER, SAVE_WITHIN};
     use gpui::{AppContext as _, TestAppContext};
 
     fn new_store(cx: &mut TestAppContext) -> Entity<ApiClientStore> {
         cx.new(|cx| ApiClientStore::new(cx))
+    }
+
+    /// A store with one saved request, everything it would write to disk
+    /// recorded, and nothing left to write.
+    fn saving_store(
+        cx: &mut TestAppContext,
+    ) -> (Entity<ApiClientStore>, RequestId, Arc<RecordedSaves>) {
+        let store = new_store(cx);
+        let saves = Arc::new(RecordedSaves::default());
+        let request_id = store.update(cx, |store, cx| {
+            let collection_id = store.create_collection("A".into(), cx);
+            let request_id = store.create_request(collection_id, "Get users".into(), None, cx);
+            store.save_to(saves.clone());
+            request_id
+        });
+        (store, request_id, saves)
+    }
+
+    fn type_url(
+        store: &Entity<ApiClientStore>,
+        request_id: RequestId,
+        url: &str,
+        cx: &mut TestAppContext,
+    ) {
+        store.update(cx, |store, cx| {
+            store.update_request(request_id, cx, |request| request.url = url.to_string());
+        });
+        cx.run_until_parked();
+    }
+
+    fn set_token(
+        store: &Entity<ApiClientStore>,
+        request_id: RequestId,
+        token: &str,
+        cx: &mut TestAppContext,
+    ) {
+        store.update(cx, |store, cx| {
+            store.update_request(request_id, cx, |request| {
+                request.auth = api_client::AuthConfig::Bearer {
+                    token: token.to_string(),
+                };
+            });
+        });
+    }
+
+    fn pause(length: std::time::Duration, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(length);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn typing_is_written_once_when_it_pauses(cx: &mut TestAppContext) {
+        let (store, request_id, saves) = saving_store(cx);
+        for length in 1..=20 {
+            type_url(&store, request_id, &"u".repeat(length), cx);
+            pause(SAVE_AFTER / 10, cx);
+        }
+        assert_eq!(saves.writes_of(StoreFile::Collections).len(), 0);
+
+        pause(SAVE_AFTER, cx);
+        let writes = saves.writes_of(StoreFile::Collections);
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].contains(&format!("\"{}\"", "u".repeat(20))));
+
+        pause(SAVE_WITHIN * 2, cx);
+        assert_eq!(
+            saves.writes_of(StoreFile::Collections).len(),
+            1,
+            "nothing changed since, so nothing is written again"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_that_never_pauses_is_still_written(cx: &mut TestAppContext) {
+        let (store, request_id, saves) = saving_store(cx);
+        let step = SAVE_AFTER / 2;
+        let steps = (SAVE_WITHIN.as_millis() / step.as_millis()) as usize;
+        for length in 1..=steps + 1 {
+            type_url(&store, request_id, &"u".repeat(length), cx);
+            pause(step, cx);
+        }
+        assert_eq!(saves.writes_of(StoreFile::Collections).len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_last_edit_survives_quitting(cx: &mut TestAppContext) {
+        let (store, request_id, saves) = saving_store(cx);
+        cx.executor().set_block_on_ticks(usize::MAX..=usize::MAX);
+        type_url(&store, request_id, "https://last.example.com", cx);
+        set_token(&store, request_id, "last-token", cx);
+        store.update(cx, |store, cx| {
+            store.create_environment("Last environment".into(), cx);
+        });
+
+        cx.update(|cx| cx.shutdown());
+
+        let collections = saves.writes_of(StoreFile::Collections);
+        assert!(
+            collections
+                .last()
+                .expect("written")
+                .contains("https://last.example.com")
+        );
+        assert!(
+            !collections.last().expect("written").contains("last-token"),
+            "a secret never goes into the file"
+        );
+        assert!(
+            saves
+                .writes_of(StoreFile::Environments)
+                .last()
+                .expect("written")
+                .contains("Last environment")
+        );
+        assert_eq!(
+            saves.secrets(),
+            vec![(
+                request_credentials_url(request_id),
+                (String::new(), b"last-token".to_vec())
+            )]
+        );
+    }
+
+    #[gpui::test]
+    fn a_write_that_failed_is_made_again(cx: &mut TestAppContext) {
+        let (store, request_id, saves) = saving_store(cx);
+        saves.fail_file_writes(true);
+        type_url(&store, request_id, "https://kept.example.com", cx);
+        pause(SAVE_AFTER, cx);
+        assert!(saves.writes_of(StoreFile::Collections).is_empty());
+
+        saves.fail_file_writes(false);
+        store.update(cx, |store, cx| store.save_now(cx));
+        cx.run_until_parked();
+        assert!(saves.writes_of(StoreFile::Collections)[0].contains("https://kept.example.com"));
+    }
+
+    #[gpui::test]
+    fn only_a_changed_secret_is_written(cx: &mut TestAppContext) {
+        let (store, first, saves) = saving_store(cx);
+        let second = store.update(cx, |store, cx| {
+            let collection_id = store.collections[0].id;
+            store.create_request(collection_id, "Second".into(), None, cx)
+        });
+        set_token(&store, first, "one", cx);
+        set_token(&store, second, "two", cx);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(saves.secrets().len(), 2);
+
+        type_url(&store, first, "https://example.com", cx);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(saves.secrets().len(), 2, "no secret changed");
+
+        set_token(&store, second, "three", cx);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(
+            saves.secrets()[2..],
+            [(
+                request_credentials_url(second),
+                (String::new(), b"three".to_vec())
+            )]
+        );
+    }
+
+    fn detail_holding(bytes: usize) -> HistoryExchangeDetail {
+        HistoryExchangeDetail {
+            request: api_client::ResolvedRequest {
+                method: "GET".into(),
+                url: "https://api.example.com".into(),
+                headers: Vec::new(),
+                body: None,
+            },
+            outcome: HistoryExchangeOutcome::Success(crate::response_view::ResponseData {
+                status: 200,
+                status_text: "OK".into(),
+                elapsed_ms: 1,
+                size_bytes: bytes,
+                headers: vec![("X-Kept".into(), "yes".into())],
+                body: vec![b'x'; bytes],
+                cookies: Vec::new(),
+                timings: api_client::Timings::default(),
+            }),
+            environment_name: None,
+            bodies_dropped: false,
+        }
+    }
+
+    #[gpui::test]
+    fn the_oldest_bodies_go_first_and_their_entries_stay(cx: &mut TestAppContext) {
+        let store = new_store(cx);
+        store.update(cx, |store, cx| {
+            store.keep_history_bodies_within(100);
+            let ids: Vec<Uuid> = (0..4)
+                .map(|_| {
+                    let entry = HistoryEntry::new(
+                        RequestId::new_v4(),
+                        "GET".into(),
+                        "https://api.example.com".into(),
+                        Some(200),
+                        0,
+                    );
+                    let id = entry.id;
+                    store.record_history_detail(id, detail_holding(40));
+                    store.record_history_entry(entry, cx);
+                    id
+                })
+                .collect();
+
+            assert_eq!(store.history.len(), 4);
+            let dropped: Vec<bool> = ids
+                .iter()
+                .map(|id| {
+                    let detail = store
+                        .history_detail(*id)
+                        .expect("the entry keeps its detail");
+                    let HistoryExchangeOutcome::Success(response) = &detail.outcome else {
+                        panic!("recorded as a success");
+                    };
+                    assert_eq!(response.size_bytes, 40);
+                    assert_eq!(response.headers.len(), 1);
+                    assert_eq!(response.body.is_empty(), detail.bodies_dropped);
+                    detail.bodies_dropped
+                })
+                .collect();
+            assert_eq!(dropped, vec![true, true, false, false]);
+        });
     }
 
     /// A collection is the outermost folder of this panel, and the row a reader
@@ -2681,5 +3123,30 @@ mod tests {
         let missing = RequestId::new_v4();
         let duplicate = store.update(cx, |store, cx| store.duplicate_request(missing, cx));
         assert!(duplicate.is_none());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_beside_the_new_one() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("api_collections.json");
+
+        let missing = load_from_disk::<StoredCollections>(&path);
+        assert!(missing.writable);
+        assert!(missing.value.requests.is_empty());
+
+        std::fs::write(&path, b"{\"collections\": [").expect("written");
+        let broken = load_from_disk::<StoredCollections>(&path);
+        assert!(broken.writable);
+        assert!(broken.value.collections.is_empty());
+        assert!(!path.exists());
+        let kept = std::fs::read_dir(directory.path())
+            .expect("listed")
+            .map(|entry| entry.expect("an entry").path())
+            .collect::<Vec<_>>();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            std::fs::read(&kept[0]).expect("read"),
+            b"{\"collections\": ["
+        );
     }
 }

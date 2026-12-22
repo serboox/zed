@@ -297,6 +297,12 @@ fn written_or_nothing(editor: &Entity<Editor>, cx: &App) -> Option<String> {
     }
 }
 
+/// As many lines as `str::lines` would give for the text, without copying it.
+fn line_count(editor: &Entity<Editor>, cx: &App) -> u32 {
+    let end = editor.read(cx).buffer().read(cx).snapshot(cx).max_point();
+    (end.row + u32::from(end.column > 0)).max(1)
+}
+
 fn new_single_line_editor(
     placeholder: &'static str,
     initial_value: &str,
@@ -2551,9 +2557,11 @@ impl RequestView {
         // than when it was asked for: choosing an environment is not sending
         // anything to it, and Send is what the reader presses when they mean it.
         if let Some((base, against)) = what_send_compares(&request, self.store.read(cx)) {
+            self.store.update(cx, |store, cx| store.save_now(cx));
             self.compare_across_environments(base, against, window, cx);
             return;
         }
+        self.store.update(cx, |store, cx| store.save_now(cx));
         let client = self.store.read(cx).http_client.clone();
 
         self.send_state = SendState::Sending;
@@ -2728,6 +2736,7 @@ impl RequestView {
                                 request: resolved,
                                 outcome: HistoryExchangeOutcome::Success(response_for_history),
                                 environment_name,
+                                bodies_dropped: false,
                             },
                         );
                         store.record_history_entry(entry, cx);
@@ -2756,6 +2765,7 @@ impl RequestView {
                                 request: resolved,
                                 outcome: HistoryExchangeOutcome::Error(message_for_history),
                                 environment_name,
+                                bodies_dropped: false,
                             },
                         );
                         store.record_history_entry(entry, cx);
@@ -4483,14 +4493,27 @@ impl RequestView {
                     .into_any_element()
             }
             RequestTab::Examples => {
-                let examples: Vec<SavedExample> = self
+                // Only what the rows show: an example holds a whole response.
+                let examples: Vec<(api_client::ExampleId, String, u16, String)> = self
                     .store
                     .read(cx)
                     .requests
                     .iter()
-                    .find(|r| r.id == self.request_id)
-                    .map(|r| r.examples.clone())
-                    .unwrap_or_default();
+                    .filter(|request| request.id == self.request_id)
+                    .flat_map(|request| &request.examples)
+                    .map(|example| {
+                        (
+                            example.id,
+                            example.name.clone(),
+                            example.response_status,
+                            format!(
+                                "{} {}",
+                                example.request_method.as_str(),
+                                example.request_url
+                            ),
+                        )
+                    })
+                    .collect();
                 if examples.is_empty() {
                     return Label::new(
                         "No saved examples yet -- send a request, then use \"Save as Example\" \
@@ -4501,11 +4524,10 @@ impl RequestView {
                     .into_any_element();
                 }
                 let mut list = v_flex().gap_1();
-                for example in examples {
-                    let example_id = example.id;
-                    let status_color = if (200..300).contains(&example.response_status) {
+                for (example_id, name, response_status, request_line) in examples {
+                    let status_color = if (200..300).contains(&response_status) {
                         Color::Success
-                    } else if (400..600).contains(&example.response_status) {
+                    } else if (400..600).contains(&response_status) {
                         Color::Error
                     } else {
                         Color::Warning
@@ -4523,20 +4545,16 @@ impl RequestView {
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .child(Label::new(example.name.clone()).size(LabelSize::Small))
+                                    .child(Label::new(name).size(LabelSize::Small))
                                     .child(
-                                        Label::new(example.response_status.to_string())
+                                        Label::new(response_status.to_string())
                                             .size(LabelSize::Small)
                                             .color(status_color),
                                     )
                                     .child(
-                                        Label::new(format!(
-                                            "{} {}",
-                                            example.request_method.as_str(),
-                                            example.request_url
-                                        ))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
+                                        Label::new(request_line)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
                                     ),
                             )
                             .child(
@@ -4910,7 +4928,7 @@ impl RequestView {
                         // which the `response_region` wrapper in `render`
                         // then caps at the remaining window space and scrolls
                         // once it doesn't fit.
-                        let line_count = editor.read(cx).text(cx).lines().count().max(1);
+                        let line_count = line_count(&editor, cx);
                         let content_height = line_height * line_count as f32 + px(24.);
                         column
                             .child(
@@ -5012,6 +5030,10 @@ impl Item for RequestView {
     }
 
     fn to_item_events(_event: &Self::Event, _f: &mut dyn FnMut(ItemEvent)) {}
+
+    fn on_removed(&self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.save_now(cx));
+    }
 }
 
 impl Render for RequestView {
@@ -5873,6 +5895,8 @@ impl Render for CodeSnippetModal {
 mod tests {
     use super::*;
     use crate::response_dock::ResponseDockDisplay;
+    use crate::saving::test_support::RecordedSaves;
+    use crate::saving::{SAVE_AFTER, StoreFile};
     use crate::store::ApiClientStore;
     use gpui::{TestAppContext, VisualTestContext};
     use project::Project;
@@ -6897,6 +6921,103 @@ mod tests {
             let request = store.requests.iter().find(|r| r.id == request_id).unwrap();
             assert_eq!(request.url, "https://api.example.com/users");
         });
+    }
+
+    fn record_saves(
+        store: &Entity<ApiClientStore>,
+        cx: &mut VisualTestContext,
+    ) -> std::sync::Arc<RecordedSaves> {
+        let saves = std::sync::Arc::new(RecordedSaves::default());
+        store.update(cx, |store, _| store.save_to(saves.clone()));
+        saves
+    }
+
+    fn type_into_the_address_bar(
+        view: &Entity<RequestView>,
+        text: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        view.update_in(cx, |view, window, cx| {
+            view.url_editor.update(cx, |editor, cx| {
+                editor.focus_handle(cx).focus(window, cx);
+            });
+        });
+        cx.simulate_input(text);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn typing_an_address_does_not_write_a_file_per_key(cx: &mut TestAppContext) {
+        let (store, _request_id, view, mut cx) = build_request_view(cx).await;
+        let saves = record_saves(&store, &mut cx);
+
+        type_into_the_address_bar(&view, "https://api.example.com/users", &mut cx);
+        assert_eq!(saves.writes_of(StoreFile::Collections).len(), 0);
+
+        cx.executor().advance_clock(SAVE_AFTER);
+        cx.run_until_parked();
+        let writes = saves.writes_of(StoreFile::Collections);
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].contains("https://api.example.com/users"));
+    }
+
+    #[gpui::test]
+    async fn closing_the_window_saves_the_last_edit(cx: &mut TestAppContext) {
+        let (store, _request_id, view, mut cx) = build_request_view(cx).await;
+        let saves = record_saves(&store, &mut cx);
+
+        type_into_the_address_bar(&view, "https://last.example.com", &mut cx);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+
+        let writes = saves.writes_of(StoreFile::Collections);
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].contains("https://last.example.com"));
+    }
+
+    #[gpui::test]
+    async fn closing_the_tab_saves_the_last_edit(cx: &mut TestAppContext) {
+        let (store, workspace, view, mut cx) = build_request_view_in_workspace(cx).await;
+        let saves = record_saves(&store, &mut cx);
+
+        type_into_the_address_bar(&view, "https://last.example.com", &mut cx);
+        let view_id = view.entity_id();
+        drop(view);
+        let pane = workspace.read_with(&cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(&mut cx, |pane, window, cx| {
+            pane.close_item_by_id(view_id, SaveIntent::Close, window, cx)
+        })
+        .await
+        .expect("the tab closes");
+        cx.run_until_parked();
+
+        let writes = saves.writes_of(StoreFile::Collections);
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].contains("https://last.example.com"));
+    }
+
+    #[gpui::test]
+    async fn the_response_is_as_tall_as_its_lines(cx: &mut TestAppContext) {
+        let (_store, _request_id, view, mut cx) = build_request_view(cx).await;
+        for text in [
+            "",
+            "one",
+            "one\n",
+            "one\ntwo",
+            "one\n\n",
+            "\n",
+            "one\r\ntwo\n",
+        ] {
+            view.update_in(&mut cx, |view, window, cx| {
+                view.raw_body_editor
+                    .update(cx, |editor, cx| editor.set_text(text, window, cx));
+                assert_eq!(
+                    line_count(&view.raw_body_editor, cx) as usize,
+                    text.lines().count().max(1),
+                    "{text:?}"
+                );
+            });
+        }
     }
 
     #[test]

@@ -1,6 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -10,9 +12,12 @@ use sqlez::connection::Connection;
 use sqlez::statement::Statement;
 
 use crate::definitions::{self, Announced, Definition, Signature, Standing, Takes};
-use crate::languages::{self, Readable};
+use crate::inventory::{self, Found, Looked, StockWriting};
+use crate::languages::{self, Readable, Shipped};
 use crate::measure;
+use crate::modules::{self, InOneFile};
 use crate::per_language;
+use crate::refresh;
 use crate::said::{Said, What};
 use crate::targets;
 use crate::walk;
@@ -36,6 +41,8 @@ const A_ROUND: usize = 256;
 /// second index over the file column would spend a fifth of it.
 pub struct Symbols {
     pub(crate) connection: Connection,
+    /// How many times others had written the store when that was last asked.
+    written_by_others: Cell<Option<i64>>,
 }
 
 /// How far the write-ahead log beside a store is let grow before the space is
@@ -269,7 +276,8 @@ const EVERY_DEFINITION: &str = "SELECT files.path, symbols.name, kinds.name, sym
 /// The same without the signatures, which a search never shows: it is read again
 /// on every save, and for every declaration of the project.
 const EVERY_DEFINITION_TO_SEARCH: &str = "SELECT files.path, symbols.name, kinds.name,
-            symbols.line, languages.name, symbols.standing, owners.name, NULL, NULL, NULL
+            symbols.line, languages.name, symbols.standing, owners.name, NULL, NULL, NULL,
+            symbols.file
      FROM symbols
      JOIN files ON files.id = symbols.file
      JOIN kinds ON kinds.id = symbols.kind
@@ -295,7 +303,47 @@ fn written_in_the_family() -> String {
 /// Which arrangement of tables this version reads. Raised whenever a column
 /// changes meaning or leaves, so a store written before the change is rebuilt
 /// from the files rather than read as though it agreed.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
+
+const EVERY_TABLE: [&str; 15] = [
+    "symbols",
+    "files",
+    "kinds",
+    "languages",
+    "occurrences",
+    "locals",
+    "gated",
+    "placement",
+    "imports",
+    "members",
+    "bases",
+    "said",
+    "type_names",
+    "fingerprints",
+    "stock",
+];
+
+/// Every question resolution asks is asked by name, and none of the tables is
+/// keyed by one. Measured before these existed: a single question took 192 ms,
+/// because each of the five lookups walked the whole table -- 182,171 symbols
+/// in this project. The store is 99 MB without them; what they buy is the
+/// difference between a question answered while the reader is still moving the
+/// cursor and one that arrives after.
+const INDEXES: [(&str, &str); 10] = [
+    ("symbols_by_name", "symbols (name, standing)"),
+    ("occurrences_by_name", "occurrences (name)"),
+    ("locals_by_name", "locals (name)"),
+    ("members_by_name", "members (name)"),
+    ("imports_by_name", "imports (name)"),
+    (
+        "symbols_by_owner",
+        "symbols (owner) WHERE owner IS NOT NULL",
+    ),
+    ("bases_by_type", "bases (type)"),
+    ("bases_by_base", "bases (base)"),
+    ("placement_by_unit", "placement (unit)"),
+    ("said_by_means", "said (means)"),
+];
 
 impl Symbols {
     /// Opens the symbols kept at `path`, creating them if there are none.
@@ -330,7 +378,10 @@ impl Symbols {
             "the store could not be opened a second time for reading"
         );
         run(&connection, "PRAGMA query_only = ON").context("opening the store for reading")?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            written_by_others: Cell::new(None),
+        })
     }
 
     /// Symbols that live only as long as the process, for tests.
@@ -339,7 +390,10 @@ impl Symbols {
     }
 
     fn of(connection: Connection) -> Result<Self> {
-        let store = Self { connection };
+        let store = Self {
+            connection,
+            written_by_others: Cell::new(None),
+        };
         // Before the tables are made, not after: a migration that throws away
         // what an older version wrote has to run while those tables are still
         // the old ones, or it drops the ones just created and leaves the store
@@ -495,37 +549,54 @@ impl Symbols {
                  PRIMARY KEY (file, place)
              ) STRICT, WITHOUT ROWID;",
             // What the files of a dependency looked like when they were read,
-            // under whatever name their reader gave them. Empty for a project,
-            // whose files are watched.
+            // under whatever name their reader gave them. For a project, only
+            // which program read it.
             "CREATE TABLE IF NOT EXISTS fingerprints (
                  name TEXT PRIMARY KEY,
                  fingerprint TEXT NOT NULL
+             ) STRICT, WITHOUT ROWID;",
+            // What every file of a project looked like when it was last read,
+            // those of no language among them: that a file is of none is worth
+            // as little to find out again. Apart from `files`, which holds only
+            // what the index can be asked about.
+            "CREATE TABLE IF NOT EXISTS stock (
+                 path TEXT PRIMARY KEY,
+                 bytes INTEGER NOT NULL,
+                 changed_at INTEGER NOT NULL,
+                 touched_at INTEGER NOT NULL,
+                 settled INTEGER NOT NULL,
+                 contents BLOB
              ) STRICT, WITHOUT ROWID;",
         ] {
             run(&self.connection, statement).context("preparing the symbol tables")?;
         }
 
-        // Every question resolution asks is asked by name, and none of these
-        // tables is keyed by one. Measured before these existed: a single
-        // question took 192 ms, because each of the five lookups walked the
-        // whole table -- 182,171 symbols in this project. The store is 99 MB
-        // without them; what they buy is the difference between a question
-        // answered while the reader is still moving the cursor and one that
-        // arrives after.
-        for statement in [
-            "CREATE INDEX IF NOT EXISTS symbols_by_name ON symbols (name, standing)",
-            "CREATE INDEX IF NOT EXISTS occurrences_by_name ON occurrences (name)",
-            "CREATE INDEX IF NOT EXISTS locals_by_name ON locals (name)",
-            "CREATE INDEX IF NOT EXISTS members_by_name ON members (name)",
-            "CREATE INDEX IF NOT EXISTS imports_by_name ON imports (name)",
-            "CREATE INDEX IF NOT EXISTS symbols_by_owner ON symbols (owner)
-             WHERE owner IS NOT NULL",
-            "CREATE INDEX IF NOT EXISTS bases_by_type ON bases (type)",
-            "CREATE INDEX IF NOT EXISTS bases_by_base ON bases (base)",
-            "CREATE INDEX IF NOT EXISTS placement_by_unit ON placement (unit)",
-            "CREATE INDEX IF NOT EXISTS said_by_means ON said (means)",
-        ] {
-            run(&self.connection, statement).context("indexing what is asked for by name")?;
+        self.index_by_name()
+    }
+
+    fn index_by_name(&self) -> Result<()> {
+        for (name, what) in INDEXES {
+            run(
+                &self.connection,
+                &format!("CREATE INDEX IF NOT EXISTS {name} ON {what}"),
+            )
+            .context("indexing what is asked for by name")?;
+        }
+        Ok(())
+    }
+
+    /// Empties the store to be filled anew, in the transaction that fills it.
+    ///
+    /// The indexes go too. Written along with the rows they are most of what
+    /// filling a store costs, each name landing in another place of them, and
+    /// they end up half empty; made at the end they are sorted once.
+    fn clear(&self) -> Result<()> {
+        for (name, _) in INDEXES {
+            run(&self.connection, &format!("DROP INDEX IF EXISTS {name}"))
+                .context("clearing the store")?;
+        }
+        for table in EVERY_TABLE {
+            run(&self.connection, &format!("DELETE FROM {table}")).context("clearing the store")?;
         }
         Ok(())
     }
@@ -559,23 +630,9 @@ impl Symbols {
         // Every table, because they refer to one another by number: a file's
         // rows kept while the numbers they point at are handed out afresh would
         // be read as some other file's.
-        for statement in [
-            "DROP TABLE IF EXISTS symbols",
-            "DROP TABLE IF EXISTS files",
-            "DROP TABLE IF EXISTS kinds",
-            "DROP TABLE IF EXISTS languages",
-            "DROP TABLE IF EXISTS occurrences",
-            "DROP TABLE IF EXISTS locals",
-            "DROP TABLE IF EXISTS gated",
-            "DROP TABLE IF EXISTS placement",
-            "DROP TABLE IF EXISTS imports",
-            "DROP TABLE IF EXISTS members",
-            "DROP TABLE IF EXISTS bases",
-            "DROP TABLE IF EXISTS said",
-            "DROP TABLE IF EXISTS type_names",
-            "DROP TABLE IF EXISTS fingerprints",
-        ] {
-            run(&self.connection, statement).context("clearing what an older store held")?;
+        for table in EVERY_TABLE {
+            run(&self.connection, &format!("DROP TABLE IF EXISTS {table}"))
+                .context("clearing what an older store held")?;
         }
         run(
             &self.connection,
@@ -590,6 +647,22 @@ impl Symbols {
         let mut statement = Statement::prepare(&self.connection, "PRAGMA user_version")?;
         let held = statement.maybe(|row| row.column_int64(0))?;
         Ok(held.unwrap_or_default() as u32)
+    }
+
+    /// Whether anything but this has written the store since the last time this
+    /// was asked, as another window over the same project does. What is kept in
+    /// memory of the store is then no longer what it says.
+    pub fn was_written_by_others(&self) -> Result<bool> {
+        let mut statement = Statement::prepare(&self.connection, "PRAGMA data_version")?;
+        let now = statement.maybe(|row| row.column_int64(0))?;
+        Ok(self.written_by_others.replace(now) != now)
+    }
+
+    /// How many rows have been written through this, for as long as it is open.
+    pub(crate) fn rows_written(&self) -> Result<u64> {
+        let mut statement = Statement::prepare(&self.connection, "SELECT total_changes()")?;
+        let counted = statement.maybe(|row| row.column_int64(0))?;
+        Ok(counted.unwrap_or_default() as u64)
     }
 
     pub(crate) fn fingerprint_of(&self, name: &str) -> Result<Option<String>> {
@@ -1438,6 +1511,12 @@ fn read_definition(row: &mut Statement) -> Result<Definition> {
     })
 }
 
+/// Reads a definition of [`EVERY_DEFINITION_TO_SEARCH`] with the number of the
+/// file it is in.
+fn read_numbered(row: &mut Statement) -> Result<(i64, Definition)> {
+    Ok((row.column_int64(10)?, read_definition(row)?))
+}
+
 /// Reads `what`, `name` and `means`, the first three columns.
 fn read_said(row: &mut Statement) -> Result<Option<Said>> {
     let Some(what) = What::numbered(row.column_int64(0)?) else {
@@ -1878,9 +1957,12 @@ impl<'a> Dictionary<'a> {
         self.add.exec()?;
         self.find.reset();
         self.find.bind_text(1, name)?;
-        self.find
+        let number = self
+            .find
             .maybe(|row| row.column_int64(0))?
-            .context("a name just written to a dictionary is not in it")
+            .context("a name just written to a dictionary is not in it")?;
+        self.numbered.insert(name.to_string(), number);
+        Ok(number)
     }
 
     fn forget(&mut self, number: i64) -> Result<()> {
@@ -1892,44 +1974,28 @@ impl<'a> Dictionary<'a> {
     }
 }
 
-/// Reads the project and fills the store with its symbols.
+/// Reads the project and fills the store with its symbols, in the place of
+/// whatever it held.
 ///
 /// `cores` is how many threads the pass may use, and the whole pass is one
 /// transaction: an index built halfway is worse than one not built at all.
 pub fn build(root: &Path, cores: usize, into: &Symbols) -> Result<Built> {
+    build_from(root, cores, into, &walk::files_under(root))
+}
+
+/// The same from the files somebody else has listed.
+pub(crate) fn build_from(
+    root: &Path,
+    cores: usize,
+    into: &Symbols,
+    files: &[PathBuf],
+) -> Result<Built> {
     let started = Instant::now();
-    let (readable, refused) = languages::readable();
     anyhow::ensure!(
-        !readable.is_empty(),
+        !Shipped::languages().is_empty(),
         "no built-in language has an outline query to run"
     );
-    for trouble in &refused {
-        log::warn!("outline query left out of the build -- {trouble}");
-    }
-
-    let claimed = languages::suffixes_of(&readable);
-    let readings: Vec<(std::path::PathBuf, usize)> = walk::files_under(root)
-        .into_iter()
-        .filter_map(|path| {
-            let name = path.file_name()?.to_str()?;
-            let language = match languages::claimant(name, &claimed) {
-                Some(language) => language,
-                // A file no suffix claims may still say what it is on its first
-                // line, and most of a repository's shell scripts do exactly
-                // that. Reading that line is only paid for by the files nothing
-                // else claimed.
-                None => {
-                    languages::claimant_by_first_line(&languages::first_line_of(&path)?, &readable)?
-                }
-            };
-            Some((path, language))
-        })
-        .collect();
-
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cores)
-        .build()
-        .context("building the pool the pass runs on")?;
+    let pool = refresh::background_pool(cores)?;
 
     let mut built = Built {
         cores,
@@ -1940,51 +2006,67 @@ pub fn build(root: &Path, cores: usize, into: &Symbols) -> Result<Built> {
     // being read one at a time, and reading them again to find out would
     // double the most expensive part of the build.
     let mut declared: Vec<(String, Vec<Definition>)> = Vec::new();
-    let mut still_there: HashSet<String> = HashSet::with_capacity(readings.len());
+    let mut in_modules: HashMap<String, InOneFile> = HashMap::new();
+    let nothing_held = HashMap::new();
     into.in_one_transaction(|store| {
-        let mut writing = Writing::on(&store.connection)?;
-        let mut facts = FactWriting::on(&store.connection)?;
-        for round in readings.chunks(A_ROUND) {
-            let reading_started = Instant::now();
-            let read: Vec<Read> = pool.install(|| {
-                round
-                    .par_iter()
-                    .filter_map(|(path, language)| read_one(root, path, readable.get(*language)?))
-                    .collect()
-            });
-            built.reading += reading_started.elapsed();
+        store.clear()?;
+        {
+            let mut writing = Writing::on(&store.connection)?;
+            let mut facts = FactWriting::on(&store.connection)?;
+            let mut stock = StockWriting::on(store)?;
+            for round in files.chunks(A_ROUND) {
+                let reading_started = Instant::now();
+                let looked: Vec<Looked> = pool.install(|| {
+                    round
+                        .par_iter()
+                        .filter_map(|path| inventory::look_at(root, path, &nothing_held))
+                        .collect()
+                });
+                built.reading += reading_started.elapsed();
 
-            let writing_started = Instant::now();
-            for one in read {
-                built.files += 1;
-                built.symbols += one.found.len();
-                built.bytes += one.bytes;
-                still_there.insert(one.path.clone());
-                writing.replace(&one.path, &one.found)?;
-                facts.replace(&one.path, &one.facts)?;
-                if one.is_rust() {
-                    declared.push((one.path, one.found));
+                let writing_started = Instant::now();
+                for Looked { path, found, .. } in looked {
+                    match found {
+                        Found::Reads(one, held) => {
+                            built.files += 1;
+                            built.symbols += one.found.len();
+                            built.bytes += one.bytes;
+                            writing.replace(&path, &one.found)?;
+                            facts.replace(&path, &one.facts)?;
+                            stock.remember(&path, &held)?;
+                            if one.is_rust() {
+                                in_modules.extend(one.in_modules.map(|read| (path.clone(), read)));
+                                declared.push((path, one.found));
+                            }
+                        }
+                        Found::OfNoLanguage(held) => stock.remember(&path, &held)?,
+                        Found::AsHeld | Found::SaysTheSame(_) | Found::CannotBeRead => {}
+                    }
                 }
-            }
-            built.writing += writing_started.elapsed();
-        }
-
-        // What an earlier session recorded and this walk did not meet: a file
-        // deleted, moved or newly ignored while nothing was watching.
-        for path in store.file_paths()? {
-            if !still_there.contains(&path) {
-                writing.forget(&path)?;
+                built.writing += writing_started.elapsed();
             }
         }
 
         // Inside the same transaction, so that whoever reads the store while
         // this runs never meets files whose occurrences point nowhere yet.
-        if let Some(rust) = readable
-            .iter()
-            .find(|language| language.name == targets::ARRANGED_BY_MODULES)
-        {
-            targets::resolve_the_whole_project(root, rust, store, &declared)?;
+        if !declared.is_empty() {
+            let rust = languages::readable_named(targets::ARRANGED_BY_MODULES)?;
+            targets::resolve_the_whole_project(
+                &mut modules::Files {
+                    root,
+                    rust,
+                    all_files: &modules::rust_files_among(root, files, rust),
+                    already_read: std::mem::take(&mut in_modules),
+                },
+                store,
+                &declared,
+            )?;
         }
+
+        let writing_started = Instant::now();
+        store.index_by_name()?;
+        inventory::sign(store)?;
+        built.writing += writing_started.elapsed();
         Ok(())
     })?;
 
@@ -2001,6 +2083,8 @@ pub(crate) struct Read {
     /// Without where the file sits and what its names resolve to: neither is
     /// known from one file.
     pub(crate) facts: FileFacts,
+    /// What a module tree takes from the file, where it is one of Rust.
+    in_modules: Option<InOneFile>,
 }
 
 impl Read {
@@ -2009,27 +2093,34 @@ impl Read {
     }
 }
 
-/// Reads one file and finds its definitions. `None` for a file that cannot be
-/// read or parsed at all: one file fewer, not a reason to abandon the pass.
-pub(crate) fn read_one(root: &Path, path: &Path, language: &Readable) -> Option<Read> {
-    let contents = std::fs::read(path).ok()?;
-    let named = path.strip_prefix(root).ok()?;
-    let named = named.to_string_lossy().replace('\\', "/");
+/// Finds what the contents of one file say. `None` for a file that cannot be
+/// parsed at all: one file fewer, not a reason to abandon the pass.
+pub(crate) fn read(named: &str, contents: &[u8], language: &Readable) -> Option<Read> {
     let mut parser = tree_sitter::Parser::new();
-    let found = definitions::in_file(&named, &contents, language, &mut parser).ok()?;
-    // Read in the same pass rather than in one of its own: a second walk over
-    // the project to work out what its names resolve to would be a second walk
-    // over the project. The parse is still this file's second -- sharing one
-    // between the outline query and the references query is the next saving,
-    // and one the cost gate will say whether to take.
-    let resolution = crate::references::resolution_in_file(&named, &contents)
-        .ok()
-        .flatten()
+    parser.set_language(&language.grammar).ok()?;
+    // One tree for every question asked of the file, parsing being the most of
+    // what a file costs.
+    let tree = languages::parsed(&mut parser, &language.name, contents);
+    let found = tree
+        .as_ref()
+        .map(|tree| definitions::in_tree(named, contents, language, tree))
         .unwrap_or_default();
+    let resolution = tree
+        .as_ref()
+        .and_then(|tree| {
+            crate::references::resolution_in_parsed(named, &language.name, contents, tree)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default();
+    let in_modules = tree
+        .filter(|_| language.name == targets::ARRANGED_BY_MODULES)
+        .map(|tree| InOneFile::read(tree.root_node(), contents));
     Some(Read {
-        path: named,
+        path: named.to_string(),
         bytes: contents.len() as u64,
         found,
+        in_modules,
         facts: FileFacts {
             language: Some(language.name.clone()),
             occurrences: resolution
@@ -2059,18 +2150,26 @@ pub(crate) fn read_one(root: &Path, path: &Path, language: &Readable) -> Option<
 /// kept as they were written, paths and kinds once each, and every name carries
 /// the set of letters it contains so a query that cannot possibly match is
 /// rejected without looking at the name at all.
+#[derive(Default)]
 pub struct Catalogue {
-    paths: Vec<Box<str>>,
-    kinds: Vec<Box<str>>,
-    languages: Vec<Box<str>>,
-    owners: Vec<Box<str>>,
+    /// By the number the store gives each, which is the order it hands them
+    /// out in, so that a file put in later is where a catalogue read from
+    /// nothing would have it.
+    files: BTreeMap<i64, CataloguedFile>,
+    kinds: Interned,
+    languages: Interned,
+    owners: Interned,
+    count: usize,
+}
+
+struct CataloguedFile {
+    path: Box<str>,
     entries: Vec<Entry>,
 }
 
 struct Entry {
     name: Box<str>,
     letters: CharBag,
-    path: u32,
     kind: u32,
     language: u32,
     line: u32,
@@ -2078,53 +2177,128 @@ struct Entry {
     owner: Option<u32>,
 }
 
+/// What a pass over some files changes in a [`Catalogue`].
+#[derive(Debug, Default)]
+pub struct CatalogueChanges {
+    left: HashSet<String>,
+    arrived: Vec<(i64, Definition)>,
+}
+
+impl CatalogueChanges {
+    /// Reads what the store holds of these files now, which for a file that is
+    /// gone is nothing.
+    pub fn read_from<'a>(
+        store: &Symbols,
+        files: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Self> {
+        let mut statement = Statement::prepare(
+            &store.connection,
+            format!(
+                "{EVERY_DEFINITION_TO_SEARCH}
+                 WHERE symbols.file = (SELECT id FROM files WHERE path = ?)
+                 ORDER BY symbols.place"
+            ),
+        )?;
+        let mut changes = Self::default();
+        for path in files {
+            statement.reset();
+            statement.bind_text(1, path)?;
+            changes.arrived.extend(statement.map(read_numbered)?);
+            changes.left.insert(path.clone());
+        }
+        Ok(changes)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.left.is_empty()
+    }
+}
+
 impl Catalogue {
     /// Takes a catalogue over symbols already in hand.
     pub fn of(symbols: impl IntoIterator<Item = Definition>) -> Self {
-        let mut paths = Interned::default();
-        let mut kinds = Interned::default();
-        let mut languages = Interned::default();
-        let mut owners = Interned::default();
-        let mut entries = Vec::new();
+        let mut catalogue = Self::default();
+        let mut numbered: HashMap<String, i64> = HashMap::new();
         for one in symbols {
-            entries.push(Entry {
-                letters: CharBag::from(one.name.as_str()),
-                name: one.name.into_boxed_str(),
-                path: paths.of(one.path),
-                kind: kinds.of(one.kind),
-                language: languages.of(one.language),
-                line: one.line,
-                standing: one.standing,
-                owner: one.owner.map(|owner| owners.of(owner)),
-            });
+            let next = numbered.len() as i64;
+            let file = *numbered.entry(one.path.clone()).or_insert(next);
+            catalogue.add(file, one);
         }
-        Self {
-            paths: paths.held,
-            kinds: kinds.held,
-            languages: languages.held,
-            owners: owners.held,
-            entries,
-        }
+        catalogue
     }
 
     /// Takes a catalogue over everything a store holds.
     pub fn read_from(store: &Symbols) -> Result<Self> {
-        Ok(Self::of(store.everything()?))
+        let mut statement = Statement::prepare(
+            &store.connection,
+            format!("{EVERY_DEFINITION_TO_SEARCH} ORDER BY symbols.file, symbols.place"),
+        )?;
+        let mut catalogue = Self::default();
+        statement.map(|row| {
+            let (file, one) = read_numbered(row)?;
+            catalogue.add(file, one);
+            Ok(())
+        })?;
+        Ok(catalogue)
+    }
+
+    /// Puts in what some files declare now, in the place of what they did.
+    pub fn bring_in_line(&mut self, changes: CatalogueChanges) {
+        let count = &mut self.count;
+        self.files.retain(|_, file| {
+            let stays = !changes.left.contains(&*file.path);
+            if !stays {
+                *count -= file.entries.len();
+            }
+            stays
+        });
+        for (file, one) in changes.arrived {
+            self.add(file, one);
+        }
+    }
+
+    fn add(&mut self, file: i64, one: Definition) {
+        let entry = Entry {
+            letters: CharBag::from(one.name.as_str()),
+            name: one.name.into_boxed_str(),
+            kind: self.kinds.of(one.kind),
+            language: self.languages.of(one.language),
+            line: one.line,
+            standing: one.standing,
+            owner: one.owner.map(|owner| self.owners.of(owner)),
+        };
+        self.files
+            .entry(file)
+            .or_insert_with(|| CataloguedFile {
+                path: one.path.into_boxed_str(),
+                entries: Vec::new(),
+            })
+            .entries
+            .push(entry);
+        self.count += 1;
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.count == 0
+    }
+
+    /// Every symbol with the number of its file, in the order a store holds
+    /// them.
+    fn entries(&self) -> impl Iterator<Item = (i64, &Entry)> {
+        self.files
+            .iter()
+            .flat_map(|(file, held)| held.entries.iter().map(move |entry| (*file, entry)))
     }
 
     /// The name of every symbol, in the order they are held. What a prepared
     /// list of searches is drawn from, so the searches are of names that really
     /// are in the project.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.entries.iter().map(|entry| entry.name.as_ref())
+        self.entries().map(|(_, entry)| entry.name.as_ref())
     }
 
     /// The symbols whose name contains the query's letters in order, at most
@@ -2146,6 +2320,7 @@ impl Catalogue {
     pub fn names_to_write(&self, language: &str, query: &str, most: usize) -> Vec<Definition> {
         let can_be_named: Vec<bool> = self
             .languages
+            .held
             .iter()
             .map(|held| per_language::share_names(language, held))
             .collect();
@@ -2172,33 +2347,35 @@ impl Catalogue {
             // Nothing to match on, so nothing to prefer: the first of them, in
             // the order the store holds them.
             return self
-                .entries
-                .iter()
-                .filter(|entry| wanted_at_all(entry))
+                .entries()
+                .filter(|(_, entry)| wanted_at_all(entry))
                 .take(most)
-                .map(|entry| self.definition(entry))
+                .map(|(file, entry)| self.definition(file, entry))
                 .collect();
         }
         let letters = CharBag::from(&wanted[..]);
 
-        let mut matched: Vec<&Entry> = self
-            .entries
-            .iter()
-            .filter(|entry| entry.letters.is_superset(letters))
-            .filter(|entry| wanted_at_all(entry))
-            .filter(|entry| holds_in_order(&entry.name, &wanted))
+        let mut matched: Vec<(i64, &Entry)> = self
+            .entries()
+            .filter(|(_, entry)| entry.letters.is_superset(letters))
+            .filter(|(_, entry)| wanted_at_all(entry))
+            .filter(|(_, entry)| holds_in_order(&entry.name, &wanted))
             .collect();
-        util::truncate_to_bottom_n_sorted_by(&mut matched, most, &|one, other| {
-            one.name
-                .len()
-                .cmp(&other.name.len())
-                .then_with(|| one.name.cmp(&other.name))
-                .then_with(|| one.path.cmp(&other.path))
-                .then_with(|| one.line.cmp(&other.line))
-        });
+        util::truncate_to_bottom_n_sorted_by(
+            &mut matched,
+            most,
+            &|(file, one), (other_file, other)| {
+                one.name
+                    .len()
+                    .cmp(&other.name.len())
+                    .then_with(|| one.name.cmp(&other.name))
+                    .then_with(|| file.cmp(other_file))
+                    .then_with(|| one.line.cmp(&other.line))
+            },
+        );
         matched
             .into_iter()
-            .map(|entry| self.definition(entry))
+            .map(|(file, entry)| self.definition(file, entry))
             .collect()
     }
 
@@ -2219,22 +2396,26 @@ impl Catalogue {
         }
         let wanted: Vec<char> = name.chars().map(folded).collect();
         let letters = CharBag::from(&wanted[..]);
-        self.entries
-            .iter()
-            .filter(|entry| entry.letters.is_superset(letters))
-            .filter(|entry| entry.name.as_ref() == name)
-            .map(|entry| self.definition(entry))
+        self.entries()
+            .filter(|(_, entry)| entry.letters.is_superset(letters))
+            .filter(|(_, entry)| entry.name.as_ref() == name)
+            .map(|(file, entry)| self.definition(file, entry))
             .collect()
     }
 
-    fn definition(&self, entry: &Entry) -> Definition {
-        let held = |from: &[Box<str>], at: u32| {
-            from.get(at as usize)
+    fn definition(&self, file: i64, entry: &Entry) -> Definition {
+        let held = |from: &Interned, at: u32| {
+            from.held
+                .get(at as usize)
                 .map(|held| held.to_string())
                 .unwrap_or_default()
         };
         Definition {
-            path: held(&self.paths, entry.path),
+            path: self
+                .files
+                .get(&file)
+                .map(|held| held.path.to_string())
+                .unwrap_or_default(),
             name: entry.name.to_string(),
             kind: held(&self.kinds, entry.kind),
             line: entry.line,
@@ -2249,17 +2430,18 @@ impl Catalogue {
 /// Strings held once and referred to by number.
 #[derive(Default)]
 struct Interned {
-    held: Vec<Box<str>>,
-    numbered: HashMap<String, u32>,
+    held: Vec<Arc<str>>,
+    numbered: HashMap<Arc<str>, u32>,
 }
 
 impl Interned {
     fn of(&mut self, value: String) -> u32 {
-        if let Some(at) = self.numbered.get(&value) {
+        if let Some(at) = self.numbered.get(value.as_str()) {
             return *at;
         }
+        let value: Arc<str> = value.into();
         let at = self.held.len() as u32;
-        self.held.push(value.clone().into_boxed_str());
+        self.held.push(value.clone());
         self.numbered.insert(value, at);
         at
     }

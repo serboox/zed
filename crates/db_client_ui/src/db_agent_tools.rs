@@ -455,7 +455,7 @@ fn describe_schema(store: &DatabaseStore, input: &DbDescribeSchemaInput) -> Resu
             continue;
         }
         let _ = writeln!(output, "{table}:");
-        for column in &columns {
+        for column in columns.iter() {
             let nullable = if column.is_nullable {
                 "NULL"
             } else {

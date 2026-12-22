@@ -6,10 +6,13 @@ use std::time::Duration;
 
 use anyhow::Result;
 use collections::HashMap;
-use gpui::{App, AppContext as _, AsyncApp, Entity, EntityId, Task, WeakEntity, actions};
-use language::{Buffer, DiagnosticSourceKind};
+use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity, actions};
+use language::{Buffer, BufferSnapshot, DiagnosticSourceKind};
 use project::Project;
-use project::buffer_store::BufferStoreEvent;
+use workspace::Workspace;
+use workspace::open_file_checks::{
+    ChecksInFlight, LARGEST_FILE_CHECKED, check_in_turn, watch_open_files,
+};
 
 use crate::{Configured, configuration_for, diagnostics_for, rules_for};
 
@@ -48,10 +51,7 @@ struct Watching {
     /// The `Lint` action forgets all of this, and is how a reader picks up a
     /// config they have just changed.
     configurations: HashMap<PathBuf, Arc<Configured>>,
-    /// The lint in flight for each buffer. Dropped, and so cancelled, when the
-    /// next edit to that buffer starts another. One per buffer rather than one
-    /// in total: two open files must not cancel each other.
-    linting: HashMap<EntityId, Task<()>>,
+    linting: ChecksInFlight,
 }
 
 /// Lints every Markdown buffer in one workspace after an edit -- but only
@@ -64,56 +64,28 @@ struct Watching {
 /// needs no setting to say so.
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
-        let project = workspace.project().clone();
+        let project = workspace.project().downgrade();
         let watching = Rc::new(RefCell::new(Watching::default()));
-
-        // Every buffer already open, and every one opened later. Collected
-        // first: reading the store borrows the context that watching one needs
-        // mutably.
-        let already_open: Vec<Entity<Buffer>> =
-            project.read(cx).buffer_store().read(cx).buffers().collect();
-        for buffer in already_open {
-            watch_one(&project, &buffer, &watching, cx);
-        }
-        let buffer_store = project.read(cx).buffer_store().clone();
-        cx.subscribe(&buffer_store, {
+        watch_open_files(workspace, cx, {
             let project = project.clone();
             let watching = watching.clone();
-            move |_: &mut workspace::Workspace, _, event, cx| {
-                if let BufferStoreEvent::BufferAdded(buffer) = event {
-                    watch_one(&project, buffer, &watching, cx);
+            move |buffer, cx| watch_one(&project, buffer, &watching, cx)
+        });
+
+        workspace.register_action(move |workspace, _: &Lint, _, cx| {
+            watching.borrow_mut().configurations.clear();
+            for buffer in workspace.open_files(cx) {
+                if is_markdown(&buffer, cx) {
+                    lint_soon(&project, &buffer, &watching, cx);
                 }
-            }
-        })
-        .detach();
-
-        workspace.register_action({
-            let project = project.clone();
-            let watching = watching.clone();
-            move |_, _: &Lint, _, cx| {
-                relint_everything(&project, &watching, cx);
             }
         });
     })
     .detach();
 }
 
-fn relint_everything(
-    project: &Entity<Project>,
-    watching: &Rc<RefCell<Watching>>,
-    cx: &mut gpui::Context<workspace::Workspace>,
-) {
-    watching.borrow_mut().configurations.clear();
-    let open: Vec<Entity<Buffer>> = project.read(cx).buffer_store().read(cx).buffers().collect();
-    for buffer in open {
-        if is_markdown(&buffer, cx) {
-            lint_soon(project, &buffer, watching, cx);
-        }
-    }
-}
-
 fn watch_one(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
     watching: &Rc<RefCell<Watching>>,
     cx: &mut gpui::Context<workspace::Workspace>,
@@ -140,14 +112,7 @@ fn watch_one(
         }
     })
     .detach();
-    cx.observe_release(buffer, {
-        let watching = watching.clone();
-        let id = buffer.entity_id();
-        move |_: &mut workspace::Workspace, _: &mut Buffer, _| {
-            watching.borrow_mut().linting.remove(&id);
-        }
-    })
-    .detach();
+    watching.borrow().linting.stop_when_closed(buffer, cx);
 
     // A buffer that is already open has not been edited, and would otherwise
     // wait for its first keystroke to say anything about a document that is
@@ -165,24 +130,24 @@ fn is_markdown(buffer: &Entity<Buffer>, cx: &App) -> bool {
 }
 
 fn lint_soon(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
     watching: &Rc<RefCell<Watching>>,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
     let id = buffer.entity_id();
-    let project = project.downgrade();
+    let project = project.clone();
     let buffer = buffer.downgrade();
     let held = watching.clone();
-    let task = cx.spawn(async move |_, cx| {
+    let task = cx.spawn(async move |workspace, cx| {
         cx.background_executor().timer(SETTLE).await;
-        if let Err(error) = lint(&project, &buffer, &held, cx).await {
+        if let Err(error) = lint(&workspace, &project, &buffer, &held, cx).await {
             // A buffer closed mid-lint, a workspace going away: none of it is
             // the reader's problem, and none of it clears what they were shown.
             log::debug!("linting a Markdown buffer: {error:#}");
         }
     });
-    watching.borrow_mut().linting.insert(id, task);
+    watching.borrow().linting.replace(id, task);
 }
 
 /// What has to be known before anything can be linted, gathered in one pass
@@ -190,7 +155,7 @@ fn lint_soon(
 struct About {
     path: PathBuf,
     project_root: PathBuf,
-    text: String,
+    text: BufferSnapshot,
 }
 
 fn about(project: &Entity<Project>, buffer: &Entity<Buffer>, cx: &mut App) -> Option<About> {
@@ -200,7 +165,7 @@ fn about(project: &Entity<Project>, buffer: &Entity<Buffer>, cx: &mut App) -> Op
         let read = buffer.read(cx);
         let file = read.file()?;
         let local = file.as_local()?;
-        (local.abs_path(cx), file.worktree_id(cx), read.text())
+        (local.abs_path(cx), file.worktree_id(cx), read.snapshot())
     };
     let lsp_store = project.read(cx).lsp_store();
     let served_by_a_language_server = buffer.update(cx, |buffer, cx| {
@@ -227,6 +192,7 @@ fn about(project: &Entity<Project>, buffer: &Entity<Buffer>, cx: &mut App) -> Op
 }
 
 async fn lint(
+    workspace: &WeakEntity<Workspace>,
     project: &WeakEntity<Project>,
     buffer: &WeakEntity<Buffer>,
     watching: &Rc<RefCell<Watching>>,
@@ -243,16 +209,18 @@ async fn lint(
     let Some(about) = about else {
         return Ok(());
     };
+    if about.text.len() > LARGEST_FILE_CHECKED {
+        return show(project, about.path, Vec::new(), cx);
+    }
     let configured = configuration(&about, watching, cx).await;
 
     let text = about.text;
     let path = about.path.clone();
-    let diagnostics = cx
-        .background_spawn(async move {
-            let rules = rules_for(&configured, Some(&path));
-            diagnostics_for(&text, &rules, &configured.config, Some(&path))
-        })
-        .await;
+    let check = async move {
+        let rules = rules_for(&configured, Some(&path));
+        diagnostics_for(&text.text(), &rules, &configured.config, Some(&path))
+    };
+    let diagnostics = check_in_turn(workspace, buffer.entity_id(), check, cx).await;
     show(project, about.path, diagnostics, cx)
 }
 

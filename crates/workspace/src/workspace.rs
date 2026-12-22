@@ -17,6 +17,7 @@ pub mod path_list {
     pub use util::path_list::{PathList, SerializedPathList};
 }
 pub mod only_the_document;
+pub mod open_file_checks;
 pub mod path_link;
 mod persistence;
 pub mod preview_appearance;

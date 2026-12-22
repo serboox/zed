@@ -4,11 +4,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use collections::HashMap;
-use gpui::{App, AppContext as _, AsyncApp, Entity, EntityId, Task, WeakEntity, actions};
-use language::{Buffer, DiagnosticSourceKind};
+use gpui::{App, AsyncApp, Entity, WeakEntity, actions};
+use language::{Buffer, BufferSnapshot, DiagnosticSourceKind};
 use project::Project;
-use project::buffer_store::BufferStoreEvent;
+use workspace::Workspace;
+use workspace::open_file_checks::{
+    ChecksInFlight, LARGEST_FILE_CHECKED, check_in_turn, watch_open_files,
+};
 
 use crate::faults_in;
 
@@ -40,10 +42,7 @@ const SETTLE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 struct Watching {
-    /// The read in flight for each buffer. Dropped, and so cancelled, when
-    /// the next edit to that buffer starts another. One per buffer rather
-    /// than one in total: two open documents must not cancel each other.
-    reading: HashMap<EntityId, Task<()>>,
+    reading: ChecksInFlight,
 }
 
 /// Reports what is wrong with every XML document in one workspace after an
@@ -56,38 +55,17 @@ struct Watching {
 /// needed, and needs no setting to say so.
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
-        let project = workspace.project().clone();
+        let project = workspace.project().downgrade();
         let watching = Rc::new(RefCell::new(Watching::default()));
-
-        // Every buffer already open, and every one opened later. Collected
-        // first: reading the store borrows the context that watching one
-        // needs mutably.
-        let already_open: Vec<Entity<Buffer>> =
-            project.read(cx).buffer_store().read(cx).buffers().collect();
-        for buffer in already_open {
-            watch_one(&project, &buffer, &watching, cx);
-        }
-        let buffer_store = project.read(cx).buffer_store().clone();
-        cx.subscribe(&buffer_store, {
+        watch_open_files(workspace, cx, {
             let project = project.clone();
             let watching = watching.clone();
-            move |_: &mut workspace::Workspace, _, event, cx| {
-                if let BufferStoreEvent::BufferAdded(buffer) = event {
-                    watch_one(&project, buffer, &watching, cx);
-                }
-            }
-        })
-        .detach();
+            move |buffer, cx| watch_one(&project, buffer, &watching, cx)
+        });
 
-        workspace.register_action({
-            let project = project.clone();
-            let watching = watching.clone();
-            move |_, _: &Check, _, cx| {
-                let open: Vec<Entity<Buffer>> =
-                    project.read(cx).buffer_store().read(cx).buffers().collect();
-                for buffer in open {
-                    read_soon(&project, &buffer, &watching, cx);
-                }
+        workspace.register_action(move |workspace, _: &Check, _, cx| {
+            for buffer in workspace.open_files(cx) {
+                read_soon(&project, &buffer, &watching, cx);
             }
         });
     })
@@ -95,7 +73,7 @@ pub fn init(cx: &mut App) {
 }
 
 fn watch_one(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
     watching: &Rc<RefCell<Watching>>,
     cx: &mut gpui::Context<workspace::Workspace>,
@@ -113,14 +91,7 @@ fn watch_one(
         }
     })
     .detach();
-    cx.observe_release(buffer, {
-        let watching = watching.clone();
-        let id = buffer.entity_id();
-        move |_: &mut workspace::Workspace, _: &mut Buffer, _| {
-            watching.borrow_mut().reading.remove(&id);
-        }
-    })
-    .detach();
+    watching.borrow().reading.stop_when_closed(buffer, cx);
 
     // A buffer that is already open has not been edited, and would otherwise
     // wait for its first keystroke to say anything about a document that is
@@ -129,7 +100,7 @@ fn watch_one(
 }
 
 fn read_soon(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
     watching: &Rc<RefCell<Watching>>,
     cx: &mut gpui::Context<workspace::Workspace>,
@@ -142,18 +113,18 @@ fn read_soon(
         return;
     }
     let id = buffer.entity_id();
-    let project = project.downgrade();
+    let project = project.clone();
     let buffer = buffer.downgrade();
-    let task = cx.spawn(async move |_, cx| {
+    let task = cx.spawn(async move |workspace, cx| {
         cx.background_executor().timer(SETTLE).await;
-        if let Err(error) = read(&project, &buffer, cx).await {
+        if let Err(error) = read(&workspace, &project, &buffer, cx).await {
             // A buffer closed mid-read, a workspace going away: none of it is
             // the reader's problem, and none of it clears what they were
             // shown.
             log::debug!("reading an XML buffer: {error:#}");
         }
     });
-    watching.borrow_mut().reading.insert(id, task);
+    watching.borrow().reading.replace(id, task);
 }
 
 fn is_xml(buffer: &Entity<Buffer>, cx: &App) -> bool {
@@ -167,7 +138,7 @@ fn is_xml(buffer: &Entity<Buffer>, cx: &App) -> bool {
 /// over the application so the rest of the work can leave it alone.
 struct About {
     path: PathBuf,
-    text: String,
+    text: BufferSnapshot,
 }
 
 fn about(project: &Entity<Project>, buffer: &Entity<Buffer>, cx: &mut App) -> Option<About> {
@@ -175,7 +146,7 @@ fn about(project: &Entity<Project>, buffer: &Entity<Buffer>, cx: &mut App) -> Op
     // asked of the application mutably below.
     let (path, text) = {
         let read = buffer.read(cx);
-        (read.file()?.as_local()?.abs_path(cx), read.text())
+        (read.file()?.as_local()?.abs_path(cx), read.snapshot())
     };
     let lsp_store = project.read(cx).lsp_store();
     let served_by_a_language_server = buffer.update(cx, |buffer, cx| {
@@ -192,6 +163,7 @@ fn about(project: &Entity<Project>, buffer: &Entity<Buffer>, cx: &mut App) -> Op
 }
 
 async fn read(
+    workspace: &WeakEntity<Workspace>,
     project: &WeakEntity<Project>,
     buffer: &WeakEntity<Buffer>,
     cx: &mut AsyncApp,
@@ -208,7 +180,12 @@ async fn read(
         return Ok(());
     };
     let text = about.text;
-    let found = cx.background_spawn(async move { faults_in(&text) }).await;
+    let found = if text.len() > LARGEST_FILE_CHECKED {
+        Vec::new()
+    } else {
+        let check = async move { faults_in(&text.text()) };
+        check_in_turn(workspace, buffer.entity_id(), check, cx).await
+    };
     show(project, about.path, found, cx)
 }
 

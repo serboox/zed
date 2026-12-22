@@ -15,11 +15,11 @@ use gpui::{
 use language::language_settings::SoftWrap;
 use language::{Buffer, CodeLabel, ToOffset};
 use project::{Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource};
+use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use ui::{
     Button, ButtonCommon, ButtonStyle, Checkbox, Chip, Color, CommonAnimationExt, ContextMenu,
     CopyButton, Divider, Icon, IconButton, IconName, IconSize, Label, LabelSize, PopoverMenu,
@@ -27,6 +27,7 @@ use ui::{
 };
 use util::ResultExt as _;
 
+use crate::tracked::Tracked;
 use crate::widgets::popup_surface;
 use workspace::{Item, Workspace};
 
@@ -1475,7 +1476,7 @@ struct QueryErrorView {
 pub struct ResultView {
     focus_handle: FocusHandle,
     title: SharedString,
-    pub result: Option<QueryResult>,
+    pub result: Option<Arc<QueryResult>>,
     pub error: Option<String>,
     /// What to say when the statement was stopped on request, which is not a
     /// failure and is not drawn as one.
@@ -1590,7 +1591,7 @@ pub struct ResultView {
     // Find-on-page state: None = bar hidden, Some(text) = bar open with this query.
     find_query: Option<String>,
     // Ordered list of (abs_row, col_idx) for cells that match `find_query`.
-    find_matches: Vec<(usize, usize)>,
+    find_matches: FindMatches,
     // Which match in `find_matches` is currently highlighted (cyclic navigation).
     find_current: usize,
     // Editor widget for the find bar text input.
@@ -1606,7 +1607,7 @@ pub struct ResultView {
     // Pending INSERT rows, each sized to the result columns. Anchors control
     // where they appear in the current display order.
     added_rows: Vec<Vec<CellValue>>,
-    added_row_anchors: Vec<AddedRowAnchor>,
+    added_row_anchors: Tracked<Vec<AddedRowAnchor>>,
     // Undo/redo stacks over the edit buffer (pending edits, deletes, added rows).
     // Each entry is the full buffer state before an editing operation; this is
     // independent of the database and is cleared on Submit/Revert.
@@ -1622,7 +1623,8 @@ pub struct ResultView {
     local_filter_editors: Vec<Entity<Editor>>,
     // Subset of `order` whose rows satisfy all active column filters. Equals
     // `order` when no filter is active, so the no-filter path has no overhead.
-    filtered_display_order: Vec<usize>,
+    filtered_display_order: Tracked<Vec<usize>>,
+    grid_caches: GridCaches,
     // Whether the per-column local-filter input row is visible below the header.
     local_filter_visible: bool,
     // Columns hidden by the user; stored as data column indices.
@@ -1785,7 +1787,7 @@ enum CellValue {
     Untouched,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AddedRowAnchor {
     End,
     AfterLoaded(usize),
@@ -1813,6 +1815,108 @@ impl ResultDisplayRow {
             // end of `added_rows`, so the answer does not change across it.
             Self::Blank => loaded_count + added_count,
         }
+    }
+}
+
+/// The rows the grid shows, top to bottom, with the lookups the renderer makes
+/// for every row and every cell.
+struct DisplayRows {
+    entries: Vec<ResultDisplayRow>,
+    // What the gutter prints beside a loaded row: added rows are not counted.
+    // Parallel to `entries`.
+    row_numbers: Vec<usize>,
+    display_idx_by_abs_idx: Vec<Option<usize>>,
+    loaded_count: usize,
+    added_count: usize,
+}
+
+impl DisplayRows {
+    fn abs_idx_at(&self, display_idx: usize) -> Option<usize> {
+        self.entries
+            .get(display_idx)
+            .map(|row| row.abs_idx(self.loaded_count, self.added_count))
+    }
+
+    fn display_idx_of(&self, abs_idx: usize) -> Option<usize> {
+        self.display_idx_by_abs_idx.get(abs_idx).copied().flatten()
+    }
+
+    fn abs_indices_between(&self, first: usize, last: usize) -> impl Iterator<Item = usize> + '_ {
+        self.entries
+            .iter()
+            .skip(first)
+            .take(last.saturating_sub(first).saturating_add(1))
+            .map(|row| row.abs_idx(self.loaded_count, self.added_count))
+    }
+}
+
+/// Everything `DisplayRows` is built from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DisplayRowsInputs {
+    filtered_order_revision: u64,
+    anchors_revision: u64,
+    loaded_count: usize,
+    added_count: usize,
+    blank_row: bool,
+}
+
+struct ColumnSummary {
+    // Weak on purpose: `Arc::make_mut` moves the rows to a new allocation while
+    // a weak reference exists, so an edited result never looks like this one.
+    result: std::sync::Weak<QueryResult>,
+    col_idx: usize,
+    filtered_order_revision: u64,
+    text: SharedString,
+}
+
+/// What the grid derives from its rows and reads on every frame. Each entry
+/// carries the inputs it was built from and is rebuilt when they differ, so
+/// nothing that edits, sorts, filters or loads rows has to clear anything.
+#[derive(Default)]
+struct GridCaches {
+    display_rows: RefCell<Option<(DisplayRowsInputs, Rc<DisplayRows>)>>,
+    column_summary: RefCell<Option<ColumnSummary>>,
+    #[cfg(test)]
+    display_row_builds: std::cell::Cell<usize>,
+    #[cfg(test)]
+    column_summary_builds: std::cell::Cell<usize>,
+    #[cfg(test)]
+    layouts: std::cell::Cell<usize>,
+}
+
+/// The cells the find bar matched: in reading order for stepping through them,
+/// and as a set for the renderer, which asks about every visible cell.
+#[derive(Default)]
+struct FindMatches {
+    ordered: Vec<(usize, usize)>,
+    cells: collections::HashSet<(usize, usize)>,
+}
+
+impl FindMatches {
+    fn new(ordered: Vec<(usize, usize)>) -> Self {
+        let cells = ordered.iter().copied().collect();
+        Self { ordered, cells }
+    }
+
+    fn clear(&mut self) {
+        self.ordered.clear();
+        self.cells.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.ordered.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
+
+    fn get(&self, index: usize) -> Option<&(usize, usize)> {
+        self.ordered.get(index)
+    }
+
+    fn contains(&self, cell: &(usize, usize)) -> bool {
+        self.cells.contains(cell)
     }
 }
 
@@ -1941,19 +2045,20 @@ impl ResultView {
             column_resize: None,
             widths_by_hand: std::collections::HashMap::new(),
             find_query: None,
-            find_matches: Vec::new(),
+            find_matches: FindMatches::default(),
             find_current: 0,
             find_editor: None,
             pending_edits: std::collections::HashMap::new(),
             deleted_rows: std::collections::HashSet::new(),
             added_rows: Vec::new(),
-            added_row_anchors: Vec::new(),
+            added_row_anchors: Tracked::default(),
             edit_undo_stack: Vec::new(),
             edit_redo_stack: Vec::new(),
             suppress_edit_undo: false,
             local_filters: Vec::new(),
             local_filter_editors: Vec::new(),
-            filtered_display_order: Vec::new(),
+            filtered_display_order: Tracked::default(),
+            grid_caches: GridCaches::default(),
             local_filter_visible: false,
             hidden_columns: std::collections::HashSet::new(),
             column_list_visible: false,
@@ -2228,6 +2333,10 @@ impl ResultView {
     // Called only when the result or sort changes — never per scroll frame — so
     // scrolling stays cheap.
     fn recompute_layout(&mut self) {
+        #[cfg(test)]
+        self.grid_caches
+            .layouts
+            .set(self.grid_caches.layouts.get() + 1);
         let Some(result) = self.result.as_ref() else {
             self.order.clear();
             self.col_widths.clear();
@@ -2447,11 +2556,11 @@ impl ResultView {
         };
 
         if active.is_empty() && find_needle.is_none() {
-            self.filtered_display_order = self.order.clone();
+            *self.filtered_display_order = self.order.clone();
             return;
         }
 
-        self.filtered_display_order = self
+        *self.filtered_display_order = self
             .order
             .iter()
             .copied()
@@ -2507,59 +2616,123 @@ impl ResultView {
         }
     }
 
-    fn push_added_rows_after_anchor(
-        &self,
-        anchor: AddedRowAnchor,
-        entries: &mut Vec<ResultDisplayRow>,
-        placed: &mut [bool],
-    ) {
-        while let Some(added_idx) = self.added_rows.iter().enumerate().position(|(idx, _)| {
-            !placed.get(idx).copied().unwrap_or(true) && self.added_row_anchor(idx) == anchor
-        }) {
-            if let Some(placed) = placed.get_mut(added_idx) {
-                *placed = true;
-            }
-            entries.push(ResultDisplayRow::Added(added_idx));
-            self.push_added_rows_after_anchor(
-                AddedRowAnchor::AfterAdded(added_idx),
-                entries,
-                placed,
-            );
+    /// The rows on screen, rebuilt only when one of their inputs changed.
+    fn display_rows(&self) -> Rc<DisplayRows> {
+        let inputs = DisplayRowsInputs {
+            filtered_order_revision: self.filtered_display_order.revision(),
+            anchors_revision: self.added_row_anchors.revision(),
+            loaded_count: self.loaded_row_count(),
+            added_count: self.added_rows.len(),
+            blank_row: self.blank_row_enabled(),
+        };
+        if let Some((built_from, rows)) = self.grid_caches.display_rows.borrow().as_ref()
+            && *built_from == inputs
+        {
+            return rows.clone();
         }
+        let rows = Rc::new(self.build_display_rows(inputs));
+        *self.grid_caches.display_rows.borrow_mut() = Some((inputs, rows.clone()));
+        rows
     }
 
-    fn display_row_entries(&self) -> Vec<ResultDisplayRow> {
-        let mut entries =
-            Vec::with_capacity(self.filtered_display_order.len() + self.added_rows.len());
-        let mut placed = vec![false; self.added_rows.len()];
-        for &abs_idx in &self.filtered_display_order {
+    fn build_display_rows(&self, inputs: DisplayRowsInputs) -> DisplayRows {
+        #[cfg(test)]
+        self.grid_caches
+            .display_row_builds
+            .set(self.grid_caches.display_row_builds.get() + 1);
+
+        let DisplayRowsInputs {
+            loaded_count,
+            added_count,
+            blank_row,
+            ..
+        } = inputs;
+        let mut followers: collections::HashMap<AddedRowAnchor, Vec<usize>> =
+            collections::HashMap::default();
+        for added_idx in 0..added_count {
+            followers
+                .entry(self.added_row_anchor(added_idx))
+                .or_default()
+                .push(added_idx);
+        }
+
+        let mut entries = Vec::with_capacity(self.filtered_display_order.len() + added_count + 1);
+        let mut row_numbers = Vec::with_capacity(entries.capacity());
+        let mut placed = vec![false; added_count];
+        // Places the added rows hanging off `anchor`, each followed by the ones
+        // hanging off it in turn.
+        let mut place_followers =
+            |anchor: AddedRowAnchor, entries: &mut Vec<ResultDisplayRow>, placed: &mut [bool]| {
+                if followers.is_empty() {
+                    return;
+                }
+                let mut waiting = followers.remove(&anchor).unwrap_or_default();
+                waiting.reverse();
+                while let Some(added_idx) = waiting.pop() {
+                    match placed.get_mut(added_idx) {
+                        Some(placed) if !*placed => *placed = true,
+                        _ => continue,
+                    }
+                    entries.push(ResultDisplayRow::Added(added_idx));
+                    if let Some(next) = followers.remove(&AddedRowAnchor::AfterAdded(added_idx)) {
+                        waiting.extend(next.into_iter().rev());
+                    }
+                }
+            };
+
+        for (position, &abs_idx) in self.filtered_display_order.iter().enumerate() {
             entries.push(ResultDisplayRow::Loaded(abs_idx));
-            self.push_added_rows_after_anchor(
+            place_followers(
                 AddedRowAnchor::AfterLoaded(abs_idx),
                 &mut entries,
                 &mut placed,
             );
+            row_numbers.resize(entries.len(), position + 1);
         }
+        for added_idx in 0..added_count {
+            match placed.get_mut(added_idx) {
+                Some(placed) if !*placed => *placed = true,
+                _ => continue,
+            }
+            entries.push(ResultDisplayRow::Added(added_idx));
+            place_followers(
+                AddedRowAnchor::AfterAdded(added_idx),
+                &mut entries,
+                &mut placed,
+            );
+        }
+        if blank_row {
+            entries.push(ResultDisplayRow::Blank);
+        }
+        row_numbers.resize(entries.len(), 0);
 
-        for added_idx in 0..self.added_rows.len() {
-            if !placed.get(added_idx).copied().unwrap_or(true) {
-                entries.push(ResultDisplayRow::Added(added_idx));
-                if let Some(placed) = placed.get_mut(added_idx) {
-                    *placed = true;
-                }
-                self.push_added_rows_after_anchor(
-                    AddedRowAnchor::AfterAdded(added_idx),
-                    &mut entries,
-                    &mut placed,
-                );
+        let mut display_idx_by_abs_idx = vec![None; loaded_count + added_count + 1];
+        for (display_idx, row) in entries.iter().enumerate() {
+            let abs_idx = row.abs_idx(loaded_count, added_count);
+            // Between dropping a result and loading the next one the order still
+            // names the old rows, which lie past the end here.
+            if abs_idx >= display_idx_by_abs_idx.len() {
+                display_idx_by_abs_idx.resize(abs_idx + 1, None);
+            }
+            if let Some(slot) = display_idx_by_abs_idx.get_mut(abs_idx)
+                && slot.is_none()
+            {
+                *slot = Some(display_idx);
             }
         }
 
-        if self.blank_row_enabled() {
-            entries.push(ResultDisplayRow::Blank);
+        DisplayRows {
+            entries,
+            row_numbers,
+            display_idx_by_abs_idx,
+            loaded_count,
+            added_count,
         }
+    }
 
-        entries
+    #[cfg(test)]
+    fn display_row_entries(&self) -> Vec<ResultDisplayRow> {
+        self.display_rows().entries.clone()
     }
 
     /// Whether the grid shows the blank row waiting at the bottom. It needs a
@@ -2574,11 +2747,7 @@ impl ResultView {
     }
 
     fn abs_idx_at_display_idx(&self, display_idx: usize) -> Option<usize> {
-        let added_count = self.added_rows.len();
-        self.display_row_entries()
-            .get(display_idx)
-            .copied()
-            .map(|row| row.abs_idx(self.loaded_row_count(), added_count))
+        self.display_rows().abs_idx_at(display_idx)
     }
 
     fn remove_added_row(&mut self, added_idx: usize) {
@@ -2589,7 +2758,7 @@ impl ResultView {
         if added_idx < self.added_row_anchors.len() {
             self.added_row_anchors.remove(added_idx);
         }
-        for anchor in &mut self.added_row_anchors {
+        for anchor in self.added_row_anchors.iter_mut() {
             match *anchor {
                 AddedRowAnchor::AfterAdded(anchor_idx) if anchor_idx == added_idx => {
                     *anchor = AddedRowAnchor::End;
@@ -2630,16 +2799,14 @@ impl ResultView {
     fn select_row_range(&mut self, anchor_display_idx: usize, display_idx: usize) {
         let lo = anchor_display_idx.min(display_idx);
         let hi = anchor_display_idx.max(display_idx);
+        let display_rows = self.display_rows();
         self.selected_rows.clear();
-        for display_idx in lo..=hi {
-            if let Some(abs_idx) = self.abs_idx_at_display_idx(display_idx) {
-                self.selected_rows.insert(abs_idx);
-            }
-        }
+        self.selected_rows
+            .extend(display_rows.abs_indices_between(lo, hi));
         self.selected_cell = None;
         self.selected_cell_range = match (
-            self.abs_idx_at_display_idx(lo),
-            self.abs_idx_at_display_idx(hi),
+            display_rows.abs_idx_at(lo),
+            display_rows.abs_idx_at(hi),
             self.last_selectable_column(),
         ) {
             (Some(start_abs_idx), Some(end_abs_idx), Some(last_col)) => {
@@ -2909,10 +3076,13 @@ impl ResultView {
             return false;
         };
 
-        let anchor_display_idx = self
+        let display_rows = self.display_rows();
+        let anchor_display_idx = display_rows
             .display_idx_of(anchor_abs_idx)
             .unwrap_or(anchor_abs_idx);
-        let end_display_idx = self.display_idx_of(end_abs_idx).unwrap_or(end_abs_idx);
+        let end_display_idx = display_rows
+            .display_idx_of(end_abs_idx)
+            .unwrap_or(end_abs_idx);
         let row_lo = anchor_display_idx.min(end_display_idx);
         let row_hi = anchor_display_idx.max(end_display_idx);
         let col_lo = anchor_col_idx.min(end_col_idx);
@@ -3130,7 +3300,7 @@ impl ResultView {
     }
 
     pub fn set_result(&mut self, result: QueryResult, cx: &mut Context<Self>) {
-        self.result = Some(result);
+        self.result = Some(Arc::new(result));
         self.reset_special_view();
         // A result that did not come from running a statement carries no
         // transaction story, and inheriting the previous one would tell it
@@ -3636,13 +3806,9 @@ impl ResultView {
                         return;
                     }
                 }
-                // Yield briefly between chunks so the grid visibly fills and the
-                // UI stays responsive (the Stop button keeps working).
-                cx.background_executor()
-                    .timer(Duration::from_millis(30))
-                    .await;
             }
             this.update(cx, |view, cx| {
+                view.lay_out_appended_rows();
                 view.is_loading = false;
                 cx.notify();
             })
@@ -3655,19 +3821,31 @@ impl ResultView {
             self.add_history_page_time(id, batch.execution_time_ms);
         }
         match &mut self.result {
-            Some(existing) => existing.rows.extend(batch.rows),
-            None => self.result = Some(batch),
+            Some(existing) => Arc::make_mut(existing).rows.extend(batch.rows),
+            None => {
+                self.result = Some(Arc::new(batch));
+                self.recompute_layout();
+            }
         }
-        self.loaded_rows = self.result.as_ref().map_or(0, |result| result.rows.len());
+        self.loaded_rows = self.loaded_row_count();
         self.error = None;
         self.cancelled = None;
-        self.recompute_layout();
         cx.notify();
+    }
+
+    /// Sorts, filters and measures the pages after the first, once for all of
+    /// them: only a spinner is on screen until the fill ends, and doing it per
+    /// page would go through every loaded row again each time.
+    fn lay_out_appended_rows(&mut self) {
+        if self.order.len() != self.loaded_row_count() {
+            self.recompute_layout();
+        }
     }
 
     fn stop_fill(&mut self, cx: &mut Context<Self>) {
         self.fill_cancel.store(true, Ordering::SeqCst);
         self.fill_task = None;
+        self.lay_out_appended_rows();
         self.is_loading = false;
         cx.notify();
     }
@@ -4602,7 +4780,7 @@ impl ResultView {
             pending_edits: self.pending_edits.clone(),
             deleted_rows: self.deleted_rows.clone(),
             added_rows: self.added_rows.clone(),
-            added_row_anchors: self.added_row_anchors.clone(),
+            added_row_anchors: self.added_row_anchors.to_vec(),
         }
     }
 
@@ -4638,7 +4816,7 @@ impl ResultView {
         self.pending_edits = snapshot.pending_edits;
         self.deleted_rows = snapshot.deleted_rows;
         self.added_rows = snapshot.added_rows;
-        self.added_row_anchors = snapshot.added_row_anchors;
+        *self.added_row_anchors = snapshot.added_row_anchors;
     }
 
     // Undo/redo of buffered edits (Excel Ctrl+Z / Ctrl+Y). Operates on the local
@@ -5185,11 +5363,10 @@ impl ResultView {
         self.record_edit_undo();
         let added_idx = self.added_rows.len();
         self.added_rows.push(vec![CellValue::Untouched; col_count]);
-        self.added_row_anchors.push(
-            after_abs_idx
-                .map(|abs_idx| self.anchor_for_abs_idx(abs_idx))
-                .unwrap_or(AddedRowAnchor::End),
-        );
+        let anchor = after_abs_idx.map_or(AddedRowAnchor::End, |abs_idx| {
+            self.anchor_for_abs_idx(abs_idx)
+        });
+        self.added_row_anchors.push(anchor);
         self.status_message = None;
         cx.notify();
         Some(added_idx)
@@ -5256,8 +5433,8 @@ impl ResultView {
         self.record_edit_undo();
         let added_idx = self.added_rows.len();
         self.added_rows.push(clone);
-        self.added_row_anchors
-            .push(self.anchor_for_abs_idx(after_abs_idx));
+        let anchor = self.anchor_for_abs_idx(after_abs_idx);
+        self.added_row_anchors.push(anchor);
         self.status_message = None;
         cx.notify();
         Some(added_idx)
@@ -5442,7 +5619,7 @@ impl ResultView {
     // successful Submit, so the grid keeps showing the written values once the
     // buffer is cleared.
     fn apply_pending_edits_to_result(&mut self) {
-        let Some(result) = self.result.as_mut() else {
+        let Some(result) = self.result.as_mut().map(Arc::make_mut) else {
             return;
         };
         for (&(abs_idx, col_idx), edit) in self.pending_edits.iter() {
@@ -6037,27 +6214,24 @@ impl ResultView {
     }
 
     fn selected_display_rows_for_copy(&self) -> Vec<usize> {
+        let display_rows = self.display_rows();
         if !self.selected_rows.is_empty() {
-            let loaded_count = self.loaded_row_count();
-            let added_count = self.added_rows.len();
-            return self
-                .display_row_entries()
-                .into_iter()
-                .map(|row| row.abs_idx(loaded_count, added_count))
+            return display_rows
+                .abs_indices_between(0, usize::MAX)
                 .filter(|abs_idx| self.selected_rows.contains(abs_idx))
                 .collect();
         }
 
         if let Some(((anchor_abs_idx, _), (end_abs_idx, _))) = self.selected_cell_range {
-            let anchor_display_idx = self
+            let anchor_display_idx = display_rows
                 .display_idx_of(anchor_abs_idx)
                 .unwrap_or(anchor_abs_idx);
-            let end_display_idx = self.display_idx_of(end_abs_idx).unwrap_or(end_abs_idx);
+            let end_display_idx = display_rows
+                .display_idx_of(end_abs_idx)
+                .unwrap_or(end_abs_idx);
             let lo = anchor_display_idx.min(end_display_idx);
             let hi = anchor_display_idx.max(end_display_idx);
-            return (lo..=hi)
-                .filter_map(|display_idx| self.abs_idx_at_display_idx(display_idx))
-                .collect();
+            return display_rows.abs_indices_between(lo, hi).collect();
         }
 
         self.selected_cell
@@ -6511,8 +6685,36 @@ impl ResultView {
     /// What the bar along the bottom describes. Read through here by both the
     /// bar and the height it takes, so a surface floating over the view cannot
     /// come to disagree with the bar about whether there is a bar at all.
-    fn status_bar_result(&self) -> Option<&QueryResult> {
+    fn status_bar_result(&self) -> Option<&Arc<QueryResult>> {
         self.result.as_ref()
+    }
+
+    /// The totals of one column over the rows the filters let through.
+    fn column_summary(&self, result: &Arc<QueryResult>, col_idx: usize) -> SharedString {
+        let filtered_order_revision = self.filtered_display_order.revision();
+        if let Some(summary) = self.grid_caches.column_summary.borrow().as_ref()
+            && std::ptr::eq(summary.result.as_ptr(), Arc::as_ptr(result))
+            && summary.col_idx == col_idx
+            && summary.filtered_order_revision == filtered_order_revision
+        {
+            return summary.text.clone();
+        }
+        #[cfg(test)]
+        self.grid_caches
+            .column_summary_builds
+            .set(self.grid_caches.column_summary_builds.get() + 1);
+        let text = SharedString::from(Self::compute_column_aggregates(
+            result,
+            col_idx,
+            &self.filtered_display_order,
+        ));
+        *self.grid_caches.column_summary.borrow_mut() = Some(ColumnSummary {
+            result: Arc::downgrade(result),
+            col_idx,
+            filtered_order_revision,
+            text: text.clone(),
+        });
+        text
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -6552,7 +6754,7 @@ impl ResultView {
                         .get(col_idx)
                         .map(|s| s.as_str())
                         .unwrap_or(""),
-                    Self::compute_column_aggregates(result, col_idx, &self.filtered_display_order),
+                    self.column_summary(result, col_idx),
                 ))
             } else {
                 None
@@ -8545,9 +8747,9 @@ impl ResultView {
                 self.render_transposed(cx)
             } else {
                 // Use filtered_display_order so per-column filters narrow the list.
-                let display_rows = self.display_row_entries();
-                let row_count = display_rows.len();
-                let loaded_count = self.loaded_row_count();
+                let display_rows = self.display_rows();
+                let row_count = display_rows.entries.len();
+                let loaded_count = display_rows.loaded_count;
                 let total_width = self.total_width;
                 let grid_border = cx.theme().colors().border.opacity(0.46);
                 let strong_grid_border = cx.theme().colors().border.opacity(0.82);
@@ -8851,7 +9053,7 @@ impl ResultView {
                                 .fetch_add(range.len(), std::sync::atomic::Ordering::Relaxed);
                             range
                                 .map(|display_idx| {
-                                    match display_rows_for_body.get(display_idx).copied() {
+                                    match display_rows_for_body.entries.get(display_idx).copied() {
                                         Some(ResultDisplayRow::Loaded(abs_idx)) => {
                                         this.render_grid_row(
                                             abs_idx,
@@ -9039,7 +9241,7 @@ impl ResultView {
                     row_count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                         range.map(|display_idx| {
-                            let Some(display_row) = display_rows_for_gutter.get(display_idx).copied() else {
+                            let Some(display_row) = display_rows_for_gutter.entries.get(display_idx).copied() else {
                                 return div().into_any_element();
                             };
                             let abs_idx =
@@ -9048,11 +9250,10 @@ impl ResultView {
                             let is_deleted = this.deleted_rows.contains(&abs_idx);
                             let is_active_row = this.active_cell_row() == Some(abs_idx);
                             let row_num: SharedString = match display_row {
-                                ResultDisplayRow::Loaded(loaded_abs_idx) => this
-                                    .filtered_display_order
-                                    .iter()
-                                    .position(|&row| row == loaded_abs_idx)
-                                    .map_or(display_idx + 1, |idx| idx + 1)
+                                ResultDisplayRow::Loaded(_) => display_rows_for_gutter
+                                    .row_numbers
+                                    .get(display_idx)
+                                    .map_or(display_idx + 1, |number| *number)
                                     .to_string()
                                     .into(),
                                 ResultDisplayRow::Added(added_idx) => {
@@ -10278,11 +10479,7 @@ impl ResultView {
     // Resolves the display-order index of an absolute row index. Used to keep
     // the record view in sync when the user clicks a cell.
     fn display_idx_of(&self, abs_idx: usize) -> Option<usize> {
-        let loaded_count = self.loaded_row_count();
-        let added_count = self.added_rows.len();
-        self.display_row_entries()
-            .into_iter()
-            .position(|row| row.abs_idx(loaded_count, added_count) == abs_idx)
+        self.display_rows().display_idx_of(abs_idx)
     }
 
     fn navigate_to_fk_row(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -10412,16 +10609,18 @@ impl ResultView {
         }
 
         if let Some(result) = &self.result {
+            let mut matches = Vec::new();
             for &abs_idx in &self.order {
                 if let Some(row) = result.rows.get(abs_idx) {
                     for (col_idx, cell) in row.iter().enumerate() {
                         let text = cell.as_deref().unwrap_or("").to_lowercase();
                         if text.contains(&query) {
-                            self.find_matches.push((abs_idx, col_idx));
+                            matches.push((abs_idx, col_idx));
                         }
                     }
                 }
             }
+            self.find_matches = FindMatches::new(matches);
         }
         if self.find_filter_rows {
             self.recompute_local_filter_inner();
@@ -10719,7 +10918,7 @@ impl ResultView {
         } else {
             self.local_filter_editors.clear();
             self.local_filters.clear();
-            self.filtered_display_order = self.order.clone();
+            *self.filtered_display_order = self.order.clone();
         }
         cx.notify();
     }
@@ -12437,6 +12636,7 @@ impl Render for ResultView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn row_statements_are_written_in_the_dialect_of_sql_server() {
@@ -13454,6 +13654,507 @@ mod tests {
             "FRAME TIME: {per_frame_ms:.2} ms/frame over {frames} frames (~{:.0} build-FPS)",
             1000.0 / per_frame_ms
         );
+    }
+
+    /// Answers a paged query with that page of `rows` rows. The first column is
+    /// the row's own number, so an order can be checked.
+    struct PagedRowsProvider {
+        rows: usize,
+        columns: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl db_client::provider::DbProvider for PagedRowsProvider {
+        async fn ping(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> anyhow::Result<Vec<db_client::schema::DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(
+            &self,
+            _database: &str,
+        ) -> anyhow::Result<Vec<db_client::schema::TableInfo>> {
+            Ok(Vec::new())
+        }
+        async fn describe_table(
+            &self,
+            _database: &str,
+            _table: &str,
+        ) -> anyhow::Result<Vec<ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn execute_query(&self, _database: &str, sql: &str) -> anyhow::Result<QueryResult> {
+            let number_after = |word: &str| {
+                sql.rsplit_once(word)
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .and_then(|number| number.parse::<usize>().ok())
+                    .unwrap_or_else(|| panic!("no {word} in {sql}"))
+            };
+            let first = number_after("OFFSET ").min(self.rows);
+            let last = (first + number_after("LIMIT ")).min(self.rows);
+            Ok(QueryResult {
+                columns: (0..self.columns).map(|c| format!("col{c}")).collect(),
+                rows: (first..last)
+                    .map(|r| {
+                        (0..self.columns)
+                            .map(|c| {
+                                Some(if c == 0 {
+                                    r.to_string()
+                                } else {
+                                    format!("r{r}c{c}")
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                rows_affected: 0,
+                execution_time_ms: 1,
+                timing: None,
+                raw_documents: None,
+            })
+        }
+        async fn get_table_ddl(&self, _database: &str, _table: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    fn paged_result_window(
+        cx: &mut gpui::TestAppContext,
+        rows: usize,
+        columns: usize,
+    ) -> (
+        gpui::WindowHandle<ResultView>,
+        Entity<DatabaseStore>,
+        gpui::VisualTestContext,
+    ) {
+        let config = db_client::ConnectionConfig::default();
+        let connection_id = config.id;
+        let store = cx.update(|cx| {
+            let store = cx.new(DatabaseStore::new);
+            store.update(cx, |store, cx| {
+                store.add_connected_for_test(
+                    config,
+                    Arc::new(PagedRowsProvider { rows, columns }),
+                    cx,
+                );
+            });
+            store
+        });
+        let window = cx.add_window(|_window, cx| ResultView::new("paged", cx));
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |view, _window, cx| {
+                view.run_sql(
+                    store.downgrade(),
+                    connection_id,
+                    "public".to_string(),
+                    "SELECT * FROM numbers".to_string(),
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (window, store, cx)
+    }
+
+    // A measurement, not a guard. It names nothing but what the grid had before
+    // its caches, so the same function pasted into an older tree gives the other
+    // half of a comparison (with `PagedRowsProvider` and `paged_result_window`):
+    //
+    //   cargo test --release -p db_client_ui --lib grid_costs_of_a_large_result \
+    //     -- --ignored --nocapture
+    #[gpui::test]
+    #[ignore]
+    fn grid_costs_of_a_large_result(cx: &mut gpui::TestAppContext) {
+        const FRAMES: u32 = 10;
+        let report = |what: &str, took: std::time::Duration| {
+            eprintln!("GRID COST: {what}: {:.3} ms", took.as_secs_f64() * 1000.0);
+        };
+
+        init_result_view_test(cx);
+        let window = cx.add_window(|_window, cx| ResultView::new("perf", cx));
+        let mut visual_cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut visual_cx, |view, _window, cx| {
+                view.set_result(a_result_of(10_000, 20), cx)
+            })
+            .unwrap();
+        draw_result_view(window, &mut visual_cx);
+
+        let start = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            draw_result_view(window, &mut visual_cx);
+        }
+        report("a frame, 10k x 20", start.elapsed() / FRAMES);
+
+        window
+            .update(&mut visual_cx, |view, window, cx| {
+                view.open_find(window, cx);
+                let editor = view.find_editor.clone().unwrap();
+                editor.update(cx, |editor, cx| editor.set_text("c1", window, cx));
+            })
+            .unwrap();
+        visual_cx.run_until_parked();
+        let start = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            draw_result_view(window, &mut visual_cx);
+        }
+        report("a frame, find open, 110k matches", start.elapsed() / FRAMES);
+        window
+            .update(&mut visual_cx, |view, _window, cx| view.close_find(cx))
+            .unwrap();
+
+        for rows in [10_000usize, 50_000] {
+            window
+                .update(&mut visual_cx, |view, _window, cx| {
+                    view.set_result(a_result_of(rows, 20), cx);
+                    let start = std::time::Instant::now();
+                    view.select_all_cells(cx);
+                    view.copy_selected_to_clipboard(cx);
+                    report(&format!("select all + copy, {rows} rows"), start.elapsed());
+                })
+                .unwrap();
+            draw_result_view(window, &mut visual_cx);
+            let start = std::time::Instant::now();
+            draw_result_view(window, &mut visual_cx);
+            report(
+                &format!("a frame, everything selected, {rows} rows"),
+                start.elapsed(),
+            );
+            window
+                .update(&mut visual_cx, |view, _window, _cx| {
+                    let start = std::time::Instant::now();
+                    view.select_row_range(0, rows - 1);
+                    report(&format!("shift-select {rows} rows"), start.elapsed());
+                })
+                .unwrap();
+        }
+
+        let (window, _store, mut visual_cx) = paged_result_window(cx, 10_000, 20);
+        let start = std::time::Instant::now();
+        window
+            .update(&mut visual_cx, |view, _window, cx| {
+                view.set_fetch_target(10_000, cx)
+            })
+            .unwrap();
+        let mut slept = std::time::Duration::ZERO;
+        for _ in 0..1000 {
+            visual_cx.run_until_parked();
+            let loading = window
+                .read_with(&visual_cx, |view, _| view.is_loading)
+                .unwrap();
+            if !loading {
+                break;
+            }
+            let pause = std::time::Duration::from_millis(30);
+            visual_cx.executor().advance_clock(pause);
+            slept += pause;
+        }
+        report("loading 10k rows in pages, work", start.elapsed());
+        report("loading 10k rows in pages, asleep on top of it", slept);
+        window
+            .read_with(&visual_cx, |view, _| {
+                assert_eq!(view.loaded_row_count(), 10_000)
+            })
+            .unwrap();
+    }
+
+    /// The rows on screen worked out the slow, obvious way.
+    fn display_rows_from_scratch(view: &ResultView) -> Vec<ResultDisplayRow> {
+        fn place(view: &ResultView, anchor: AddedRowAnchor, entries: &mut Vec<ResultDisplayRow>) {
+            for added_idx in 0..view.added_rows.len() {
+                let row = ResultDisplayRow::Added(added_idx);
+                if view.added_row_anchor(added_idx) == anchor && !entries.contains(&row) {
+                    entries.push(row);
+                    place(view, AddedRowAnchor::AfterAdded(added_idx), entries);
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        for &abs_idx in view.filtered_display_order.iter() {
+            entries.push(ResultDisplayRow::Loaded(abs_idx));
+            place(view, AddedRowAnchor::AfterLoaded(abs_idx), &mut entries);
+        }
+        for added_idx in 0..view.added_rows.len() {
+            let row = ResultDisplayRow::Added(added_idx);
+            if !entries.contains(&row) {
+                entries.push(row);
+                place(view, AddedRowAnchor::AfterAdded(added_idx), &mut entries);
+            }
+        }
+        if view.blank_row_enabled() {
+            entries.push(ResultDisplayRow::Blank);
+        }
+        entries
+    }
+
+    #[track_caller]
+    fn assert_grid_caches_are_right(view: &ResultView, after: &str) {
+        let expected = display_rows_from_scratch(view);
+        assert_eq!(view.display_row_entries(), expected, "rows after {after}");
+        let rows = view.display_rows();
+        for (display_idx, row) in expected.iter().enumerate() {
+            let abs_idx = row.abs_idx(view.loaded_row_count(), view.added_rows.len());
+            assert_eq!(view.abs_idx_at_display_idx(display_idx), Some(abs_idx));
+            assert_eq!(
+                view.display_idx_of(abs_idx),
+                Some(display_idx),
+                "where row {abs_idx} is after {after}"
+            );
+            if let ResultDisplayRow::Loaded(abs_idx) = row {
+                let position = view
+                    .filtered_display_order
+                    .iter()
+                    .position(|row| row == abs_idx);
+                assert_eq!(
+                    rows.row_numbers.get(display_idx).copied(),
+                    position.map(|position| position + 1),
+                    "the number beside row {abs_idx} after {after}"
+                );
+            }
+        }
+        let result = view.result.as_ref().unwrap();
+        assert_eq!(
+            view.column_summary(result, 0).to_string(),
+            ResultView::compute_column_aggregates(result, 0, &view.filtered_display_order),
+            "totals after {after}"
+        );
+    }
+
+    #[gpui::test]
+    fn grid_caches_follow_every_change_to_the_rows(cx: &mut gpui::TestAppContext) {
+        let (window, view, mut cx) = table_backed_result_window(cx);
+        let mut step =
+            |after: &str, change: &mut dyn FnMut(&mut ResultView, &mut Context<ResultView>)| {
+                view.update(&mut cx, |view, cx| {
+                    change(view, cx);
+                    assert_grid_caches_are_right(view, after);
+                });
+                draw_result_view(window, &mut cx);
+            };
+
+        step("the first result", &mut |_, _| {});
+        step("an edit", &mut |view, cx| {
+            view.write_cell_value(1, 1, CellValue::Text("Zed".to_string()), cx);
+        });
+        step("inserting a row in the middle", &mut |view, cx| {
+            view.add_blank_row_after(Some(0), cx);
+        });
+        step("inserting a row under an added one", &mut |view, cx| {
+            let first_added = view.loaded_row_count();
+            view.add_blank_row_after(Some(first_added), cx);
+        });
+        step(
+            "inserting a second row at the same place",
+            &mut |view, cx| {
+                view.add_blank_row_after(Some(0), cx);
+            },
+        );
+        step("deleting an added row", &mut |view, cx| {
+            let first_added = view.loaded_row_count();
+            view.select_row_for_context_action(first_added, 0);
+            view.toggle_delete_selected_row(cx);
+        });
+        step("undo", &mut |view, cx| view.undo_edit(cx));
+        step("redo", &mut |view, cx| view.redo_edit(cx));
+        step("a sort", &mut |view, _| {
+            view.sort_columns = vec![SortColumn {
+                col_idx: 0,
+                ascending: false,
+            }];
+            view.recompute_layout();
+            assert_eq!(view.filtered_display_order, vec![2, 1, 0]);
+        });
+        step("a filter", &mut |view, _| {
+            view.local_filters = vec![String::new(), "b".to_string()];
+            view.recompute_local_filter_inner();
+            assert_eq!(view.filtered_display_order, vec![1]);
+        });
+        step("clearing the filter", &mut |view, _| {
+            view.local_filters.clear();
+            view.recompute_local_filter_inner();
+        });
+        step("writing the edits into the rows", &mut |view, _| {
+            view.pending_edits.insert(
+                (0, 0),
+                PendingEdit {
+                    original: Some("1".to_string()),
+                    new_value: CellValue::Text("40".to_string()),
+                },
+            );
+            view.apply_pending_edits_to_result();
+        });
+        step("revert", &mut |view, cx| view.revert_pending_edits(cx));
+        step("a page of more rows", &mut |view, cx| {
+            view.append_batch(sample_table_result(), cx);
+            view.lay_out_appended_rows();
+            assert_eq!(view.display_row_entries().len(), 7);
+        });
+        step("a refresh", &mut |view, cx| {
+            view.set_result(sample_table_result(), cx);
+            assert_eq!(view.display_row_entries().len(), 4);
+        });
+        step("a refresh with fewer rows", &mut |view, cx| {
+            view.set_result(empty_table_result(), cx);
+            assert_eq!(view.display_row_entries(), vec![ResultDisplayRow::Blank]);
+        });
+    }
+
+    #[gpui::test]
+    fn frames_that_change_nothing_work_nothing_out_again(cx: &mut gpui::TestAppContext) {
+        let (window, view, mut cx) = table_backed_result_window(cx);
+        view.update(&mut cx, |view, cx| {
+            view.select_all_cells(cx);
+        });
+        draw_result_view(window, &mut cx);
+        let counts = |view: &ResultView| {
+            (
+                view.grid_caches.display_row_builds.get(),
+                view.grid_caches.column_summary_builds.get(),
+                view.grid_caches.layouts.get(),
+            )
+        };
+        let before = view.read_with(&cx, |view, _| counts(view));
+        for _ in 0..5 {
+            draw_result_view(window, &mut cx);
+        }
+        assert_eq!(view.read_with(&cx, |view, _| counts(view)), before);
+
+        view.update(&mut cx, |view, cx| {
+            view.write_cell_value(1, 1, CellValue::Text("Zed".to_string()), cx);
+        });
+        draw_result_view(window, &mut cx);
+        assert_eq!(
+            view.read_with(&cx, |view, _| counts(view)),
+            before,
+            "an edit that is not in the loaded rows yet moves no row and no total"
+        );
+    }
+
+    #[gpui::test]
+    fn selecting_and_copying_many_rows_goes_through_them_once(cx: &mut gpui::TestAppContext) {
+        const ROWS: usize = 20_000;
+        init_result_view_test(cx);
+        let window = cx.add_window(|_window, cx| ResultView::new("many", cx));
+        window
+            .update(cx, |view, _window, cx| {
+                view.set_result(a_result_of(ROWS, 2), cx);
+                let builds_before = view.grid_caches.display_row_builds.get();
+                // One list per row takes 400 million steps for each of the two;
+                // one list for all of them takes milliseconds.
+                let start = std::time::Instant::now();
+                view.select_row_range(0, ROWS - 1);
+                assert_eq!(view.selected_rows.len(), ROWS);
+                view.select_all_cells(cx);
+                let copied = view.selected_result_for_copy().unwrap();
+                assert_eq!(copied.rows.len(), ROWS);
+                assert_eq!(
+                    copied.rows.last().unwrap().first().unwrap().as_deref(),
+                    Some("r19999c0")
+                );
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "took {:?}",
+                    start.elapsed()
+                );
+                assert_eq!(view.grid_caches.display_row_builds.get() - builds_before, 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_rows_an_export_holds_do_not_change_under_it(cx: &mut gpui::TestAppContext) {
+        let (_window, view, mut cx) = table_backed_result_window(cx);
+        view.update(&mut cx, |view, cx| {
+            let held = view.result.clone().unwrap();
+            view.pending_edits.insert(
+                (0, 0),
+                PendingEdit {
+                    original: Some("1".to_string()),
+                    new_value: CellValue::Text("40".to_string()),
+                },
+            );
+            view.apply_pending_edits_to_result();
+            view.append_batch(sample_table_result(), cx);
+
+            assert_eq!(held.rows.len(), 3);
+            assert_eq!(held.rows[0][0].as_deref(), Some("1"));
+            assert_eq!(view.loaded_row_count(), 6);
+            assert_eq!(view.loaded_cell_value(0, 0).as_deref(), Some("40"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_fill_of_many_pages_lays_the_grid_out_once_they_are_in(cx: &mut gpui::TestAppContext) {
+        const ROWS: usize = 4_200;
+        init_result_view_test(cx);
+        let (window, _store, mut cx) = paged_result_window(cx, ROWS, 2);
+        let layouts_before = window
+            .update(&mut cx, |view, _window, cx| {
+                assert_eq!(view.loaded_row_count(), DEFAULT_FETCH_TARGET);
+                view.sort_columns = vec![SortColumn {
+                    col_idx: 0,
+                    ascending: false,
+                }];
+                let layouts_before = view.grid_caches.layouts.get();
+                view.set_fetch_target(usize::MAX, cx);
+                layouts_before
+            })
+            .unwrap();
+
+        // The test clock stands still, so a pause between pages would leave the
+        // fill unfinished here.
+        cx.run_until_parked();
+
+        window
+            .read_with(&cx, |view, _| {
+                assert!(!view.is_loading, "a fill must not wait on a timer");
+                assert_eq!(view.loaded_rows, ROWS);
+                assert_eq!(
+                    view.filtered_display_order,
+                    (0..ROWS).rev().collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    view.heatmap_ranges.first().copied().flatten(),
+                    Some((0.0, (ROWS - 1) as f64)),
+                    "the last page counts too"
+                );
+                assert_eq!(
+                    view.grid_caches.layouts.get() - layouts_before,
+                    2,
+                    "once for the first page and once for all the rest"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn stopping_a_fill_keeps_and_lays_out_the_rows_that_came(cx: &mut gpui::TestAppContext) {
+        let (_window, view, mut cx) = table_backed_result_window(cx);
+        view.update(&mut cx, |view, cx| {
+            view.is_loading = true;
+            view.append_batch(sample_table_result(), cx);
+            view.stop_fill(cx);
+            assert!(!view.is_loading);
+            assert_eq!(view.filtered_display_order, (0..6).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn find_matches_answer_for_a_cell_as_the_list_does() {
+        let mut matches = FindMatches::new(vec![(4, 1), (0, 0), (2, 3)]);
+        for row in 0..6 {
+            for column in 0..5 {
+                assert_eq!(
+                    matches.contains(&(row, column)),
+                    matches.ordered.contains(&(row, column))
+                );
+            }
+        }
+        assert_eq!(matches.get(0), Some(&(4, 1)), "the order is the finder's");
+        matches.clear();
+        assert!(matches.is_empty() && !matches.contains(&(4, 1)));
     }
 
     #[test]
@@ -17969,7 +18670,7 @@ mod tests {
         });
         window
             .update(cx, |view, _window, _cx| {
-                view.filtered_display_order = vec![2, 0];
+                *view.filtered_display_order = vec![2, 0];
                 view.added_rows.push(vec![CellValue::Null, CellValue::Null]);
 
                 view.select_cell_from_click(2, 0, 0, false, false);
@@ -18005,7 +18706,7 @@ mod tests {
         });
         window
             .update(cx, |view, _window, _cx| {
-                view.filtered_display_order = vec![1];
+                *view.filtered_display_order = vec![1];
                 view.added_rows.push(vec![CellValue::Null]);
 
                 view.select_row_range(0, 1);
@@ -19637,7 +20338,7 @@ mod tests {
                     extra: String::new(),
                 },
             ]);
-            if let Some(result) = view.result.as_mut() {
+            if let Some(result) = view.result.as_mut().map(Arc::make_mut) {
                 result.rows[0][0] = Some("10".to_string());
             }
             view.recompute_layout();

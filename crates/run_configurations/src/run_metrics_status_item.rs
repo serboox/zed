@@ -19,10 +19,47 @@ use crate::remote_metrics::{self, RemoteReading};
 use crate::run_configurations_settings::RunConfigurationsSettings;
 use crate::run_metrics_modal::RunMetricsModal;
 
-/// How many readings are kept for the charts: two minutes at
-/// [`Watcher::HOW_OFTEN`], which is long enough to see a build ramp up and come
+/// How many readings are kept for the charts: two minutes, one for each
+/// [`Watcher::HOW_OFTEN`] that went by, which is long enough to see a build ramp up and come
 /// back down without turning the chart into a smear.
 const READINGS_KEPT: usize = 120;
+
+/// How many looks at the runs go by between two readings while only the plaque
+/// in the status bar shows them.
+const LOOKS_BETWEEN_READINGS: u32 = 4;
+
+/// How many readings follow a run starting or ending without a pause: the first
+/// has no rates in it, because a rate is worked out from two.
+const READINGS_AFTER_A_CHANGE: u32 = 2;
+
+/// Decides at which looks the machine is read. Asking the workspace what runs
+/// costs nothing next to reading `/proc`, or a far machine over ssh.
+#[derive(Default)]
+struct Pace {
+    seen: Vec<u32>,
+    readings_owed: u32,
+    looks_since_a_reading: u32,
+}
+
+impl Pace {
+    fn is_reading_due(&mut self, runs: Vec<u32>, details_are_open: bool) -> bool {
+        self.looks_since_a_reading += 1;
+        if self.seen != runs {
+            self.seen = runs;
+            self.readings_owed = READINGS_AFTER_A_CHANGE;
+        } else if self.seen.is_empty() {
+            return false;
+        }
+        let is_due = details_are_open
+            || self.readings_owed > 0
+            || self.looks_since_a_reading >= LOOKS_BETWEEN_READINGS;
+        if is_due {
+            self.readings_owed = self.readings_owed.saturating_sub(1);
+            self.looks_since_a_reading = 0;
+        }
+        is_due
+    }
+}
 
 /// How tall one chart stands. It holds no text, so it may be told a height;
 /// everything with words in it takes the height its words need.
@@ -53,6 +90,9 @@ pub struct RunMetricsStatusItem {
     /// last poll, by the pid of the run's local ssh client. A run missing here
     /// is measured by that client.
     remote_readings: HashMap<u32, RemoteReading>,
+    /// When the runs were last read, which says how much of the charts the next
+    /// reading stands for.
+    last_reading: Option<Instant>,
     _watching_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -136,7 +176,7 @@ impl WatchedRun {
     }
 }
 
-/// Every process this machine has, read once for all the runs, and what the far
+/// The processes of all the runs on this machine, read once, and what the far
 /// side of each run sent over ssh says about it, each asked at the same time.
 async fn read_the_machines(
     roots: Vec<u32>,
@@ -147,10 +187,7 @@ async fn read_the_machines(
     Option<std::time::Duration>,
     HashMap<u32, RemoteReading>,
 ) {
-    let mut everything = process_metrics::everything_running();
-    if let Some(everything) = everything.as_mut() {
-        process_metrics::read_threads_under(everything, &roots);
-    }
+    let processes = process_metrics::running_under(&roots);
     let remote = futures::future::join_all(remote_runs.iter().map(|(pid, run)| {
         let executor = executor.clone();
         async move { Some((*pid, remote_metrics::read(run, &executor).await?)) }
@@ -159,7 +196,16 @@ async fn read_the_machines(
     .into_iter()
     .flatten()
     .collect();
-    (everything, process_metrics::machine_uptime(), remote)
+    (processes, process_metrics::machine_uptime(), remote)
+}
+
+/// How many steps of the charts one reading fills. The charts give each step
+/// the same width, and a processor rate is an average over the whole time since
+/// the reading before it, so a reading after four seconds is four steps wide.
+fn steps_covered(before: Option<Instant>, now: Instant) -> usize {
+    let elapsed = before.map_or(Watcher::HOW_OFTEN, |before| now.duration_since(before));
+    let steps = (elapsed.as_secs_f32() / Watcher::HOW_OFTEN.as_secs_f32()).round() as usize;
+    steps.clamp(1, READINGS_KEPT)
 }
 
 /// How many polls in a row a run's far side may leave unanswered before the run
@@ -227,6 +273,7 @@ impl RunMetricsStatusItem {
             runs: Vec::new(),
             window_active: window.is_window_active(),
             remote_readings: HashMap::new(),
+            last_reading: None,
             _watching_task: None,
             _subscriptions: subscriptions,
         };
@@ -242,11 +289,11 @@ impl RunMetricsStatusItem {
         self.watch_the_runs(cx);
     }
 
-    /// Reads what the runs are using, once a second, for as long as this item
-    /// is on screen, its window has focus, and the reader has not turned the
-    /// reading off. The reading itself happens off the drawing thread: `/proc`
-    /// holds a few hundred files and none of that belongs in a frame, and it
-    /// is read once for all the runs rather than once for each.
+    /// Reads what the runs are using for as long as this item is on screen, its
+    /// window has focus, and the reader has not turned the reading off: once a
+    /// second while the reading is open in full, and at the slower [`Pace`]
+    /// while only the plaque shows it. The reading itself happens off the
+    /// drawing thread, and once for all the runs rather than once for each.
     fn watch_the_runs(&mut self, cx: &mut Context<Self>) {
         if !self.window_active || !RunConfigurationsSettings::get_global(cx).show_process_metrics {
             // Neither of these means the runs themselves stopped, but nobody can
@@ -254,13 +301,22 @@ impl RunMetricsStatusItem {
             // way it is not worth keeping stale numbers around for.
             self._watching_task = None;
             self.runs.clear();
+            self.last_reading = None;
             return;
         }
         self._watching_task = Some(cx.spawn(async move |item, cx| {
+            let mut pace = Pace::default();
             loop {
-                let Ok(contexts) = item.read_with(cx, |item, cx| item.run_contexts(cx)) else {
+                let Ok((contexts, details_are_open)) = item.read_with(cx, |item, cx| {
+                    (item.run_contexts(cx), item.details_are_open(cx))
+                }) else {
                     return;
                 };
+                let pids = contexts.iter().map(|context| context.pid).collect();
+                if !pace.is_reading_due(pids, details_are_open) {
+                    cx.background_executor().timer(Watcher::HOW_OFTEN).await;
+                    continue;
+                }
                 let roots: Vec<u32> = contexts.iter().map(|context| context.pid).collect();
                 let remote_runs: Vec<(u32, RemoteRun)> = contexts
                     .iter()
@@ -297,7 +353,16 @@ impl RunMetricsStatusItem {
         }));
     }
 
-    /// One reading of every run in `contexts`. `samples` is every process the
+    fn details_are_open(&self, cx: &App) -> bool {
+        self.workspace.upgrade().is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .active_modal::<RunMetricsModal>(cx)
+                .is_some()
+        })
+    }
+
+    /// One reading of every run in `contexts`. `samples` is the processes the
     /// machine talked about, or nothing when it did not answer. Says whether
     /// anything changed.
     ///
@@ -341,6 +406,7 @@ impl RunMetricsStatusItem {
         }
         self.runs = kept;
 
+        let steps = steps_covered(self.last_reading.replace(now), now);
         let Some(samples) = samples else {
             return changed;
         };
@@ -375,13 +441,17 @@ impl RunMetricsStatusItem {
             };
             match &read {
                 Some(metrics) => {
-                    if run.readings.len() >= READINGS_KEPT {
-                        run.readings.pop_front();
+                    // A run seen for the first time has no past to fill in.
+                    let steps = if run.readings.is_empty() { 1 } else { steps };
+                    for _ in 0..steps {
+                        if run.readings.len() >= READINGS_KEPT {
+                            run.readings.pop_front();
+                        }
+                        run.readings.push_back(Reading {
+                            cpu: metrics.cpu,
+                            memory: metrics.memory,
+                        });
                     }
-                    run.readings.push_back(Reading {
-                        cpu: metrics.cpu,
-                        memory: metrics.memory,
-                    });
                 }
                 None => run.readings.clear(),
             }
@@ -1225,6 +1295,39 @@ mod tests {
             item.read_with(&cx, |item, _| item._watching_task.is_none()),
             "and the poll behind an invisible reading is not worth running either"
         );
+    }
+
+    #[test]
+    fn the_machine_is_read_every_second_only_while_somebody_watches() {
+        let mut pace = Pace::default();
+        let mut readings_in = |looks: usize, runs: &[u32], details_are_open: bool| {
+            (0..looks)
+                .filter(|_| pace.is_reading_due(runs.to_vec(), details_are_open))
+                .count()
+        };
+        assert_eq!(readings_in(60, &[], false), 0, "nothing runs");
+        assert_eq!(
+            readings_in(2, &[7], false),
+            2,
+            "a run that starts has its rate a second later"
+        );
+        assert_eq!(readings_in(60, &[7], false), 15, "one look in four");
+        assert_eq!(readings_in(60, &[7], true), 60, "the details are open");
+        assert_eq!(readings_in(1, &[], false), 1, "the end is seen at once");
+        assert_eq!(readings_in(60, &[], false), 0);
+    }
+
+    #[gpui::test]
+    async fn a_reading_after_four_seconds_fills_four_steps_of_the_chart(cx: &mut TestAppContext) {
+        let (item, mut cx) = an_item_of_its_own(cx).await;
+        let at = Instant::now();
+        item.update(&mut cx, |item, _| {
+            item.read_the_run(Some(4242), Some(&[a_sample(4242)]), at, None);
+            assert_eq!(item.runs()[0].series.len(), 1);
+            let later = at + Watcher::HOW_OFTEN * 4;
+            item.read_the_run(Some(4242), Some(&[a_sample(4242)]), later, None);
+            assert_eq!(item.runs()[0].series.len(), 5);
+        });
     }
 
     /// A poll costs a reading a second, and that is only worth paying while
