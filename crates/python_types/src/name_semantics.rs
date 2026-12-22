@@ -52,8 +52,8 @@ fn spans_of(
 }
 
 /// The module the name stands for. After `import a.b`, `ty` takes the `a` of
-/// `a.b.c` to be defined by that import and leads to `b`, and the `b` to `a`;
-/// the type it gives either name is the right module.
+/// `a.b.c` to be defined by that import and leads to `b`, and the `b` to `a` or
+/// nowhere; the type it gives either name is the right module.
 fn module_meant(database: &ProjectDatabase, file: File, offset: TextSize) -> Option<File> {
     let found = ty_ide::goto_type_definition(database, database.program_file(file), offset)?;
     let mut targets = found.value.into_iter();
@@ -77,16 +77,21 @@ fn module_name(database: &ProjectDatabase, file: File) -> Option<String> {
 /// describes, where the interpreter has that; what is written in C has none.
 pub(crate) fn definitions_of(project: &PythonProject, asked: &Asked) -> Option<Vec<InProcessSpan>> {
     project.ask(&asked.path, &asked.text, |database, file| {
-        let found = ty_ide::goto_definition(database, database.program_file(file), asked.offset)?;
+        let found = ty_ide::goto_definition(database, database.program_file(file), asked.offset);
         let mut places: Vec<_> = found
-            .value
             .into_iter()
+            .flat_map(|found| found.value)
             .map(|target| (target.file(), target.focus_range()))
             .collect();
-        if let [(named, range)] = places.as_slice()
-            && range.is_empty()
+        let named = match places.as_slice() {
+            [] => Some(None),
+            [(file, range)] if range.is_empty() => Some(Some(*file)),
+            _ => None,
+        };
+        if let Some(named) = named
             && let Some(module) = module_meant(database, file, asked.offset)
-            && module_name(database, module) != module_name(database, *named)
+            && named
+                .is_none_or(|named| module_name(database, module) != module_name(database, named))
         {
             places = vec![(module, TextRange::default())];
         }

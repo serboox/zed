@@ -735,6 +735,12 @@ async fn a_burst_of_output_is_read_once_per_pause(cx: &mut TestAppContext) {
         "the end of the burst is read when the pause is over"
     );
 
+    let long_output = numbered(0..2 * ROWS_ABOVE_THE_SCREEN).replace('\n', "\r\n");
+    write_line(&terminal, &long_output, cx);
+    draw(cx);
+    cx.executor().advance_clock(READ_AT_MOST_EVERY);
+    cx.run_until_parked();
+    draw(cx);
     cx.executor().advance_clock(READ_AT_MOST_EVERY);
     cx.run_until_parked();
     write_line(&terminal, "one more", cx);
@@ -742,7 +748,7 @@ async fn a_burst_of_output_is_read_once_per_pause(cx: &mut TestAppContext) {
     let started_from = lens.read_with(cx, |lens, _| lens.rows_read_from().last().copied());
     assert!(
         started_from.is_some_and(|row| row > 0),
-        "the rows above the screen are not copied again, got {started_from:?}"
+        "the rows far above the screen are not copied again, got {started_from:?}"
     );
 }
 
