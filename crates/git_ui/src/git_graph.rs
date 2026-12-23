@@ -45,7 +45,7 @@ use project::{
 use settings::{GitDateStyle, RegisterSetting, Settings};
 use smallvec::{SmallVec, smallvec};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -1598,6 +1598,144 @@ impl GraphData {
     }
 }
 
+/// A set of rows, one bit each.
+#[derive(Default)]
+struct RowSet {
+    words: Vec<u64>,
+}
+
+impl RowSet {
+    /// Returns whether the row was not in the set before.
+    fn insert(&mut self, row: usize) -> bool {
+        let index = row / u64::BITS as usize;
+        let bit = 1u64 << (row % u64::BITS as usize);
+        if index >= self.words.len() {
+            self.words.resize(index + 1, 0);
+        }
+        let Some(word) = self.words.get_mut(index) else {
+            return false;
+        };
+        let is_new = *word & bit == 0;
+        *word |= bit;
+        is_new
+    }
+
+    fn contains(&self, row: usize) -> bool {
+        self.words
+            .get(row / u64::BITS as usize)
+            .is_some_and(|word| *word & (1u64 << (row % u64::BITS as usize)) != 0)
+    }
+}
+
+/// The rows behind the branches a filter names.
+///
+/// Kept while the filter stays the same, so that the commits still streaming in
+/// cost a look at themselves and not at the whole history again.
+struct FilterWalk {
+    solo: Option<SharedString>,
+    hidden: Vec<SharedString>,
+    reached: RowSet,
+    /// Whether a commit the filter names has turned up.
+    found: bool,
+    /// How many rows have been looked at.
+    rows: usize,
+    /// Parents of reached commits that have not been streamed in yet.
+    awaited: HashSet<Oid>,
+    #[cfg(test)]
+    rows_walked: usize,
+}
+
+impl FilterWalk {
+    fn new(filter: &HistoryFilter) -> Self {
+        Self {
+            solo: filter.solo.clone(),
+            hidden: filter.hidden.clone(),
+            reached: RowSet::default(),
+            found: false,
+            rows: 0,
+            awaited: HashSet::default(),
+            #[cfg(test)]
+            rows_walked: 0,
+        }
+    }
+
+    fn is_for(&self, filter: &HistoryFilter) -> bool {
+        self.solo == filter.solo && self.hidden == filter.hidden
+    }
+
+    fn names(&self, decorations: &[SharedString]) -> bool {
+        decorations
+            .iter()
+            .filter_map(|decoration| read_ref(decoration.as_ref(), None, &[]))
+            .any(|(_, name)| match &self.solo {
+                Some(only) => *only == name,
+                None => self.hidden.contains(&name),
+            })
+    }
+
+    /// Looks at the rows that arrived since the last time, and returns the
+    /// first row that was reached because of them.
+    fn advance(&mut self, graph: &GraphData) -> Option<usize> {
+        let mut first_reached: Option<usize> = None;
+        let mut pending = Vec::new();
+        for (row, commit) in graph.commits.iter().enumerate().skip(self.rows) {
+            let is_named = self.names(&commit.data.ref_names);
+            let is_awaited = !self.awaited.is_empty() && self.awaited.remove(&commit.data.sha);
+            self.found |= is_named;
+            if (is_named || is_awaited) && self.reached.insert(row) {
+                pending.push(row);
+            }
+
+            while let Some(at) = pending.pop() {
+                #[cfg(test)]
+                {
+                    self.rows_walked += 1;
+                }
+                first_reached = Some(first_reached.map_or(at, |first| first.min(at)));
+                let Some(commit) = graph.commits.get(at) else {
+                    continue;
+                };
+                for parent in commit.data.parents.iter() {
+                    match graph.row_of_commit.get(parent) {
+                        Some(parent_row) => {
+                            if self.reached.insert(*parent_row) {
+                                pending.push(*parent_row);
+                            }
+                        }
+                        None => {
+                            self.awaited.insert(*parent);
+                        }
+                    }
+                }
+            }
+        }
+        self.rows = graph.commits.len();
+        first_reached
+    }
+
+    fn keeps(&self, row: usize) -> bool {
+        match self.solo {
+            // A branch that is not in the history, or not yet, leaves it whole.
+            Some(_) => !self.found || self.reached.contains(row),
+            None => !self.reached.contains(row),
+        }
+    }
+}
+
+/// How wide the widest label is in every form a label is drawn in, together
+/// with what it was measured with.
+struct WidestLabels {
+    font: gpui::Font,
+    font_size: Pixels,
+    label_size: Pixels,
+    head: Option<SharedString>,
+    remote_names: Vec<SharedString>,
+    /// How many of the history's labels are in `widths`. Labels are only ever
+    /// added, so the rest is all that is left to measure.
+    measured: usize,
+    widths: [Pixels; 4],
+}
+
 pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<GitGraph>(cx);
 
@@ -2412,14 +2550,6 @@ impl HistoryFilter {
             _ => true,
         }
     }
-
-    /// Whether the rows of a branch are left in.
-    pub(crate) fn keeps(&self, name: &SharedString) -> bool {
-        match &self.solo {
-            Some(only) => only == name,
-            None => !self.hidden.contains(name),
-        }
-    }
 }
 
 /// The label that follows the cursor while it is being dragged.
@@ -2961,6 +3091,13 @@ pub struct GitGraph {
     /// The list is laid out over this; everything else counts in rows of the
     /// history itself, and the two meet only where the list is addressed.
     kept_rows: Option<Rc<Vec<usize>>>,
+    /// What `kept_rows` was worked out from.
+    filter_walk: Option<FilterWalk>,
+    /// Asked for several times a frame, each time from under another text style,
+    /// so there is one for each of the few styles in use.
+    widest_labels: RefCell<Vec<WidestLabels>>,
+    #[cfg(test)]
+    labels_measured: Cell<usize>,
     /// Every row the reader has picked with Ctrl or Shift, for the commands
     /// that act on more than one commit. Empty means the selection is the one
     /// row the card is showing.
@@ -3090,6 +3227,8 @@ impl GitGraph {
         self.graph_first_lane.set(0);
         self.lit_branch = None;
         self.kept_rows = None;
+        self.filter_walk = None;
+        self.widest_labels.borrow_mut().clear();
         self.graph_data.clear();
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
@@ -3363,31 +3502,15 @@ impl GitGraph {
     /// What this history shows at the width it has, worked out from what it
     /// actually holds.
     fn history_layout(&self, window: &Window, cx: &App) -> HistoryLayout {
-        let head = self.head_branch_name(cx);
         let metrics = self.metrics(window);
         let character = measure_text(window, "0");
 
-        let mut widest_label = [px(0.); 4];
         // A hidden column of labels asks for no room, so the rest of the row
         // is laid out as if the history carried none.
-        let labels_shown = !self.hidden_columns.hides(HistoryColumn::Labels);
-        for name in self.graph_data.label_names.iter().filter(|_| labels_shown) {
-            let Some((kind, read)) = read_ref(name.as_ref(), head.as_deref(), &self.remote_names)
-            else {
-                continue;
-            };
-            for mode in [
-                LabelMode::Full,
-                LabelMode::Abbreviated,
-                LabelMode::Single,
-                LabelMode::Inline,
-            ] {
-                let text = shorten_ref(read.as_ref(), mode);
-                let drawn = measure_text(window, text.as_ref()) + chip_chrome(metrics, kind);
-                let slot = &mut widest_label[mode as usize];
-                *slot = (*slot).max(drawn);
-            }
-        }
+        let widest_label = match self.hidden_columns.hides(HistoryColumn::Labels) {
+            true => [px(0.); 4],
+            false => self.widest_labels(metrics, window, cx),
+        };
 
         let widest_age = self.widest_age(window, cx);
         let mut layout = fit(
@@ -3412,6 +3535,68 @@ impl GitGraph {
         // a deeper lane drawn outside the column it belongs to.
         layout.lane_cap = layout.lane_cap.min(self.lanes_on_the_screen(window, cx));
         layout
+    }
+
+    fn widest_labels(&self, metrics: GraphMetrics, window: &Window, cx: &App) -> [Pixels; 4] {
+        const STYLES_KEPT: usize = 4;
+
+        let names = &self.graph_data.label_names;
+        if names.is_empty() {
+            return [px(0.); 4];
+        }
+        let style = window.text_style();
+        let font = style.font();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let head = self.head_branch_name(cx);
+
+        let mut kept = self.widest_labels.borrow_mut();
+        let known = kept.iter().position(|labels| {
+            labels.font_size == font_size
+                && labels.label_size == metrics.label
+                && labels.head == head
+                && labels.measured <= names.len()
+                && labels.remote_names == self.remote_names
+                && labels.font == font
+        });
+        let mut labels = match known {
+            Some(index) => kept.remove(index),
+            None => WidestLabels {
+                font,
+                font_size,
+                label_size: metrics.label,
+                head,
+                remote_names: self.remote_names.clone(),
+                measured: 0,
+                widths: [px(0.); 4],
+            },
+        };
+
+        for name in names.iter().skip(labels.measured) {
+            let Some((kind, read)) =
+                read_ref(name.as_ref(), labels.head.as_deref(), &self.remote_names)
+            else {
+                continue;
+            };
+            #[cfg(test)]
+            self.labels_measured.set(self.labels_measured.get() + 1);
+            for mode in [
+                LabelMode::Full,
+                LabelMode::Abbreviated,
+                LabelMode::Single,
+                LabelMode::Inline,
+            ] {
+                let text = shorten_ref(read.as_ref(), mode);
+                let drawn = measure_text(window, text.as_ref()) + chip_chrome(metrics, kind);
+                let slot = &mut labels.widths[mode as usize];
+                *slot = (*slot).max(drawn);
+            }
+        }
+        labels.measured = names.len();
+
+        let widths = labels.widths;
+        kept.insert(0, labels);
+        kept.truncate(STYLES_KEPT);
+        widths
     }
 
     /// How wide the age column has to be.
@@ -4318,68 +4503,40 @@ impl GitGraph {
     /// Works out which rows the filter leaves, and hands the list its new
     /// length. Called whenever the filter changes or the history grows.
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        if !self.filter.is_on() {
+        if self.filter.solo.is_none() && self.filter.hidden.is_empty() {
             self.kept_rows = None;
+            self.filter_walk = None;
             cx.notify();
             return;
         }
 
-        let head = self.head_branch_name(cx);
-        // Every branch the filter has an opinion about, and the rows behind it.
-        let mut keep: Option<HashSet<usize>> = None;
-        let mut drop: HashSet<usize> = HashSet::default();
-        let mut gave_up = false;
+        let rows = self.graph_data.commits.len();
+        let mut walk = self
+            .filter_walk
+            .take()
+            .filter(|walk| walk.is_for(&self.filter) && walk.rows <= rows)
+            .unwrap_or_else(|| FilterWalk::new(&self.filter));
+        let rows_before = walk.rows;
+        let found_before = walk.found;
+        let first_reached = walk.advance(&self.graph_data);
 
-        for row in 0..self.graph_data.commits.len() {
-            let Some(commit) = self.graph_data.commits.get(row) else {
-                break;
-            };
-            if commit.data.ref_names.is_empty() {
-                continue;
+        // New commits normally only add rows at the end. A branch turning up for
+        // the first time, or a parent printed above its child, changes what was
+        // decided about the rows before them.
+        let kept_before = self.kept_rows.take().filter(|_| {
+            rows_before > 0
+                && walk.found == found_before
+                && first_reached.is_none_or(|row| row >= rows_before)
+        });
+        let kept = match kept_before {
+            Some(mut kept) => {
+                Rc::make_mut(&mut kept).extend((rows_before..rows).filter(|row| walk.keeps(*row)));
+                kept
             }
-            let names: Vec<SharedString> = commit
-                .data
-                .ref_names
-                .iter()
-                .filter_map(|name| {
-                    read_ref(name.as_ref(), head.as_deref(), &self.remote_names)
-                        .map(|(_, read)| read)
-                })
-                .collect();
-
-            for name in names {
-                let Some(reached) = self.graph_data.branch_of(row, Self::BRANCH_WALK_BUDGET) else {
-                    gave_up = true;
-                    continue;
-                };
-                match self.filter.solo.as_ref() {
-                    // Soloing one branch decides the whole of what is kept.
-                    Some(only) if *only == name => {
-                        keep.get_or_insert_with(HashSet::default).extend(reached);
-                    }
-                    Some(_) => {}
-                    None if !self.filter.keeps(&name) => drop.extend(reached),
-                    None => {}
-                }
-            }
-        }
-
-        // A history too large to walk keeps everything rather than losing rows
-        // the reader did not ask to lose.
-        if gave_up && keep.is_none() {
-            self.kept_rows = None;
-            cx.notify();
-            return;
-        }
-
-        let kept: Vec<usize> = (0..self.graph_data.commits.len())
-            .filter(|row| match &keep {
-                Some(keep) => keep.contains(row),
-                None => !drop.contains(row),
-            })
-            .collect();
-
-        self.kept_rows = Some(Rc::new(kept));
+            None => Rc::new((0..rows).filter(|row| walk.keeps(*row)).collect()),
+        };
+        self.kept_rows = Some(kept);
+        self.filter_walk = Some(walk);
         // The selection is in rows of the history, and the row it names may
         // have just been filtered away.
         if let Some(selected) = self.selected_entry_idx
@@ -4797,6 +4954,10 @@ impl GitGraph {
             filter: HistoryFilter::default(),
             zoom: 1.0,
             kept_rows: None,
+            filter_walk: None,
+            widest_labels: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            labels_measured: Cell::new(0),
             picked_rows: Vec::new(),
             #[cfg(test)]
             last_drop_offer: None,
@@ -14838,6 +14999,206 @@ mod tests {
 
             graph.toggle_solo("feature".into(), cx);
             assert_eq!(graph.rows_in_the_list(all), all);
+        });
+    }
+
+    /// A branch of `length` commits of its own above a `main` of two, with a
+    /// label on every `label_every`th commit of the branch.
+    fn long_branch_commits(length: usize, label_every: usize) -> Vec<Arc<InitialGraphCommitData>> {
+        let mut commits = unlabelled_commits(length + 2);
+        let base = commits[length + 1].sha;
+        for (row, commit) in commits.iter_mut().enumerate() {
+            let label = match row {
+                0 => "long".to_string(),
+                row if row == length => "main".to_string(),
+                row if row < length && row % label_every == 0 => format!("topic-{row}"),
+                _ => continue,
+            };
+            *commit = Arc::new(InitialGraphCommitData {
+                sha: commit.sha,
+                parents: commit.parents.clone(),
+                ref_names: vec![label.into()],
+            });
+        }
+        // The branch leaves from the base, not from the tip of main.
+        let last = &commits[length - 1];
+        commits[length - 1] = Arc::new(InitialGraphCommitData {
+            sha: last.sha,
+            parents: smallvec![base],
+            ref_names: last.ref_names.clone(),
+        });
+        commits
+    }
+
+    fn rows_listed(graph: &GitGraph) -> Vec<usize> {
+        (0..graph.rows_in_the_list(graph.graph_data.commits.len()))
+            .filter_map(|at| graph.row_at(at))
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn test_hiding_a_branch_longer_than_the_hover_budget(cx: &mut TestAppContext) {
+        init_test(cx);
+        let length = GitGraph::BRANCH_WALK_BUDGET + 1_000;
+        let (git_graph, cx) = drawn_history(
+            cx,
+            long_branch_commits(length, 100),
+            gpui::size(px(1400.), px(800.)),
+        )
+        .await;
+
+        git_graph.update_in(cx, |graph, _window, cx| {
+            assert_eq!(graph.graph_data.commits.len(), length + 2);
+            graph.toggle_hidden("long".into(), cx);
+            assert_eq!(
+                rows_listed(graph),
+                vec![length],
+                "hiding a long branch left its commits in the list"
+            );
+
+            let walk = graph.filter_walk.as_ref().expect("a filter is on");
+            assert_eq!(
+                walk.rows_walked,
+                length + 1,
+                "the history is walked once from the hidden branch, not once per label"
+            );
+
+            graph.toggle_hidden("long".into(), cx);
+            assert_eq!(rows_listed(graph).len(), length + 2);
+        });
+    }
+
+    #[gpui::test]
+    fn test_a_filter_follows_a_history_that_streams_in(_cx: &mut TestAppContext) {
+        let mut rng = StdRng::seed_from_u64(71);
+        let commits = generate_random_commit_dag(&mut rng, 300, true)
+            .into_iter()
+            .enumerate()
+            .map(|(row, commit)| {
+                Arc::new(InitialGraphCommitData {
+                    sha: commit.sha,
+                    parents: commit.parents.clone(),
+                    ref_names: match row % 40 {
+                        5 => vec![format!("branch-{row}").into()],
+                        _ => vec![],
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut whole = GraphData::new(8);
+        whole.add_commits(&commits);
+
+        let hiding = HistoryFilter {
+            hidden: vec!["branch-45".into(), "branch-205".into()],
+            ..HistoryFilter::default()
+        };
+        let mut behind_hidden = whole.branch_of(45, usize::MAX).expect("in the history");
+        behind_hidden.extend(whole.branch_of(205, usize::MAX).expect("in the history"));
+        let only = HistoryFilter {
+            solo: Some("branch-165".into()),
+            ..HistoryFilter::default()
+        };
+        let behind_only = whole.branch_of(165, usize::MAX).expect("in the history");
+
+        for chunk in [1, 7, 300] {
+            let mut graph = GraphData::new(8);
+            let mut hidden_walk = FilterWalk::new(&hiding);
+            let mut only_walk = FilterWalk::new(&only);
+            for part in commits.chunks(chunk) {
+                graph.add_commits(part);
+                hidden_walk.advance(&graph);
+                only_walk.advance(&graph);
+            }
+            for row in 0..commits.len() {
+                assert_eq!(hidden_walk.keeps(row), !behind_hidden.contains(&row));
+                assert_eq!(only_walk.keeps(row), behind_only.contains(&row));
+            }
+            assert_eq!(hidden_walk.rows_walked, behind_hidden.len());
+        }
+    }
+
+    #[gpui::test]
+    fn test_a_parent_printed_above_its_child_is_hidden_with_it(_cx: &mut TestAppContext) {
+        let mut rng = StdRng::seed_from_u64(73);
+        let oids: Vec<Oid> = (0..4).map(|_| Oid::random(&mut rng)).collect();
+        let of = |idx: usize, parents: SmallVec<[Oid; 1]>, refs: Vec<SharedString>| {
+            Arc::new(InitialGraphCommitData {
+                sha: oids[idx],
+                parents,
+                ref_names: refs,
+            })
+        };
+        let mut graph = GraphData::new(8);
+        let mut walk = FilterWalk::new(&HistoryFilter {
+            hidden: vec!["side".into()],
+            ..HistoryFilter::default()
+        });
+        graph.add_commits(&[
+            of(0, smallvec![], vec!["main".into()]),
+            of(1, smallvec![oids[3]], vec![]),
+        ]);
+        assert_eq!(walk.advance(&graph), None);
+        graph.add_commits(&[
+            of(2, smallvec![oids[1]], vec!["side".into()]),
+            of(3, smallvec![], vec![]),
+        ]);
+        assert_eq!(walk.advance(&graph), Some(1));
+        let kept: Vec<usize> = (0..4).filter(|row| walk.keeps(*row)).collect();
+        assert_eq!(kept, vec![0]);
+    }
+
+    #[gpui::test]
+    async fn test_labels_are_measured_once_and_not_per_frame(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (git_graph, cx) = drawn_history(
+            cx,
+            long_branch_commits(400, 10),
+            gpui::size(px(1400.), px(800.)),
+        )
+        .await;
+
+        let widths = git_graph.update_in(cx, |graph, window, cx| {
+            let metrics = graph.metrics(window);
+            let widths = graph.widest_labels(metrics, window, cx);
+            graph.labels_measured.set(0);
+            widths
+        });
+        for _ in 0..3 {
+            cx.draw(
+                point(px(0.), px(0.)),
+                gpui::size(px(1400.), px(800.)),
+                |_, _| git_graph.clone().into_any_element(),
+            );
+        }
+        git_graph.update_in(cx, |graph, window, cx| {
+            assert_eq!(
+                graph.labels_measured.get(),
+                0,
+                "drawing the same history again measured its labels again"
+            );
+
+            // Only what is new is measured, and a wider label does widen it.
+            let longest: SharedString = "a-branch-with-a-name-longer-than-any-other".into();
+            graph
+                .graph_data
+                .note_label_names(std::slice::from_ref(&longest));
+            let metrics = graph.metrics(window);
+            let wider = graph.widest_labels(metrics, window, cx);
+            assert_eq!(graph.labels_measured.get(), 1);
+            assert_eq!(
+                wider[LabelMode::Full as usize],
+                measure_text(window, &longest) + chip_chrome(metrics, RefKind::Branch)
+            );
+            assert!(wider[LabelMode::Full as usize] > widths[LabelMode::Full as usize]);
+
+            // Another size of row is another measurement of every label.
+            graph.zoom_to(1.5, cx);
+            graph.labels_measured.set(0);
+            graph.widest_labels(graph.metrics(window), window, cx);
+            assert_eq!(
+                graph.labels_measured.get(),
+                graph.graph_data.label_names.len()
+            );
         });
     }
 

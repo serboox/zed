@@ -4,13 +4,12 @@ use language::{Buffer, BufferSnapshot, CodeLabel};
 use lsp::CompletionContext;
 use project::lsp_store::CompletionDocumentation;
 use project::{Completion, CompletionSource, InProcessCompletions, InProcessProject};
-use ruff_db::files::{File, system_path_to_file};
 use text::{PointUtf16, ToOffset as _};
 use ty_ide::{CompletionCapabilities, CompletionInsertTextFormat, CompletionSettings};
 use ty_project::SemanticDb as _;
 use ty_python_semantic::ProgramEnvironment;
 
-use crate::{Asked, PythonProject, TypesFromTy, what_was_asked};
+use crate::{Asked, PythonProject, TypesFromTy};
 
 /// One suggestion, already turned into the plain strings an editor shows, so
 /// that nothing borrowed from the database escapes the lock it was read under.
@@ -38,10 +37,8 @@ impl InProcessCompletions for TypesFromTy {
         let Some(start) = member_being_typed(&snapshot, offset) else {
             return nothing();
         };
-        let Some(asked) = what_was_asked(&project.worktree_roots, buffer, position, cx) else {
-            return nothing();
-        };
-        let Some(project) = self.project_for(&asked.root) else {
+        let Some((project, asked)) = self.asked(&project.worktree_roots, buffer, position, cx)
+        else {
             return nothing();
         };
 
@@ -118,23 +115,8 @@ fn is_name_character(character: char) -> bool {
 }
 
 /// Asks `ty` what the expression before the cursor's `.` has on it.
-///
-/// Returns nothing rather than propagating a panic, for the same reason the
-/// hover side does: a type-inference query that falls over is a menu that
-/// misses some entries, and must not be the end of the editor being typed into.
 pub(crate) fn offer(project: &PythonProject, asked: &Asked) -> Vec<Offered> {
-    let Ok(mut database) = project.database.lock() else {
-        return Vec::new();
-    };
-    if project.open.record(&asked.path, asked.text.clone()) {
-        File::sync_path(&mut *database, &asked.path);
-    }
-    let database = &*database;
-
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Ok(file) = system_path_to_file(database, &asked.path) else {
-            return Vec::new();
-        };
+    let offered = project.ask(&asked.path, &asked.text, |database, file| {
         let program_file = database.program_file(file);
         let environment = ProgramEnvironment::from_file(program_file);
         // Names that are not imported yet are left to the symbol index: taking
@@ -144,7 +126,7 @@ pub(crate) fn offer(project: &PythonProject, asked: &Asked) -> Vec<Offered> {
             auto_import: false,
             complete_function_parentheses: false,
         };
-        ty_ide::completion(
+        let offered = ty_ide::completion(
             database,
             &settings,
             CompletionCapabilities::default(),
@@ -178,9 +160,10 @@ pub(crate) fn offer(project: &PythonProject, asked: &Asked) -> Vec<Offered> {
                 documentation,
             }
         })
-        .collect()
-    }))
-    .unwrap_or_default()
+        .collect();
+        Some(offered)
+    });
+    offered.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -201,7 +184,6 @@ mod tests {
         offer(
             &project,
             &Asked {
-                root: directory.path().to_path_buf(),
                 path: SystemPathBuf::from_path_buf(path).expect("a UTF-8 path"),
                 text: source.to_string(),
                 offset: TextSize::try_from(offset).expect("an offset that fits"),

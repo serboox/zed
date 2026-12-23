@@ -17,6 +17,7 @@ pub mod path_list {
     pub use util::path_list::{PathList, SerializedPathList};
 }
 pub mod only_the_document;
+pub mod open_file_checks;
 pub mod path_link;
 mod persistence;
 pub mod preview_appearance;
@@ -10868,7 +10869,7 @@ fn open_items(
 
 fn finish_opening_items(
     restored_items: Option<Task<Result<Vec<Option<Box<dyn ItemHandle>>>>>>,
-    mut project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
+    project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
     restoring: Option<StopRestoringOnDrop>,
     window: &Window,
     cx: &Context<Workspace>,

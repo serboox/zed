@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
-use gpui::{App, AsyncApp, Entity, Task, WeakEntity, actions};
+use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity, actions};
 use language::{Buffer, DiagnosticSourceKind};
 use project::Project;
 use project::buffer_store::BufferStoreEvent;
+use project::project_checks::{CheckScope, CheckTurn, ProjectChecks, stop_with_owner};
 
 use crate::fixing::Fixes;
 use crate::what_ruff_reported;
@@ -49,15 +50,22 @@ const RUFF_COULD_NOT_RUN: i32 = 2;
 
 /// The source of a project's lint diagnostics: what it last reported, and
 /// what it is running now.
-#[derive(Default)]
 struct Watching {
     /// Files that had diagnostics last time. A file that has been fixed has
     /// to be told so -- the editor keeps what it was last given until it is
     /// given something else, so a cleared file needs an empty report rather
     /// than silence.
     reported_in: HashSet<PathBuf>,
-    /// The lint in flight. Dropped, and so cancelled, when another starts.
-    running: Option<Task<()>>,
+    checks: ProjectChecks,
+}
+
+impl Default for Watching {
+    fn default() -> Self {
+        Self {
+            reported_in: HashSet::default(),
+            checks: ProjectChecks::new("ruff"),
+        }
+    }
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -70,6 +78,13 @@ pub(crate) fn init(cx: &mut App) {
         let project = workspace.project().clone();
         let watching = Rc::new(RefCell::new(Watching::default()));
         let fixes = fixes.clone();
+        stop_with_owner(
+            {
+                let watching = watching.clone();
+                move || watching.borrow_mut().checks.stop()
+            },
+            cx,
+        );
 
         // Every buffer already open, and every one opened later. Collected
         // first: reading the store borrows the context that watching one
@@ -81,11 +96,15 @@ pub(crate) fn init(cx: &mut App) {
         }
         let buffer_store = project.read(cx).buffer_store().clone();
         cx.subscribe(&buffer_store, {
-            let project = project.clone();
+            // The store belongs to the project, so a strong handle here would
+            // keep a closed project alive for good.
+            let project = project.downgrade();
             let watching = watching.clone();
             let fixes = fixes.clone();
             move |_: &mut workspace::Workspace, _, event, cx| {
-                if let BufferStoreEvent::BufferAdded(buffer) = event {
+                if let BufferStoreEvent::BufferAdded(buffer) = event
+                    && let Some(project) = project.upgrade()
+                {
                     watch_one(&project, buffer, &watching, &fixes, cx);
                 }
             }
@@ -120,7 +139,7 @@ fn watch_one(
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
     cx.subscribe(buffer, {
-        let project = project.clone();
+        let project = project.downgrade();
         let watching = watching.clone();
         let fixes = fixes.clone();
         move |_: &mut workspace::Workspace, buffer, event, cx| {
@@ -134,6 +153,9 @@ fn watch_one(
             if !is_python(&buffer, cx) {
                 return;
             }
+            let Some(project) = project.upgrade() else {
+                return;
+            };
             if served_by_a_language_server(&project, &buffer, cx) {
                 return;
             }
@@ -170,7 +192,7 @@ pub(crate) fn is_python(buffer: &Entity<Buffer>, cx: &App) -> bool {
         .is_some_and(|language| language.name().as_ref() == "Python")
 }
 
-/// Starts a lint, cancelling whichever one was running. The previous answer
+/// Starts a lint, ending whichever one was running. The previous answer
 /// is about a file that has since changed, and finishing it would show the
 /// reader a finding they have already fixed.
 fn ask_ruff(
@@ -182,13 +204,23 @@ fn ask_ruff(
     let Some(root) = a_python_project_root(project, cx) else {
         return;
     };
+    let run = watching
+        .borrow_mut()
+        .checks
+        .replace(root, CheckScope::Whole, cx);
+    let stop = run.stop_handle();
     let project = project.downgrade();
     let held = watching.clone();
     let fixes = fixes.clone();
     let task = cx.spawn(async move |_, cx| {
         cx.background_executor().timer(SETTLE).await;
-        let output = match run_ruff(&root).await {
-            Ok(output) => output,
+        let turn = run.wait_for_turn().await;
+        let root = turn.root.clone();
+        let asked = cx
+            .background_spawn(async move { run_ruff(&turn).await })
+            .await;
+        let reported = match asked {
+            Ok(reported) => reported,
             Err(error) => {
                 // A project with no ruff anywhere is the ordinary case, not a
                 // fault, so this stays out of the reader's way -- and either
@@ -197,11 +229,11 @@ fn ask_ruff(
                 return;
             }
         };
-        if let Err(error) = show_what_it_said(&project, &root, &output, &held, &fixes, cx).await {
+        if let Err(error) = show_what_it_said(&project, reported, &held, &fixes, cx) {
             log::warn!("showing what ruff said: {error:#}");
         }
     });
-    watching.borrow_mut().running = Some(task);
+    watching.borrow_mut().checks.started(stop, task);
 }
 
 /// The root of the Python project this editor has open, or nothing where it
@@ -258,7 +290,8 @@ fn ruff_binary() -> OsString {
     }
 }
 
-async fn run_ruff(root: &Path) -> Result<String> {
+async fn run_ruff(turn: &CheckTurn) -> Result<Vec<crate::Reported>> {
+    let root = turn.root.as_path();
     let ruff = where_ruff_is(
         root,
         std::env::var_os("VIRTUAL_ENV").map(PathBuf::from),
@@ -266,19 +299,15 @@ async fn run_ruff(root: &Path) -> Result<String> {
         || which::which("ruff").ok(),
     )
     .context("ruff is not in this project's virtualenv or on PATH")?;
-    let asked = smol::process::Command::new(&ruff)
-        .current_dir(root)
-        .args(["check", "--output-format", "json", "--quiet", "."])
-        // Kept off the terminal: the reader asked for diagnostics, not for a
-        // lint log, and ruff's own errors go to stderr.
-        .stderr(std::process::Stdio::null())
-        .output()
-        .await
-        .with_context(|| format!("running {} in {}", ruff.display(), root.display()))?;
+    let asked = turn
+        .output(&ruff, ["check", "--output-format", "json", "--quiet", "."])
+        .await?;
     if asked.status.code() == Some(RUFF_COULD_NOT_RUN) {
         return Err(anyhow!("ruff could not run in {}", root.display()));
     }
-    String::from_utf8(asked.stdout).context("ruff's report is not text")
+    let output = String::from_utf8(asked.stdout).context("ruff's report is not text")?;
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
+    Ok(what_ruff_reported(&output, root, read))
 }
 
 /// What to tell the editor, and what to remember having told it.
@@ -312,16 +341,13 @@ fn what_to_tell(
 /// Files ruff complained about, and files it stopped complaining about, both
 /// told to the editor. The second half is the one that is easy to forget:
 /// what the editor was last given it keeps.
-async fn show_what_it_said(
+fn show_what_it_said(
     project: &WeakEntity<Project>,
-    root: &Path,
-    output: &str,
+    reported: Vec<crate::Reported>,
     watching: &Rc<RefCell<Watching>>,
     fixes: &Arc<Mutex<Fixes>>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let read = |path: &Path| std::fs::read_to_string(path).ok();
-    let reported = what_ruff_reported(output, root, read);
     match fixes.lock() {
         Ok(mut fixes) => fixes.remember(&reported),
         // A poisoned store means a panic while it was held. The diagnostics

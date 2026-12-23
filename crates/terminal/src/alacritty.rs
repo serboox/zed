@@ -36,10 +36,10 @@ use vte::ansi::{Handler, Processor, Rgb, StdSyncHandler};
 use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
 
 use crate::{
-    Cell, Color, Content, Cursor, CursorShape, GridLinesChange, HoveredWord, Hyperlink,
-    HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll, Search,
-    Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent, TerminalBounds,
-    ViMotion,
+    Cell, Color, Content, ContentFromRow, Cursor, CursorShape, GridLinesChange, HoveredWord,
+    Hyperlink, HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll,
+    Search, Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent,
+    TerminalBounds, ViMotion,
     pty_info::ProcessIdGetter,
     terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape},
 };
@@ -999,6 +999,47 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     let start = AlacPoint::new(term.topmost_line(), Column(0));
     let end = AlacPoint::new(term.bottommost_line(), term.last_column());
     term.bounds_to_string(start, end)
+}
+
+/// How many rows above the screen a reader compares with what it has read. A
+/// full scrollback drops an old row for each new one, so the same row number may
+/// hold the same few lines again: a program that repeats itself is only told
+/// from one that has stopped by a long stretch of its output.
+const ROWS_TO_RECOGNISE_A_PLACE_BY: i32 = 512;
+
+/// The text from `row` down, where rows are counted from the oldest one kept.
+pub(super) fn content_text_from_row(term: &Term<ZedListener>, row: usize) -> ContentFromRow {
+    let grid = term.grid();
+    let topmost = term.topmost_line().0;
+    let bottommost = term.bottommost_line().0;
+    let resume_at =
+        find_logical_line_start(grid, topmost.max(-ROWS_TO_RECOGNISE_A_PLACE_BY), topmost);
+    let start = find_logical_line_start(
+        grid,
+        topmost.saturating_add(row as i32).min(bottommost),
+        topmost,
+    );
+    let text_between = |first: i32, last: i32| {
+        term.bounds_to_string(
+            AlacPoint::new(Line(first), Column(0)),
+            AlacPoint::new(Line(last), term.last_column()),
+        )
+    };
+    let (text, resume_offset, resume) = if start < resume_at {
+        let mut text = text_between(start, resume_at - 1);
+        text.push('\n');
+        let resume_offset = text.len();
+        text.push_str(&text_between(resume_at, bottommost));
+        (text, resume_offset, resume_at)
+    } else {
+        (text_between(start, bottommost), 0, start)
+    };
+    ContentFromRow {
+        text,
+        first_row: (start - topmost) as usize,
+        resume_row: (resume - topmost) as usize,
+        resume_offset,
+    }
 }
 
 pub(super) fn total_lines(term: &Term<ZedListener>) -> usize {

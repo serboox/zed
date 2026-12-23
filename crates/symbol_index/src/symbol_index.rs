@@ -1,11 +1,12 @@
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task};
+use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Priority, Subscription, Task};
 use project::trusted_worktrees::TrustedWorktrees;
 use project::worktree_store::WorktreeStore;
 use project::{Event as ProjectEvent, PathChange, Project, WorktreeId};
@@ -15,15 +16,15 @@ use semantic_index::dependencies::{Asker, Dependencies, MemberAbroad, Toolchains
 use semantic_index::go_packages::{self, GoModules};
 use semantic_index::implementations::Hierarchy;
 use semantic_index::includes::IncludeGraph;
-use semantic_index::inventory::Inventory;
 use semantic_index::meaning::{Meaning, Meant, constructors_of};
 use semantic_index::receivers::{
     self, MeansTheMember, Members, ParsedText, Surroundings, WhoseMember,
 };
-use semantic_index::refresh;
+use semantic_index::refresh::{self, Refreshed};
 use semantic_index::resolution::{WhatItMeans, Where};
 use semantic_index::said::said_in_text;
-use semantic_index::symbols::{Catalogue, HowDeclared, Symbols};
+use semantic_index::symbols::{Catalogue, CatalogueChanges, HowDeclared, Symbols};
+use semantic_index::walk;
 use util::ResultExt as _;
 use workspace::Workspace;
 
@@ -41,6 +42,8 @@ mod answering_without_a_server;
 mod bringing_the_import_line;
 #[cfg(test)]
 mod going_to_a_qualified_name;
+#[cfg(test)]
+mod how_long_the_index_takes;
 #[cfg(test)]
 mod names_from_outside_the_project;
 #[cfg(test)]
@@ -70,17 +73,65 @@ pub enum State {
     Failed { reason: Arc<str> },
 }
 
+/// How long the project has to be quiet before what changed in it is read. A
+/// branch switch, a build and a formatter all report their files in several
+/// goes.
+const QUIET_FOR: Duration = Duration::from_millis(300);
+
+/// How many times in a row that is waited for, so that a project something keeps
+/// writing to is read all the same.
+const MOST_WAITS: usize = 5;
+
+/// How many named files are looked at one by one. With more of them a look at
+/// the whole project is the shorter way.
+const MOST_NAMED: usize = 1000;
+
+/// How many files' worth of declarations are put into the catalogue in the
+/// foreground, rather than the whole of it being read again in the background.
+const MOST_PUT_IN_PLACE: usize = 300;
+
 /// What one background pass over the project is for.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Pass {
-    /// The very first build: a full walk and parse of every file.
+    /// The pass a project is opened with. It compares the files with what the
+    /// store remembers of them, and reads all of them only where it remembers
+    /// nothing worth believing.
     InitialBuild,
-    /// One file just saved.
-    OneFile(PathBuf),
-    /// Something outside the editor's own knowledge could have changed many
-    /// files at once -- a branch switch, an external tool, several saves
-    /// arriving faster than the index could keep up with.
+    /// Files the project named as changed, added or removed.
+    These(Vec<PathBuf>),
+    /// Something changed that names no file it is about.
     WholeProject,
+}
+
+/// What has changed since the last pass started.
+#[derive(Debug, Default)]
+struct Waiting {
+    paths: HashSet<PathBuf>,
+    everything: bool,
+}
+
+impl Waiting {
+    fn add(&mut self, pass: Pass) {
+        match pass {
+            Pass::These(paths) => self.paths.extend(paths),
+            Pass::InitialBuild | Pass::WholeProject => self.everything = true,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && !self.everything
+    }
+
+    fn taken(&mut self) -> Option<Pass> {
+        if self.is_empty() {
+            return None;
+        }
+        let Self { paths, everything } = std::mem::take(self);
+        Some(match everything || paths.len() > MOST_NAMED {
+            true => Pass::WholeProject,
+            false => Pass::These(paths.into_iter().collect()),
+        })
+    }
 }
 
 /// One project's symbol index: builds itself once, keeps itself in line with
@@ -98,13 +149,13 @@ pub struct SymbolIndex {
     cores: usize,
     state: State,
     catalogue: Option<Catalogue>,
-    /// Owned by whichever background pass is presently touching them, and by
+    /// Owned by whichever background pass is presently touching it, and by
     /// nothing else at any other time -- taken out when a pass starts, and
     /// always handed back when it finishes, so two passes can never both hold
-    /// a handle to the same files at once.
-    stores: Option<(Symbols, Inventory)>,
+    /// a handle to the same file at once.
+    writer: Option<Symbols>,
     /// The same store, opened a second time and never written through. Every
-    /// question is asked of this one, so that a pass holding `stores` -- which
+    /// question is asked of this one, so that a pass holding `writer` -- which
     /// on a large project is a minute of holding them -- leaves the reader the
     /// answers the last finished pass gave rather than none.
     reader: Option<Symbols>,
@@ -124,11 +175,12 @@ pub struct SymbolIndex {
     /// Taken in the constructor, for asking whether the project is trusted
     /// while the project itself is being updated.
     worktree_store: Entity<WorktreeStore>,
-    /// Set when a refresh was asked for while a pass was already running.
-    /// Coalesced rather than queued in detail: whatever it was, a whole-
-    /// project refresh is a safe superset of it, and is what runs once the
-    /// current pass hands the stores back.
-    refresh_pending: bool,
+    /// What no pass has looked at yet.
+    waiting: Waiting,
+    /// Whether anything was added to that since the wait for quiet began.
+    is_still_changing: bool,
+    /// The wait for quiet, where there is one.
+    _quiet: Option<Task<()>>,
     /// The task presently running a pass, held so that dropping this entity
     /// (the project closing) drops it too, rather than a finished background
     /// pass trying to write its result into an entity that is gone.
@@ -160,9 +212,8 @@ impl SymbolIndex {
                 (worktree.abs_path().to_path_buf(), worktree.id())
             });
 
-        // Every core but one, matching the plan's own convention for the
-        // build passes this crate wraps -- see `semantic_index::measure`.
-        let cores = cx.background_executor().num_cpus().saturating_sub(1).max(1);
+        // Nobody waits for a pass, and the machine is somebody's.
+        let cores = (cx.background_executor().num_cpus() / 2).max(1);
         let subscription = cx.subscribe(&project, Self::handle_project_event);
         let worktree_store = project.read(cx).worktree_store();
 
@@ -172,14 +223,16 @@ impl SymbolIndex {
             cores,
             state: State::NotBuilt,
             catalogue: None,
-            stores: None,
+            writer: None,
             reader: None,
             kept_at: None,
             go_modules: None,
             includes: None,
             dependencies: None,
             worktree_store,
-            refresh_pending: false,
+            waiting: Waiting::default(),
+            is_still_changing: false,
+            _quiet: None,
             _task: None,
             _subscription: subscription,
         };
@@ -194,7 +247,7 @@ impl SymbolIndex {
 
         match open_stores(&index_dir, &this.root) {
             Ok(opened) => {
-                this.stores = Some((opened.symbols, opened.inventory));
+                this.writer = Some(opened.symbols);
                 this.reader = Some(opened.reader);
                 this.kept_at = Some(opened.kept_at);
                 this.start_pass(Pass::InitialBuild, cx);
@@ -509,11 +562,9 @@ impl SymbolIndex {
             .find(|one| one.line == row + 1)
     }
 
-    /// The declaration a row of a hierarchy stands for.
-    fn declaration_of(&self, called: &call_hierarchy::Called) -> Option<Definition> {
-        let path = called.path.strip_prefix(&self.root).ok()?;
-        let path = path.to_string_lossy().replace('\\', "/");
-        self.declaration_on(&path, called.row, &called.name)
+    fn relative(&self, path: &Path) -> Option<String> {
+        let path = path.strip_prefix(&self.root).ok()?;
+        Some(path.to_string_lossy().replace('\\', "/"))
     }
 
     /// Everything it takes to find what implements a trait, an interface, a
@@ -532,29 +583,24 @@ impl SymbolIndex {
         })
     }
 
-    /// The types of the project a type says it is built on.
-    pub fn supertypes_of(&self, declared: &Definition) -> Vec<(PathBuf, Definition)> {
-        self.asked_of_the_hierarchy(declared, |hierarchy| hierarchy.supertypes_of(declared))
-    }
-
-    /// The types built on a type, one step down.
-    pub fn subtypes_of(&self, declared: &Definition) -> Vec<(PathBuf, Definition)> {
-        self.asked_of_the_hierarchy(declared, |hierarchy| hierarchy.subtypes_of(declared))
-    }
-
-    fn asked_of_the_hierarchy(
+    /// Everything it takes to find the types one step up or down from the one a
+    /// row of a hierarchy stands for, to be done away from the foreground
+    /// thread: a Go interface is compared with every type of the project.
+    pub(crate) fn looking_for_related_types(
         &self,
-        declared: &Definition,
-        question: impl FnOnce(&Hierarchy) -> Result<Vec<Definition>>,
-    ) -> Vec<(PathBuf, Definition)> {
-        self.asked(|store| {
-            let surroundings = self.surroundings(None);
-            question(&Hierarchy::new(store, &declared.language, &surroundings))
+        called: &call_hierarchy::Called,
+        related: Related,
+    ) -> Option<LookingForRelatedTypes> {
+        Some(LookingForRelatedTypes {
+            kept_at: self.kept_at.clone()?,
+            root: self.root.clone(),
+            go_modules: self.go_modules.clone(),
+            includes: self.includes.clone(),
+            path: self.relative(&called.path)?,
+            line: called.row + 1,
+            name: called.name.clone(),
+            related,
         })
-        .unwrap_or_default()
-        .into_iter()
-        .map(|one| (self.root.join(&one.path), one))
-        .collect()
     }
 
     /// Everything it takes to tell which places mean one member, to be done
@@ -716,9 +762,9 @@ impl SymbolIndex {
     /// buffer is saved to disk: the worktree's own file watcher notices the
     /// write and reports it here, together with everything else that can
     /// change a file's contents without the editor being told directly (a
-    /// branch switch, an external tool). One real save reports as exactly one
-    /// entry in the set; a branch switch reports as many at once, which is
-    /// what tells the two apart below.
+    /// branch switch, an external tool). It names every file it is about, the
+    /// files of a directory that came or went among them, so those are all
+    /// that is looked at.
     ///
     /// This function must never read or update `project` itself: it runs
     /// while `project` is in the middle of emitting the very event this
@@ -739,40 +785,62 @@ impl SymbolIndex {
             return;
         }
 
-        let mut real_paths: Vec<PathBuf> = Vec::new();
-        let mut any_removed = false;
         for (path, _, change) in changes.iter() {
             match change {
                 // Reported only during the worktree's own initial scan, which
                 // this entity's own initial build already accounts for.
                 PathChange::Loaded => continue,
-                PathChange::Removed => any_removed = true,
-                PathChange::Added | PathChange::Updated | PathChange::AddedOrUpdated => {}
+                PathChange::Removed
+                | PathChange::Added
+                | PathChange::Updated
+                | PathChange::AddedOrUpdated => {}
             }
-            real_paths.push(self.root.join(path.as_std_path()));
+            let path = self.root.join(path.as_std_path());
+            // What an ignore file takes out of the project or lets into it is
+            // named by nobody.
+            self.waiting.everything |= path
+                .file_name()
+                .is_some_and(|name| name == ".gitignore" || name == ".ignore");
+            self.waiting.paths.insert(path);
         }
-        if real_paths.is_empty() {
-            return;
-        }
-
-        // Exactly one file, and nothing removed: cheap enough to be the save
-        // this event exists to report, so it gets the one-file pass. Anything
-        // broader -- several files at once, or any removal, which the
-        // one-file pass has no way to record -- goes through the
-        // whole-project pass instead.
-        if real_paths.len() == 1 && !any_removed {
-            let path = real_paths
-                .into_iter()
-                .next()
-                .expect("checked non-empty above");
-            self.start_pass(Pass::OneFile(path), cx);
-        } else {
-            self.start_pass(Pass::WholeProject, cx);
+        if !self.waiting.is_empty() {
+            self.is_still_changing = true;
+            self.wait_for_quiet(cx);
         }
     }
 
+    /// Starts a pass over what is waiting once nothing more has come for a
+    /// while. Whoever is running a pass comes here when it is done.
+    fn wait_for_quiet(&mut self, cx: &mut Context<Self>) {
+        if self._task.is_some() || self._quiet.is_some() {
+            return;
+        }
+        self.is_still_changing = false;
+        self._quiet = Some(cx.spawn(async move |this, cx| {
+            // Counted and not timed: the clock of a test does not move while
+            // the test does not move it.
+            for _ in 0..MOST_WAITS {
+                cx.background_executor().timer(QUIET_FOR).await;
+                let is_still_changing =
+                    this.update(cx, |this, _| std::mem::take(&mut this.is_still_changing));
+                match is_still_changing {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            this.update(cx, |this, cx| {
+                this._quiet = None;
+                if let Some(pass) = this.waiting.taken() {
+                    this.start_pass(pass, cx);
+                }
+            })
+            .log_err();
+        }));
+    }
+
     /// Starts `pass` in the background, or -- if a pass is already running --
-    /// records that another one is owed once this one finishes.
+    /// leaves what it is about to be looked at once that one finishes.
     ///
     /// A pass that is genuinely superseded is not raced against the one
     /// already running: `semantic_index`'s build and refresh passes are
@@ -785,16 +853,15 @@ impl SymbolIndex {
     /// database is about.
     fn start_pass(&mut self, pass: Pass, cx: &mut Context<Self>) {
         if self._task.is_some() {
-            self.refresh_pending = true;
+            self.waiting.add(pass);
             return;
         }
-        let Some((symbols, inventory)) = self.stores.take() else {
-            // Should not happen: `stores` is `None` only while `_task` is
+        let Some(symbols) = self.writer.take() else {
+            // Should not happen: `writer` is `None` only while `_task` is
             // `Some`, and that was just ruled out above. Recorded rather than
-            // silently dropped, and retried once whatever is holding them
-            // finishes.
+            // silently dropped, and retried once something else changes.
             log::error!("symbol index: no store was available to start a pass with");
-            self.refresh_pending = true;
+            self.waiting.add(pass);
             return;
         };
         if matches!(pass, Pass::InitialBuild) {
@@ -804,68 +871,78 @@ impl SymbolIndex {
         let root = self.root.clone();
         let cores = self.cores;
         let task = cx.spawn(async move |this, cx| {
-            let (pass, symbols, inventory, result) = cx
-                .background_spawn(async move {
-                    let result = run_pass(&pass, &root, cores, &symbols, &inventory);
+            let (pass, symbols, result) = cx
+                .background_executor()
+                .spawn_with_priority(Priority::Low, async move {
+                    let result = run_pass(&pass, &root, cores, &symbols);
                     // Handed back rather than copied beforehand: which pass this
                     // was decides what a failure means, and only one of them can
                     // own it.
-                    (pass, symbols, inventory, result)
+                    (pass, symbols, result)
                 })
                 .await;
 
             this.update(cx, |this, cx| {
-                this.stores = Some((symbols, inventory));
+                this.writer = Some(symbols);
                 this._task = None;
                 match result {
-                    Ok(Passed {
-                        files_parsed,
-                        catalogue,
-                        go_modules,
-                        includes,
-                    }) => {
-                        let symbols = catalogue.len();
-                        this.catalogue = Some(catalogue);
-                        if let Some(go_modules) = go_modules {
-                            this.go_modules = Some(Arc::new(go_modules));
-                        }
-                        if let Some(includes) = includes {
-                            this.includes = Some(Arc::new(includes));
-                        }
-                        this.state = State::Ready {
-                            symbols,
-                            files_parsed_last_pass: files_parsed,
-                        };
-                    }
-                    Err(error) => match &pass {
+                    Ok(passed) => this.take_in(passed),
+                    Err(error) => {
                         // Only the very first build failing leaves the index
                         // with nothing to answer from at all; a later
                         // refresh failing keeps whatever the index already
                         // had, which is still a usable answer.
-                        Pass::InitialBuild => {
+                        if pass == Pass::InitialBuild {
                             this.state = State::Failed {
                                 reason: format!("{error:#}").into(),
                             };
+                        } else {
+                            log::error!("symbol index: {pass:?} failed -- {error:#}");
                         }
-                        Pass::OneFile(path) => {
-                            log::error!("symbol index: refreshing {path:?} failed -- {error:#}");
-                        }
-                        Pass::WholeProject => {
-                            log::error!(
-                                "symbol index: a whole-project refresh failed -- {error:#}"
-                            );
-                        }
-                    },
+                        // Whatever it was about is found by the next pass, which
+                        // there is no reason to start before something changes.
+                        this.waiting.everything = true;
+                        cx.notify();
+                        return;
+                    }
                 }
-                if this.refresh_pending {
-                    this.refresh_pending = false;
-                    this.start_pass(Pass::WholeProject, cx);
+                if !this.waiting.is_empty() {
+                    this.is_still_changing = true;
+                    this.wait_for_quiet(cx);
                 }
                 cx.notify();
             })
             .log_err();
         });
         self._task = Some(task);
+    }
+
+    fn take_in(&mut self, passed: Passed) {
+        let Passed {
+            files_parsed,
+            catalogue,
+            go_modules,
+            includes,
+        } = passed;
+        match catalogue {
+            PassedCatalogue::Anew(catalogue) => self.catalogue = Some(catalogue),
+            PassedCatalogue::Changes(changes) => match &mut self.catalogue {
+                Some(catalogue) => catalogue.bring_in_line(changes),
+                // The first pass failed before it could read one, which left
+                // everything to be looked at again.
+                None => self.waiting.everything = true,
+            },
+        }
+        if let Some(go_modules) = go_modules {
+            self.go_modules = Some(Arc::new(go_modules));
+        }
+        if let Some(includes) = includes {
+            self.includes = Some(Arc::new(includes));
+        }
+        self.state = State::Ready {
+            symbols: self.catalogue.as_ref().map_or(0, Catalogue::len),
+            files_parsed_last_pass: files_parsed,
+        };
     }
 }
 
@@ -917,6 +994,58 @@ impl LookingForImplementations {
             .into_iter()
             .map(|one| (self.root.join(&one.path), one))
             .collect())
+    }
+}
+
+/// Which way from a type its related ones are looked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Related {
+    /// What it says it is built on.
+    Supertypes,
+    /// What is built on it, one step down.
+    Subtypes,
+}
+
+/// A question about the types around one, with what it is asked of. See
+/// [`SymbolIndex::looking_for_related_types`].
+pub(crate) struct LookingForRelatedTypes {
+    kept_at: PathBuf,
+    root: PathBuf,
+    go_modules: Option<Arc<GoModules>>,
+    includes: Option<Arc<IncludeGraph>>,
+    path: String,
+    line: u32,
+    name: String,
+    related: Related,
+}
+
+impl LookingForRelatedTypes {
+    /// `None` where the type is no longer declared where it was.
+    pub(crate) fn found(&self) -> Result<Option<Vec<(PathBuf, Definition)>>> {
+        let store = Symbols::open_for_reading(&self.kept_at)?;
+        let found = store.in_one_reading(|store| {
+            let Some(declared) = store
+                .in_file(&self.path)?
+                .into_iter()
+                .find(|one| one.line == self.line && one.name == self.name)
+            else {
+                return Ok(None);
+            };
+            let surroundings = Surroundings::new(&self.root, None, self.go_modules.as_deref())
+                .with_includes(self.includes.as_deref());
+            let hierarchy = Hierarchy::new(store, &declared.language, &surroundings);
+            match self.related {
+                Related::Supertypes => hierarchy.supertypes_of(&declared),
+                Related::Subtypes => hierarchy.subtypes_of(&declared),
+            }
+            .map(Some)
+        })?;
+        Ok(found.map(|found| {
+            found
+                .into_iter()
+                .map(|one| (self.root.join(&one.path), one))
+                .collect()
+        }))
     }
 }
 
@@ -1102,24 +1231,16 @@ fn index_file_path(index_dir: &Path, root: &Path) -> PathBuf {
 /// falls back to an in-memory database silently if its parent directory does
 /// not exist, which would make the index look persistent while quietly not
 /// being -- creating the directory first is what keeps it honestly on disk.
-///
-/// The inventory that tracks what changed is kept in memory only: it exists
-/// to compare "before this pass" to "after it" within one run of the editor,
-/// not to remember what a *previous* run looked like, so persisting it would
-/// buy nothing without also persisting enough to prove the previous run's
-/// idea of the disk is still accurate today.
 fn open_stores(index_dir: &Path, root: &Path) -> Result<Opened> {
     std::fs::create_dir_all(index_dir).context("creating the symbol index's directory")?;
     let kept_at = index_file_path(index_dir, root);
     let symbols = Symbols::open(&kept_at).context("opening the symbol index")?;
     let reader =
         Symbols::open_for_reading(&kept_at).context("opening the symbol index for reading")?;
-    let inventory = Inventory::open_in_memory().context("opening the file inventory")?;
     Ok(Opened {
         symbols,
         reader,
         kept_at,
-        inventory,
     })
 }
 
@@ -1127,82 +1248,100 @@ struct Opened {
     symbols: Symbols,
     reader: Symbols,
     kept_at: PathBuf,
-    inventory: Inventory,
 }
 
 /// What one pass leaves behind. What it had no reason to work out again is
 /// `None`.
 struct Passed {
     files_parsed: usize,
-    catalogue: Catalogue,
+    catalogue: PassedCatalogue,
     go_modules: Option<GoModules>,
     includes: Option<IncludeGraph>,
 }
 
-/// Runs one pass and reloads the catalogue from what it left behind,
-/// entirely off the foreground thread. Returns how many files the pass
-/// itself parsed, and the catalogue built from everything the store now
-/// holds -- not only what this pass touched, since a save only ever changes
-/// one file's worth of rows but the catalogue answers for the whole project.
-fn run_pass(
-    pass: &Pass,
-    root: &Path,
-    cores: usize,
+enum PassedCatalogue {
+    Anew(Catalogue),
+    Changes(CatalogueChanges),
+}
+
+/// Runs one pass and works out what it changes in the catalogue, entirely off
+/// the foreground thread.
+fn run_pass(pass: &Pass, root: &Path, cores: usize, symbols: &Symbols) -> Result<Passed> {
+    // Asked before anything is read, so that what others write meanwhile is met
+    // by the next pass.
+    let was_written_by_others = symbols
+        .was_written_by_others()
+        .context("asking who wrote the store")?;
+    match pass {
+        Pass::InitialBuild | Pass::WholeProject => {
+            let files = walk::files_under(root);
+            let refreshed = refresh::refresh_from(root, cores, symbols, &files)
+                .context("refreshing the whole project")?;
+            Ok(Passed {
+                files_parsed: refreshed.files_parsed,
+                // Whatever the catalogue in hand may have missed, such as the
+                // end of a pass that failed, a look at everything makes good.
+                catalogue: catalogue_after(&refreshed, true, symbols)?,
+                go_modules: Some(GoModules::among(root, &files)),
+                includes: Some(includes_of(root, symbols)?),
+            })
+        }
+        Pass::These(paths) => {
+            let read_from = || {
+                paths
+                    .iter()
+                    .map(|path| IncludeGraph::is_read_from(root, path, symbols))
+                    .collect::<Result<Vec<_>>>()
+            };
+            let includes_were_read_from =
+                read_from().context("reading what the changed files included")?;
+            let refreshed = refresh::refresh_these(root, cores, paths, symbols)
+                .context("refreshing the changed files")?;
+            let includes_are_read_from =
+                read_from().context("reading what the changed files include")?;
+            let includes_are_as_they_were = !was_written_by_others
+                && !refreshed.was_built
+                && includes_were_read_from
+                    .iter()
+                    .zip(&includes_are_read_from)
+                    .all(|(before, after)| before.is_still(after));
+            // A walk of the project, so a save leaves the map alone unless it is
+            // of a file the map is read from.
+            let is_a_go_module =
+                |path: &PathBuf| path.file_name().is_some_and(|name| name == "go.mod");
+            Ok(Passed {
+                files_parsed: refreshed.files_parsed,
+                catalogue: catalogue_after(&refreshed, was_written_by_others, symbols)?,
+                go_modules: paths
+                    .iter()
+                    .any(is_a_go_module)
+                    .then(|| GoModules::read(root)),
+                includes: match includes_are_as_they_were {
+                    true => None,
+                    false => Some(includes_of(root, symbols)?),
+                },
+            })
+        }
+    }
+}
+
+fn catalogue_after(
+    refreshed: &Refreshed,
+    is_anew: bool,
     symbols: &Symbols,
-    inventory: &Inventory,
-) -> Result<Passed> {
-    let read_from = |symbols: &Symbols| match pass {
-        Pass::OneFile(path) => IncludeGraph::is_read_from(root, path, symbols).map(Some),
-        Pass::InitialBuild | Pass::WholeProject => Ok(None),
-    };
-    let includes_were_read_from =
-        read_from(symbols).context("reading what a saved file included")?;
-    let files_parsed = match pass {
-        Pass::InitialBuild => {
-            // Before the build and not after it: a file changed while the build
-            // runs is then one the next refresh finds changed, where a stock
-            // taken afterwards would hold it as already read.
-            inventory
-                .take_stock(root, cores)
-                .context("taking the first stock of the project")?;
-            semantic_index::symbols::build(root, cores, symbols)
-                .context("building the symbol index")?
-                .files
-        }
-        Pass::OneFile(path) => {
-            refresh::refresh_one_file(root, path, symbols)
-                .context("refreshing one saved file")?
-                .files_parsed
-        }
-        Pass::WholeProject => {
-            refresh::refresh(root, cores, inventory, symbols)
-                .context("refreshing the whole project")?
-                .files_parsed
-        }
-    };
-    let catalogue = Catalogue::read_from(symbols).context("reading the catalogue back")?;
-    // A walk of the project, so it is done when the project is being walked
-    // anyway. A save of one file leaves the map alone unless that file is the
-    // one the map is read from.
-    let go_modules = match pass {
-        Pass::InitialBuild | Pass::WholeProject => Some(GoModules::read(root)),
-        Pass::OneFile(path) => path
-            .file_name()
-            .is_some_and(|name| name == "go.mod")
-            .then(|| GoModules::read(root)),
-    };
-    let includes_are_read_from =
-        read_from(symbols).context("reading what a saved file includes")?;
-    let includes = match (includes_were_read_from, includes_are_read_from) {
-        (Some(before), Some(after)) if before.is_still(&after) => None,
-        _ => Some(IncludeGraph::read(root, symbols).context("reading which file includes which")?),
-    };
-    Ok(Passed {
-        files_parsed,
-        catalogue,
-        go_modules,
-        includes,
-    })
+) -> Result<PassedCatalogue> {
+    if is_anew || refreshed.was_built || refreshed.changed.len() > MOST_PUT_IN_PLACE {
+        return Catalogue::read_from(symbols)
+            .map(PassedCatalogue::Anew)
+            .context("reading the catalogue back");
+    }
+    CatalogueChanges::read_from(symbols, &refreshed.changed)
+        .map(PassedCatalogue::Changes)
+        .context("reading what changed in the catalogue")
+}
+
+fn includes_of(root: &Path, symbols: &Symbols) -> Result<IncludeGraph> {
+    IncludeGraph::read(root, symbols).context("reading which file includes which")
 }
 
 #[cfg(test)]
@@ -1268,6 +1407,240 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> Entity<SymbolIndex> {
         cx.new(|cx| SymbolIndex::new_with_index_dir(project, index_dir, cx))
+    }
+
+    fn the_project_goes_quiet(cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(QUIET_FOR * MOST_WAITS as u32);
+        cx.run_until_parked();
+    }
+
+    /// Writes a file where the index reads it and where the project watches it.
+    async fn write(project: &Entity<Project>, path: &Path, contents: &str, cx: &TestAppContext) {
+        std::fs::write(path, contents).expect("the file on disk");
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        fs.atomic_write(path.to_path_buf(), contents.to_string())
+            .await
+            .expect("the file the project has");
+    }
+
+    fn parsed_last(index: &Entity<SymbolIndex>, cx: &TestAppContext) -> usize {
+        match index.read_with(cx, |index, _| index.state().clone()) {
+            State::Ready {
+                files_parsed_last_pass,
+                ..
+            } => files_parsed_last_pass,
+            other => panic!("expected the index to be ready, found {other:?}"),
+        }
+    }
+
+    fn holds(index: &Entity<SymbolIndex>, name: &str, cx: &TestAppContext) -> bool {
+        index.read_with(cx, |index, _| {
+            let in_the_catalogue = index
+                .candidates(name, 10)
+                .iter()
+                .any(|found| found.name == name);
+            assert_eq!(
+                in_the_catalogue,
+                index.where_declared("rust", name).is_some(),
+                "the catalogue and the store say the same of {name}"
+            );
+            in_the_catalogue
+        })
+    }
+
+    #[gpui::test]
+    async fn what_changes_together_is_read_in_one_pass_and_nothing_else_is(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (held, project) = a_project(
+            &[
+                ("one.rs", "pub fn first() {}\n"),
+                ("two.rs", "pub fn second() {}\n"),
+                ("three.rs", "pub fn third() {}\n"),
+            ],
+            cx,
+        )
+        .await;
+        let (_held, index_dir) = a_scratch_index_dir();
+        let index = open_index(project.clone(), index_dir, cx);
+        cx.run_until_parked();
+
+        // Nobody says so, and a look at the whole project would find it.
+        std::fs::write(held.path().join("three.rs"), "pub fn unnamed() {}\n")
+            .expect("the file on disk");
+        write(
+            &project,
+            &held.path().join("one.rs"),
+            "pub fn changed() {}\n",
+            cx,
+        )
+        .await;
+        cx.run_until_parked();
+        write(
+            &project,
+            &held.path().join("four.rs"),
+            "pub fn added() {}\n",
+            cx,
+        )
+        .await;
+        std::fs::remove_file(held.path().join("two.rs")).expect("the file on disk");
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        fs.remove_file(&held.path().join("two.rs"), Default::default())
+            .await
+            .expect("the file the project has");
+        cx.run_until_parked();
+        assert!(
+            holds(&index, "first", cx) && holds(&index, "second", cx),
+            "nothing is read while the project is still changing"
+        );
+
+        the_project_goes_quiet(cx);
+        assert_eq!(parsed_last(&index, cx), 2, "all of it in one pass");
+        for (name, is_held) in [
+            ("first", false),
+            ("changed", true),
+            ("second", false),
+            ("added", true),
+            ("third", true),
+            ("unnamed", false),
+        ] {
+            assert_eq!(holds(&index, name, cx), is_held, "{name}");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_project_that_never_goes_quiet_is_read_all_the_same(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (held, project) = a_project(&[("one.rs", "pub fn first() {}\n")], cx).await;
+        let (_held, index_dir) = a_scratch_index_dir();
+        let index = open_index(project.clone(), index_dir, cx);
+        cx.run_until_parked();
+
+        let half = QUIET_FOR / 2;
+        for at in 0..=2 * MOST_WAITS {
+            write(
+                &project,
+                &held.path().join("one.rs"),
+                &format!("pub fn version_{at}() {{}}\n"),
+                cx,
+            )
+            .await;
+            cx.run_until_parked();
+            cx.executor().advance_clock(half);
+        }
+        cx.run_until_parked();
+        assert!(!holds(&index, "first", cx));
+    }
+
+    #[gpui::test]
+    async fn what_an_ignore_file_takes_out_leaves_the_index(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (held, project) = a_project(
+            &[
+                ("one.rs", "pub fn first() {}\n"),
+                ("two.rs", "pub fn second() {}\n"),
+            ],
+            cx,
+        )
+        .await;
+        let (_held, index_dir) = a_scratch_index_dir();
+        let index = open_index(project.clone(), index_dir, cx);
+        cx.run_until_parked();
+
+        write(&project, &held.path().join(".gitignore"), "two.rs\n", cx).await;
+        the_project_goes_quiet(cx);
+        assert!(holds(&index, "first", cx));
+        assert!(!holds(&index, "second", cx));
+    }
+
+    #[gpui::test]
+    async fn a_project_opened_again_is_not_read_again(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (held, project) = a_project(
+            &[
+                ("one.rs", "pub fn first() {}\n"),
+                ("two.rs", "pub fn second() {}\n"),
+            ],
+            cx,
+        )
+        .await;
+        let (_held, index_dir) = a_scratch_index_dir();
+        for (changed, parsed) in [(None, 2), (None, 0), (Some("pub fn later() {}\n"), 1)] {
+            if let Some(contents) = changed {
+                std::fs::write(held.path().join("two.rs"), contents).expect("the file on disk");
+            }
+            let index = open_index(project.clone(), index_dir.clone(), cx);
+            cx.run_until_parked();
+            assert_eq!(parsed_last(&index, cx), parsed);
+            assert!(holds(&index, "first", cx));
+            assert_eq!(holds(&index, "second", cx), changed.is_none());
+            assert_eq!(holds(&index, "later", cx), changed.is_some());
+        }
+    }
+
+    /// Whichever of them looks first leaves nothing for the other to find
+    /// different.
+    #[gpui::test]
+    async fn two_indexes_over_one_store_both_learn_of_a_change(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (held, project) = a_project(&[("one.rs", "pub fn first() {}\n")], cx).await;
+        let (_held, index_dir) = a_scratch_index_dir();
+        let one = open_index(project.clone(), index_dir.clone(), cx);
+        cx.run_until_parked();
+        let other = open_index(project.clone(), index_dir, cx);
+        cx.run_until_parked();
+
+        write(
+            &project,
+            &held.path().join("one.rs"),
+            "pub fn changed() {}\n",
+            cx,
+        )
+        .await;
+        the_project_goes_quiet(cx);
+        for index in [&one, &other] {
+            assert!(!holds(index, "first", cx));
+            assert!(holds(index, "changed", cx));
+        }
+    }
+
+    #[gpui::test]
+    async fn the_types_around_one_are_looked_for_in_the_background(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (held, project) = a_project(
+            &[(
+                "one.rs",
+                "pub trait Sweeps {}\npub struct Shelf;\nimpl Sweeps for Shelf {}\n",
+            )],
+            cx,
+        )
+        .await;
+        let (_held, index_dir) = a_scratch_index_dir();
+        let index = open_index(project, index_dir, cx);
+        cx.run_until_parked();
+
+        let called = |name: &str, row: u32| call_hierarchy::Called {
+            name: name.to_string(),
+            kind: String::new(),
+            path: held.path().join("one.rs"),
+            row,
+        };
+        let asked = cx.update(|cx| call_hierarchy::supertypes(&index, &called("Shelf", 1), cx));
+        assert!(
+            !asked.is_ready(),
+            "the answer is not worked out by whoever asks"
+        );
+        let named = |found: Option<Vec<call_hierarchy::Called>>| {
+            found.map(|found| found.into_iter().map(|one| one.name).collect::<Vec<_>>())
+        };
+        assert_eq!(named(asked.await), Some(vec!["Sweeps".to_string()]));
+
+        let asked = cx.update(|cx| call_hierarchy::subtypes(&index, &called("Sweeps", 0), cx));
+        assert_eq!(named(asked.await), Some(vec!["Shelf".to_string()]));
+        let asked = cx.update(|cx| call_hierarchy::subtypes(&index, &called("Sweeps", 7), cx));
+        assert_eq!(named(asked.await), None, "it is not declared there");
     }
 
     #[gpui::test]
@@ -1339,7 +1712,7 @@ mod tests {
             .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
             .await
             .unwrap();
-        cx.run_until_parked();
+        the_project_goes_quiet(cx);
 
         let state = index.read_with(cx, |index, _| index.state().clone());
         let files_parsed = match state {
@@ -1372,9 +1745,8 @@ mod tests {
             std::fs::write(root.join(name), contents).expect("a file");
         }
         let symbols = Symbols::open_in_memory().expect("a store");
-        let inventory = Inventory::open_in_memory().expect("an inventory");
         let is_read = |pass: &Pass| {
-            run_pass(pass, root, 1, &symbols, &inventory)
+            run_pass(pass, root, 1, &symbols)
                 .expect("the pass")
                 .includes
                 .is_some()
@@ -1390,7 +1762,7 @@ mod tests {
             let path = root.join(name);
             std::fs::write(&path, contents).expect("the save");
             assert_eq!(
-                is_read(&Pass::OneFile(path)),
+                is_read(&Pass::These(vec![path])),
                 expected,
                 "{name}: {contents}"
             );
@@ -1498,7 +1870,7 @@ mod tests {
         for pass in [Pass::InitialBuild, Pass::WholeProject] {
             index.update(cx, |index, cx| {
                 index.start_pass(pass, cx);
-                assert!(index.stores.is_none(), "the pass has taken the store");
+                assert!(index.writer.is_none(), "the pass has taken the store");
                 assert_eq!(
                     index
                         .where_declared("rust", "first")

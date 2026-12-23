@@ -64,15 +64,15 @@ use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
-    append_text_to_term, apply_config, clear_saved_screen, content_text, cursor_blinking,
-    cursor_line, display_offset, display_only_term_config, find_from_terminal_point,
-    full_content_range, history_size, last_non_empty_lines, make_content, new_term, open_pty,
-    palette_color, pty_options, pty_term_config, renderable_cells, resize, screen_lines,
-    scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
-    set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
-    toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
-    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, used_lines, vi_goto_point,
-    vi_motion,
+    append_text_to_term, apply_config, clear_saved_screen, content_text, content_text_from_row,
+    cursor_blinking, cursor_line, display_offset, display_only_term_config,
+    find_from_terminal_point, full_content_range, history_size, last_non_empty_lines, make_content,
+    new_term, open_pty, palette_color, pty_options, pty_term_config, renderable_cells, resize,
+    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
+    set_default_cursor_style, set_selection as set_term_selection, shrink_to_used,
+    spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
+    update_selection as update_term_selection, update_selection_to_vi_cursor,
+    update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
 };
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
@@ -1516,6 +1516,21 @@ enum TerminalType {
     DisplayOnly,
 }
 
+/// Part of a terminal's text, from one of its rows to the end. Rows are counted
+/// from the oldest one kept, so the numbers hold until old rows are dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentFromRow {
+    pub text: String,
+    /// The row `text` starts at: the one asked for, or an earlier one where
+    /// that one continues a wrapped line, or where it no longer exists.
+    pub first_row: usize,
+    /// Where the next read should start: at the screen, which a program can
+    /// still change, and enough rows above it to recognise the place by.
+    pub resume_row: usize,
+    /// The place of `resume_row` in `text`.
+    pub resume_offset: usize,
+}
+
 pub struct Terminal {
     terminal_type: TerminalType,
     /// Set for non-PTY terminals (see [`HeadlessTerminal`]); owns the spawned
@@ -2527,6 +2542,11 @@ impl Terminal {
     pub fn get_content(&self) -> String {
         let term = self.term.lock_unfair();
         content_text(&term)
+    }
+
+    /// The text from `row` down, for a reader that already has what is above.
+    pub fn content_from_row(&self, row: usize) -> ContentFromRow {
+        content_text_from_row(&self.term.lock_unfair(), row)
     }
 
     pub fn focus_in(&self) {

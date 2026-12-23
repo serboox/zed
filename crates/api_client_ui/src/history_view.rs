@@ -502,18 +502,26 @@ fn labeled_row(label: &'static str, value: impl IntoElement) -> impl IntoElement
         .child(div().flex_1().min_w_0().child(value))
 }
 
+const BODY_DROPPED: &str = "This body is no longer kept: newer responses needed the memory.";
+
 fn body_box(
-    text: Option<String>,
+    has_body: bool,
     empty_message: &'static str,
     editor: Entity<Editor>,
     border: Hsla,
 ) -> AnyElement {
-    match text {
-        None => Label::new(empty_message)
-            .size(LabelSize::Small)
-            .color(Color::Muted)
+    match has_body {
+        false => div()
+            .when(empty_message == BODY_DROPPED, |this| {
+                this.debug_selector(|| "history-body-dropped".to_string())
+            })
+            .child(
+                Label::new(empty_message)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
             .into_any_element(),
-        Some(_) => div()
+        true => div()
             .w_full()
             .h(px(160.))
             .rounded_md()
@@ -594,13 +602,15 @@ impl Render for HistoryDetailView {
                             .id("history-detail-request-body-hitbox")
                             .debug_selector(|| "history-detail-request-body".to_string())
                             .child(body_box(
-                                detail.request.body.as_deref().and_then(|body| {
-                                    body_preview_text(
-                                        body,
-                                        content_type_of(&detail.request.headers),
-                                    )
-                                }),
-                                "No request body.",
+                                detail
+                                    .request
+                                    .body
+                                    .as_ref()
+                                    .is_some_and(|body| !body.is_empty()),
+                                match detail.bodies_dropped && detail.request.body.is_some() {
+                                    true => BODY_DROPPED,
+                                    false => "No request body.",
+                                },
                                 self.request_body_editor.clone(),
                                 border,
                             )),
@@ -615,6 +625,10 @@ impl Render for HistoryDetailView {
                 .into_any_element(),
             });
 
+        let bodies_dropped = self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.bodies_dropped);
         let response_section = v_flex()
             .gap_2()
             .child(Label::new("Response").size(LabelSize::Large))
@@ -632,8 +646,11 @@ impl Render for HistoryDetailView {
                             .id("history-detail-response-body-hitbox")
                             .debug_selector(|| "history-detail-response-body".to_string())
                             .child(body_box(
-                                body_preview_text(&response.body, response.content_type()),
-                                "No response body.",
+                                !response.body.is_empty(),
+                                match bodies_dropped && response.size_bytes > 0 {
+                                    true => BODY_DROPPED,
+                                    false => "No response body.",
+                                },
                                 self.response_body_editor.clone(),
                                 border,
                             )),
@@ -849,6 +866,7 @@ mod tests {
                 timings: api_client::Timings::default(),
             }),
             environment_name: Some("Staging".into()),
+            bodies_dropped: false,
         }
     }
 
@@ -1083,6 +1101,46 @@ mod tests {
         assert!(
             response_text.contains("pong"),
             "the body editor must show the actual recorded response body, got {response_text:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_report_says_that_its_body_is_no_longer_kept(cx: &mut TestAppContext) {
+        let (store, _view, workspace_window, mut cx) = build_history_view(cx).await;
+        let entry = HistoryEntry::new(
+            Uuid::new_v4(),
+            "GET".into(),
+            "https://api.example.com/big".into(),
+            Some(200),
+            0,
+        );
+        store.update(&mut cx, |store, _| store.keep_history_bodies_within(3));
+        record_entry_with_detail(
+            &store,
+            &mut cx,
+            entry,
+            sample_history_detail(
+                vec![("X-Trace-Id".into(), "abc-123".into())],
+                "longer than three bytes",
+            ),
+        );
+        draw(&mut cx);
+
+        let row = debug_center(&mut cx, "history-row-0");
+        cx.simulate_click(row, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        let mut workspace_cx = VisualTestContext::from_window(workspace_window.into(), &cx);
+        draw(&mut workspace_cx);
+        assert!(
+            workspace_cx.debug_bounds("history-body-dropped").is_some(),
+            "the report must say that the body is gone"
+        );
+        assert!(
+            workspace_cx
+                .debug_bounds("history-detail-response-headers-row-0")
+                .is_some(),
+            "what is still kept must still be shown"
         );
     }
 

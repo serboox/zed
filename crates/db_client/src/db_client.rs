@@ -27,6 +27,7 @@ pub mod snowflake;
 pub mod sqlite;
 pub mod ssh_tunnel;
 pub mod trino;
+pub mod whole_table;
 
 pub use connection::{
     ConnectionConfig, ConnectionId, DatabaseDriver, Folder, FolderId, KubernetesRelayCommandKind,

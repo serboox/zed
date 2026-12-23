@@ -924,7 +924,7 @@ const WRITING_STATEMENTS: &[&str] = &[
 /// A batch needs no `;` between its statements, so whatever changes something is
 /// looked for everywhere and not only at the start. A procedure can be called
 /// without `EXEC` in the first statement alone, which has to start as a read.
-fn check_console_reads_only(sql: &str) -> Result<()> {
+pub(crate) fn check_console_reads_only(sql: &str) -> Result<()> {
     let code = without_quoted_parts(explained_statement(sql).unwrap_or(sql), Comments::Drop)?;
     let words: Vec<String> = code
         .split(|character: char| !(character.is_alphanumeric() || character == '_'))

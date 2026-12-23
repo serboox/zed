@@ -2,7 +2,6 @@ use crate::{cyberpunk, prelude::*};
 
 use gpui::{prelude::FluentBuilder, *};
 use smallvec::SmallVec;
-use theme::ActiveTheme;
 
 #[derive(IntoElement)]
 pub struct Modal {

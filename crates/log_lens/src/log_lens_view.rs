@@ -6,6 +6,7 @@ use gpui::{
     AnyElement, App, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle, Subscription,
     Task, WeakEntity, Window,
 };
+use std::time::Duration;
 use terminal::Terminal;
 use ui::cyberpunk::{self, Severity};
 use ui::{ScrollAxes, Scrollbars, WithScrollbar as _, prelude::*};
@@ -16,6 +17,10 @@ use workspace::path_link::PathMatching;
 use workspace::path_link::resolve_open_target;
 #[cfg(test)]
 use workspace::path_link::{BackgroundPathChecks, resolve_open_target_with_fs_checks};
+
+/// The shortest time between two reads of the terminal. A chatty program wakes
+/// it hundreds of times a second, and nobody reads that fast.
+pub(crate) const READ_AT_MOST_EVERY: Duration = Duration::from_millis(100);
 
 /// Reads a run terminal's own output and lays it out.
 ///
@@ -32,6 +37,14 @@ pub struct LogLensView {
     /// appears below it: a line the program is still writing must not be frozen
     /// into a row, and must not fold a field on its half-written value.
     provisional: Option<LogLine>,
+    /// The terminal has said something since it was last read. Only drawing the
+    /// lens reads it, so a hidden lens costs nothing however chatty the program
+    /// is, and catches up when it is shown.
+    is_stale: bool,
+    /// Runs for [`READ_AT_MOST_EVERY`] after each read.
+    pause: Option<Task<()>>,
+    #[cfg(test)]
+    rows_read_from: Vec<usize>,
     threshold: Level,
     filter: Entity<Editor>,
     expanded: HashSet<usize>,
@@ -57,7 +70,7 @@ impl LogLensView {
         let mut subscriptions = vec![
             cx.subscribe(&terminal, |lens, _, event, cx| {
                 if matches!(event, terminal::Event::Wakeup) {
-                    lens.read_terminal(cx);
+                    lens.terminal_changed(cx);
                 }
             }),
             cx.subscribe(&filter, |_, _, event: &EditorEvent, cx| {
@@ -66,14 +79,19 @@ impl LogLensView {
                 }
             }),
         ];
-        subscriptions.push(cx.observe(&terminal, |lens, _, cx| lens.read_terminal(cx)));
-        let mut lens = Self {
+        // The summary a finished task leaves behind comes with no wakeup.
+        subscriptions.push(cx.observe(&terminal, |lens, _, cx| lens.terminal_changed(cx)));
+        Self {
             terminal,
             workspace,
             title,
             digest: LogDigest::default(),
             tail: TerminalTail::default(),
             provisional: None,
+            is_stale: true,
+            pause: None,
+            #[cfg(test)]
+            rows_read_from: Vec::new(),
             threshold: Level::Debug,
             filter,
             expanded: HashSet::default(),
@@ -81,41 +99,60 @@ impl LogLensView {
             scroll_handle: ScrollHandle::new(),
             open_target: Task::ready(()),
             _subscriptions: subscriptions,
-        };
-        lens.read_terminal(cx);
-        lens
+        }
     }
 
     pub fn reads(&self, terminal: &Entity<Terminal>) -> bool {
         self.terminal == *terminal
     }
 
-    /// Reads whatever the terminal has that the lens has not seen. Only the new
-    /// tail reaches the readers; the scrollback above it is already rows.
-    pub fn read_terminal(&mut self, cx: &mut Context<Self>) {
-        let content = self.terminal.read(cx).get_content();
-        let (advance, provisional) = self.tail.advance(&content);
-        let provisional = (!provisional.trim().is_empty()).then(|| {
-            crate::log_reader::read_line(provisional)
-                .map_or_else(|| LogLine::Raw(provisional.to_string()), LogLine::Read)
-        });
-        let changed = provisional != self.provisional;
-        self.provisional = provisional;
-        match advance {
-            Advance::Unchanged => {
-                if changed {
-                    cx.notify();
-                }
-            }
-            Advance::Appended(text) => {
-                self.digest.read(&text);
+    fn terminal_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.is_stale {
+            self.is_stale = true;
+            if self.pause.is_none() {
                 cx.notify();
             }
+        }
+    }
+
+    fn read_terminal_if_due(&mut self, cx: &mut Context<Self>) {
+        if !self.is_stale || self.pause.is_some() {
+            return;
+        }
+        self.is_stale = false;
+        self.read_terminal(cx);
+        self.pause = Some(cx.spawn(async move |lens, cx| {
+            cx.background_executor().timer(READ_AT_MOST_EVERY).await;
+            lens.update(cx, |lens, cx| {
+                lens.pause = None;
+                if lens.is_stale {
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Reads whatever the terminal has that the lens has not seen. Only the new
+    /// tail reaches the readers; the scrollback above it is already rows.
+    fn read_terminal(&mut self, cx: &mut Context<Self>) {
+        let terminal = self.terminal.read(cx);
+        let (advance, provisional) = self.tail.advance(|row| {
+            #[cfg(test)]
+            self.rows_read_from.push(row);
+            terminal.content_from_row(row)
+        });
+        self.provisional = (!provisional.trim().is_empty()).then(|| {
+            crate::log_reader::read_line(&provisional)
+                .map_or_else(|| LogLine::Raw(provisional), LogLine::Read)
+        });
+        match advance {
+            Advance::Unchanged => {}
+            Advance::Appended(text) => self.digest.read(&text),
             Advance::Restarted(text) => {
                 self.digest.clear();
                 self.expanded.clear();
                 self.digest.read(&text);
-                cx.notify();
             }
         }
     }
@@ -449,6 +486,7 @@ impl LogLensView {
 
 impl Render for LogLensView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.read_terminal_if_due(cx);
         let visible = self.visible_rows(cx);
         // Follow new output only while the reader has not scrolled away from
         // the bottom, so that reading older lines is not fought by the stream.
@@ -519,6 +557,11 @@ impl Item for LogLensView {
 impl LogLensView {
     pub fn digest(&self) -> &LogDigest {
         &self.digest
+    }
+
+    /// The row each read of the terminal started from, one for each copy made.
+    pub fn rows_read_from(&self) -> &[usize] {
+        &self.rows_read_from
     }
 
     pub fn expanded_rows(&self) -> &HashSet<usize> {

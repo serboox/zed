@@ -125,11 +125,8 @@ impl ConfigurationsStore {
         };
         for kind in [Kind::Task, Kind::Debug] {
             let path = configurations_file::file_path(&project_root, kind);
-            let (mut contents, watching) = settings::watch_config_file(
-                cx.background_executor(),
-                self.fs.clone(),
-                path.clone(),
-            );
+            let (mut contents, watching) =
+                settings::watch_config_file(cx.background_executor(), self.fs.clone(), path);
             // The watcher itself is held so it lives as long as this store.
             self._watching.push(watching);
             self._watching.push(cx.spawn(async move |store, cx| {

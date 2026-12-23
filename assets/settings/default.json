@@ -1844,7 +1844,11 @@
     // "ask": a list of the pieces under the cursor opens, and the one picked runs
     // "whole": always the whole statement
     // "innermost": always the smallest piece under the cursor
-    "subquery_choice": "ask"
+    "subquery_choice": "ask",
+    // Whether a statement that changes a whole table is asked about before it
+    // runs: an UPDATE or a DELETE without a condition, a TRUNCATE, a DROP of a
+    // table, a schema or a database.
+    "confirm_whole_table_changes": true
   },
   "zedcli": {
     // Whether zedcli may ask this editor anything: its windows, runs,

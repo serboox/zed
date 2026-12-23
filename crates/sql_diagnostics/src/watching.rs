@@ -58,10 +58,14 @@ pub fn init(cx: &mut App) {
         }
         let buffer_store = project.read(cx).buffer_store().clone();
         cx.subscribe(&buffer_store, {
-            let project = project.clone();
+            // The store belongs to the project, so a strong handle here would
+            // keep a closed project alive for good.
+            let project = project.downgrade();
             let watching = watching.clone();
             move |_: &mut workspace::Workspace, _, event, cx| {
-                if let BufferStoreEvent::BufferAdded(buffer) = event {
+                if let BufferStoreEvent::BufferAdded(buffer) = event
+                    && let Some(project) = project.upgrade()
+                {
                     watch_one(&project, buffer, &watching, cx);
                 }
             }
@@ -96,7 +100,7 @@ fn watch_one(
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
     cx.subscribe(buffer, {
-        let project = project.clone();
+        let project = project.downgrade();
         let watching = watching.clone();
         move |_: &mut workspace::Workspace, buffer, event, cx| {
             if !matches!(
@@ -113,6 +117,9 @@ fn watch_one(
             if !is_sql(&buffer, cx) {
                 return;
             }
+            let Some(project) = project.upgrade() else {
+                return;
+            };
             lint_soon(&project, &buffer, &watching, cx);
         }
     })

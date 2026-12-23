@@ -1,15 +1,16 @@
 use crate::log_digest::{Advance, LogDigest, TerminalTail};
-use crate::log_lens_view::LogLensView;
+use crate::log_lens_view::{LogLensView, READ_AT_MOST_EVERY};
 use crate::log_reader::{Level, LogLine};
 use gpui::{
-    AppContext as _, Bounds, Entity, Modifiers, Point as GpuiPoint, Size, TestAppContext,
-    VisualTestContext, px,
+    AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, ParentElement as _,
+    Point as GpuiPoint, Render, Size, Styled as _, TestAppContext, VisualTestContext, Window, div,
+    px,
 };
 use project::Project;
 use serde_json::json;
 use std::path::Path;
 use terminal::{
-    Terminal, TerminalBounds, TerminalBuilder,
+    ContentFromRow, Terminal, TerminalBounds, TerminalBuilder,
     terminal_settings::{AlternateScroll, CursorShape},
 };
 use util::path;
@@ -271,20 +272,131 @@ fn logfmt_rust_and_jvm_lines_each_yield_a_level_and_a_message() {
     assert_eq!(last.time.as_deref(), Some("11:23:53.245"));
 }
 
+const ROWS_ABOVE_THE_SCREEN: usize = 512;
+
+/// A terminal that holds `text`, one row for each line, on a screen of
+/// `screen_rows`.
+fn grid(text: &str, screen_rows: usize) -> impl FnMut(usize) -> ContentFromRow {
+    let rows: Vec<String> = text.split('\n').map(str::to_string).collect();
+    move |row| {
+        let screen = rows.len().saturating_sub(screen_rows);
+        let first_row = row.min(rows.len() - 1);
+        let resume_row = screen.saturating_sub(ROWS_ABOVE_THE_SCREEN).max(first_row);
+        ContentFromRow {
+            text: rows[first_row..].join("\n"),
+            first_row,
+            resume_row,
+            resume_offset: rows[first_row..resume_row]
+                .iter()
+                .map(|row| row.len() + 1)
+                .sum(),
+        }
+    }
+}
+
+/// A full scrollback drops a row for each new one, so the place the last read
+/// ended at can hold the very same lines although the program has gone on.
+#[test]
+fn output_that_repeats_itself_is_not_taken_for_output_that_has_stopped() {
+    let before = format!("{}A\nB\nfirst", numbered(0..1_000));
+    let after = format!("{}A\nB\nfirst\nA\nB\nsecond", numbered(3..1_000));
+    let mut tail = TerminalTail::default();
+    tail.advance(grid(&before, 3));
+    let (advance, provisional) = tail.advance(grid(&after, 3));
+    assert_eq!(advance, Advance::Appended("first\nA\nB".to_string()));
+    assert_eq!(provisional, "second");
+}
+
+fn numbered(lines: std::ops::Range<usize>) -> String {
+    lines.map(|line| format!("line {line}\n")).collect()
+}
+
+/// The scrollback is never copied again for a few lines at its bottom, whether
+/// it is still growing or already dropping its oldest lines.
+#[test]
+fn a_read_starts_at_the_screen_and_not_at_the_top_of_the_scrollback() {
+    let mut tail = TerminalTail::default();
+    tail.advance(grid(&numbered(0..9_000), 40));
+
+    let mut asked_for = Vec::new();
+    let text = numbered(0..9_003);
+    let mut grown = grid(&text, 40);
+    let (advance, provisional) = tail.advance(|row| {
+        asked_for.push(row);
+        grown(row)
+    });
+    assert_eq!(
+        advance,
+        Advance::Appended("line 8999\nline 9000\nline 9001".to_string())
+    );
+    assert_eq!(provisional, "line 9002");
+    assert_eq!(
+        asked_for,
+        vec![8_961 - ROWS_ABOVE_THE_SCREEN],
+        "one read, from a little above the old screen"
+    );
+
+    asked_for.clear();
+    let text = numbered(100..9_103);
+    let mut scrolled = grid(&text, 40);
+    let (advance, provisional) = tail.advance(|row| {
+        asked_for.push(row);
+        scrolled(row)
+    });
+    let Advance::Appended(text) = advance else {
+        panic!("the lines already read are still there, got {advance:?}");
+    };
+    assert_eq!(text.lines().next(), Some("line 9002"));
+    assert_eq!(text.lines().count(), 100);
+    assert_eq!(provisional, "line 9102");
+    assert!(
+        asked_for.iter().all(|row| *row > 7_000),
+        "no read may start near the top: {asked_for:?}"
+    );
+}
+
+#[test]
+fn a_terminal_without_a_scrollback_continues_from_what_is_left_on_its_screen() {
+    let mut tail = TerminalTail::default();
+    tail.advance(grid("one\ntwo\nthree\nfour\n", 5));
+    let (advance, provisional) = tail.advance(grid("three\nfour\nfive\nsix\n", 5));
+    assert_eq!(advance, Advance::Appended("four\nfive".to_string()));
+    assert_eq!(provisional, "six");
+}
+
+/// `clear` leaves the text above in the scrollback and an empty screen below.
+#[test]
+fn the_unfinished_line_above_a_cleared_screen_is_not_lost() {
+    let mut tail = TerminalTail::default();
+    let cleared = format!("one\ntwo\nthree{}", "\n".repeat(10));
+    let (_, provisional) = tail.advance(grid(&cleared, 5));
+    assert_eq!(provisional, "three");
+    let written = format!("{cleared}four\nfive");
+    let (advance, provisional) = tail.advance(grid(&written, 5));
+    let Advance::Appended(text) = advance else {
+        panic!("the output continues, got {advance:?}");
+    };
+    assert_eq!(
+        text.split_whitespace().collect::<Vec<_>>(),
+        vec!["three", "four"]
+    );
+    assert_eq!(provisional, "five");
+}
+
 #[test]
 fn only_the_new_tail_reaches_the_readers_when_output_grows() {
     let mut tail = TerminalTail::default();
     let first = "one\ntwo\nthree\n";
-    let (advance, provisional) = tail.advance(first);
+    let (advance, provisional) = tail.advance(grid(first, 3));
     assert_eq!(advance, Advance::Restarted("one\ntwo".to_string()));
     assert_eq!(provisional, "three");
 
-    let (advance, provisional) = tail.advance(first);
+    let (advance, provisional) = tail.advance(grid(first, 3));
     assert_eq!(advance, Advance::Unchanged);
     assert_eq!(provisional, "three");
 
     let grown = "one\ntwo\nthree\nfour\nfive\n\n\n";
-    let (advance, provisional) = tail.advance(grown);
+    let (advance, provisional) = tail.advance(grid(grown, 3));
     assert_eq!(advance, Advance::Appended("three\nfour".to_string()));
     assert_eq!(
         provisional, "five",
@@ -295,9 +407,9 @@ fn only_the_new_tail_reaches_the_readers_when_output_grows() {
     // so the tail must still find its place in it.
     let mut tail = TerminalTail::default();
     let same = "same\n".repeat(40);
-    tail.advance(&same);
+    tail.advance(grid(&same, 10));
     let grown_run = format!("{same}last\n");
-    let (advance, provisional) = tail.advance(&grown_run);
+    let (advance, provisional) = tail.advance(grid(&grown_run, 10));
     assert_eq!(advance, Advance::Appended("same".to_string()));
     assert_eq!(provisional, "last");
 }
@@ -305,8 +417,8 @@ fn only_the_new_tail_reaches_the_readers_when_output_grows() {
 #[test]
 fn a_terminal_that_scrolled_its_anchor_away_is_read_again_from_scratch() {
     let mut tail = TerminalTail::default();
-    tail.advance("one\ntwo\nthree\n");
-    let (advance, _) = tail.advance("wholly\ndifferent\noutput\n");
+    tail.advance(grid("one\ntwo\nthree\n", 3));
+    let (advance, _) = tail.advance(grid("wholly\ndifferent\noutput\n", 3));
     assert_eq!(
         advance,
         Advance::Restarted("wholly\ndifferent".to_string()),
@@ -578,4 +690,118 @@ async fn a_level_threshold_hides_the_lines_below_it(cx: &mut TestAppContext) {
         cx.debug_bounds("LOG_LENS_MESSAGE-1-0").is_some(),
         "the info line is not"
     );
+}
+
+fn write_line(terminal: &Entity<Terminal>, text: &str, cx: &mut VisualTestContext) {
+    terminal.update(cx, |terminal, cx| {
+        terminal.write_output(format!("{text}\r\n").as_bytes(), cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn reads(lens: &Entity<LogLensView>, cx: &mut VisualTestContext) -> usize {
+    lens.read_with(cx, |lens, _| lens.rows_read_from().len())
+}
+
+fn lines_shown(lens: &Entity<LogLensView>, cx: &mut VisualTestContext) -> usize {
+    lens.read_with(cx, |lens, _| lens.digest().lines().len())
+}
+
+#[gpui::test]
+async fn a_burst_of_output_is_read_once_per_pause(cx: &mut TestAppContext) {
+    let (terminal, lens, _workspace, cx) = init_lens(cx, wide_bounds(), ZAP_CONSOLE).await;
+    cx.executor().advance_clock(READ_AT_MOST_EVERY);
+    cx.run_until_parked();
+    let before = reads(&lens, cx);
+    let shown_before = lines_shown(&lens, cx);
+
+    for line in 0..50 {
+        write_line(&terminal, &format!("burst {line}"), cx);
+        draw(cx);
+    }
+    assert!(
+        reads(&lens, cx) - before <= 1,
+        "fifty wakeups inside one pause are one read"
+    );
+
+    cx.executor().advance_clock(READ_AT_MOST_EVERY);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(reads(&lens, cx) - before <= 2);
+    assert_eq!(
+        lines_shown(&lens, cx) - shown_before,
+        50,
+        "the end of the burst is read when the pause is over"
+    );
+
+    let long_output = numbered(0..2 * ROWS_ABOVE_THE_SCREEN).replace('\n', "\r\n");
+    write_line(&terminal, &long_output, cx);
+    draw(cx);
+    cx.executor().advance_clock(READ_AT_MOST_EVERY);
+    cx.run_until_parked();
+    draw(cx);
+    cx.executor().advance_clock(READ_AT_MOST_EVERY);
+    cx.run_until_parked();
+    write_line(&terminal, "one more", cx);
+    draw(cx);
+    let started_from = lens.read_with(cx, |lens, _| lens.rows_read_from().last().copied());
+    assert!(
+        started_from.is_some_and(|row| row > 0),
+        "the rows far above the screen are not copied again, got {started_from:?}"
+    );
+}
+
+/// Stands in for a pane: a lens whose tab is not the active one is alive but
+/// not part of what the window draws.
+struct Tab {
+    lens: Entity<LogLensView>,
+    is_active: bool,
+}
+
+impl Render for Tab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .children(self.is_active.then(|| self.lens.clone()))
+    }
+}
+
+#[gpui::test]
+async fn a_hidden_lens_reads_nothing_and_catches_up_when_shown(cx: &mut TestAppContext) {
+    let (terminal, _, workspace, cx) = init_lens(cx, wide_bounds(), ZAP_CONSOLE).await;
+    let (tab, cx) = cx.add_window_view({
+        let terminal = terminal.clone();
+        move |window, cx| Tab {
+            lens: cx.new(|cx| {
+                LogLensView::new(terminal, workspace.downgrade(), "tab".into(), window, cx)
+            }),
+            is_active: true,
+        }
+    });
+    draw(cx);
+    let lens = tab.read_with(cx, |tab, _| tab.lens.clone());
+    let shown_before = lines_shown(&lens, cx);
+    let before = reads(&lens, cx);
+    assert!(before > 0, "a lens on screen has read the terminal");
+
+    tab.update(cx, |tab, cx| {
+        tab.is_active = false;
+        cx.notify();
+    });
+    draw(cx);
+    for line in 0..20 {
+        write_line(&terminal, &format!("hidden {line}"), cx);
+        cx.executor().advance_clock(READ_AT_MOST_EVERY);
+        cx.run_until_parked();
+    }
+    assert_eq!(reads(&lens, cx), before, "nobody is looking");
+
+    tab.update(cx, |tab, cx| {
+        tab.is_active = true;
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(reads(&lens, cx), before + 1);
+    assert_eq!(lines_shown(&lens, cx) - shown_before, 20);
 }

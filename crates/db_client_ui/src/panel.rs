@@ -1,5 +1,5 @@
 use crate::aerospike_view::AerospikeView;
-use crate::compare_data::CompareDataView;
+use crate::compare_data::{CompareDataView, Comparison, LoadedRows};
 use crate::connection_view;
 use crate::console_statements::{hash_starts_a_comment, statement_separators};
 use crate::data_import::ImportDataView;
@@ -22,6 +22,7 @@ use crate::native_dump::{
 };
 use crate::result_view::{ResultView, format_query_error};
 use crate::sql_completion_provider::install_on_editor;
+use crate::sql_highlight::install_sql_highlighting;
 use crate::statement_chooser::{
     DatabaseConsoleSettings, OnChoose, StatementChoice, StatementChooser, choices_at_cursor,
 };
@@ -29,6 +30,7 @@ use crate::store::{
     ActiveConnection, ConnectionStatus, DatabaseStore, DatabaseStoreEvent, RelativePosition,
     RunConfiguration, SchemaCacheStatus, TreeItemRef,
 };
+use crate::whole_table_question::{OnAnswer, WholeTableQuestion, changes_to_ask_about};
 use anyhow::Context as _;
 use collections::{HashMap, HashSet};
 use db::kvp::KeyValueStore;
@@ -37,17 +39,15 @@ use db_client::{
     ProcedureKind, QueryLanguage, QueryResult, RowSelection, TableName,
     schema::{ColumnInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo, SequenceInfo, TriggerInfo},
 };
-use editor::{
-    Editor, EditorEvent, GotoDefinitionKind, HighlightKey, SemanticsProvider, ToOffset, ToPoint,
-};
+use editor::{Editor, EditorEvent, GotoDefinitionKind, SemanticsProvider, ToOffset, ToPoint};
 use futures::future::Shared;
 use gpui::{
     AnyElement, App, AsyncApp, AsyncWindowContext, ClickEvent, Context, DismissEvent,
-    DragMoveEvent, ElementId, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    InteractiveElement, IntoElement, ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
-    Window, anchored, deferred, div, px, uniform_list,
+    DragMoveEvent, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, PromptLevel, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, anchored, deferred,
+    div, px, uniform_list,
 };
 use language::{Anchor, Buffer, BufferId, BufferRow};
 use multi_buffer::MultiBuffer;
@@ -105,6 +105,7 @@ fn tree_indent(level: usize) -> Pixels {
 /// `render_row` turns a single descriptor into an element on demand, so
 /// `uniform_list` only ever builds the rows in the visible range instead of the
 /// whole (potentially enormous) expanded tree every frame.
+#[cfg_attr(test, derive(Debug))]
 enum DbTreeRow {
     Folder {
         folder: Folder,
@@ -261,6 +262,96 @@ enum DbTreeRow {
         event: EventInfo,
         depth: usize,
     },
+}
+
+/// The rows of the tree, and which of them is the widest.
+struct TreeRows {
+    rows: Vec<DbTreeRow>,
+    widest_index: Option<usize>,
+}
+
+/// Everything the rows are built from. What the reader folded and unfolded is
+/// kept whole and compared: a few short sets, against thousands of rows.
+struct TreeRowsInputs {
+    connections_revision: u64,
+    folders_revision: u64,
+    filter: String,
+    filter_is_regex: bool,
+    collapsed_folders: HashSet<FolderId>,
+    collapsed_connections: HashSet<ConnectionId>,
+    views_expanded: HashSet<(ConnectionId, String)>,
+    procedures_expanded: HashSet<(ConnectionId, String)>,
+    sequences_expanded: HashSet<(ConnectionId, String)>,
+    events_expanded: HashSet<(ConnectionId, String)>,
+    table_indexes_expanded: HashSet<(ConnectionId, String, String)>,
+    table_fks_expanded: HashSet<(ConnectionId, String, String)>,
+    table_triggers_expanded: HashSet<(ConnectionId, String, String)>,
+    server_objects_expanded: HashSet<ConnectionId>,
+    server_users: HashMap<ConnectionId, Vec<(String, String)>>,
+}
+
+impl TreeRowsInputs {
+    fn of(panel: &DatabasePanel, filter: String, store: &DatabaseStore) -> Self {
+        Self {
+            connections_revision: store.connections.revision(),
+            folders_revision: store.folders.revision(),
+            filter,
+            filter_is_regex: panel.table_filter_is_regex,
+            collapsed_folders: panel.collapsed_folders.clone(),
+            collapsed_connections: panel.collapsed_connections.clone(),
+            views_expanded: panel.views_expanded.clone(),
+            procedures_expanded: panel.procedures_expanded.clone(),
+            sequences_expanded: panel.sequences_expanded.clone(),
+            events_expanded: panel.events_expanded.clone(),
+            table_indexes_expanded: panel.table_indexes_expanded.clone(),
+            table_fks_expanded: panel.table_fks_expanded.clone(),
+            table_triggers_expanded: panel.table_triggers_expanded.clone(),
+            server_objects_expanded: panel.server_objects_expanded.clone(),
+            server_users: panel.server_users.clone(),
+        }
+    }
+
+    fn still_hold(&self, panel: &DatabasePanel, filter: &str, store: &DatabaseStore) -> bool {
+        let Self {
+            connections_revision,
+            folders_revision,
+            filter: built_filter,
+            filter_is_regex,
+            collapsed_folders,
+            collapsed_connections,
+            views_expanded,
+            procedures_expanded,
+            sequences_expanded,
+            events_expanded,
+            table_indexes_expanded,
+            table_fks_expanded,
+            table_triggers_expanded,
+            server_objects_expanded,
+            server_users,
+        } = self;
+        *connections_revision == store.connections.revision()
+            && *folders_revision == store.folders.revision()
+            && built_filter == filter
+            && *filter_is_regex == panel.table_filter_is_regex
+            && *collapsed_folders == panel.collapsed_folders
+            && *collapsed_connections == panel.collapsed_connections
+            && *views_expanded == panel.views_expanded
+            && *procedures_expanded == panel.procedures_expanded
+            && *sequences_expanded == panel.sequences_expanded
+            && *events_expanded == panel.events_expanded
+            && *table_indexes_expanded == panel.table_indexes_expanded
+            && *table_fks_expanded == panel.table_fks_expanded
+            && *table_triggers_expanded == panel.table_triggers_expanded
+            && *server_objects_expanded == panel.server_objects_expanded
+            && *server_users == panel.server_users
+    }
+}
+
+#[derive(Default)]
+struct TreeRowsCache {
+    built: RefCell<Option<(TreeRowsInputs, Rc<TreeRows>)>>,
+    #[cfg(test)]
+    builds: std::cell::Cell<usize>,
 }
 
 // Total tree rows the panel actually built (via `render_row`) across all draw
@@ -682,7 +773,7 @@ fn render_query_status_indicator(
     let running = status == QueryExecutionStatus::Running;
     let hover_background = cx.theme().status().error_background;
     div()
-        .id(id.clone())
+        .id(id)
         .debug_selector(move || format!("SQL_QUERY_STATUS-{row}"))
         .size_5()
         .flex()
@@ -3123,127 +3214,6 @@ fn connection_dialect(
     connection_driver(store, connection_id, cx).and_then(crate::sql_ast::dialect_for_driver)
 }
 
-/// When true, SQL-dialect consoles are colored by our own resilient
-/// per-statement tokenizer instead of tree-sitter. This is the only in-process
-/// way to keep coloring correct after a malformed region (e.g. a pasted
-/// PHP-interpolated string), which otherwise makes tree-sitter paint the rest
-/// of the buffer as one string. Flip to `false` to fall back to tree-sitter.
-const SQL_CONSOLE_CUSTOM_HIGHLIGHT: bool = true;
-
-const DB_SQL_HIGHLIGHT_KEYS: [HighlightKey; 9] = [
-    HighlightKey::DbSqlKeyword,
-    HighlightKey::DbSqlDataType,
-    HighlightKey::DbSqlFunction,
-    HighlightKey::DbSqlString,
-    HighlightKey::DbSqlNumber,
-    HighlightKey::DbSqlComment,
-    HighlightKey::DbSqlOperator,
-    HighlightKey::DbSqlIdentifier,
-    HighlightKey::DbSqlVariable,
-];
-
-const SQL_HIGHLIGHT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// Above this buffer size the resilient tokenizer is skipped. Re-coloring a
-/// large paste (e.g. a multi-row INSERT) rebuilds thousands of highlight
-/// anchors that the editor then intersects on every render frame, which stalls
-/// typing and scrolling; tree-sitter still provides baseline coloring past this
-/// point.
-const SQL_HIGHLIGHT_MAX_BYTES: usize = 128 * 1024;
-
-/// Re-colors `editor` from our resilient tokenizer on open and, debounced,
-/// after edits. Whole-buffer re-tokenization is a linear scan, but building the
-/// per-token anchors and highlight ranges is not free at large sizes, so edits
-/// coalesce through a timer and buffers past `SQL_HIGHLIGHT_MAX_BYTES` fall back
-/// to tree-sitter.
-fn install_sql_highlighting(editor: Entity<Editor>, driver: DatabaseDriver, cx: &mut App) {
-    if !SQL_CONSOLE_CUSTOM_HIGHLIGHT {
-        return;
-    }
-    apply_sql_highlights(&editor, driver, cx);
-    let pending_highlight: Rc<RefCell<Option<Task<()>>>> = Rc::new(RefCell::new(None));
-    cx.subscribe(&editor, move |editor, event, cx| {
-        if !matches!(event, EditorEvent::BufferEdited) {
-            return;
-        }
-        let task = cx.spawn(async move |cx| {
-            cx.background_executor().timer(SQL_HIGHLIGHT_DEBOUNCE).await;
-            editor.update(cx, |editor, cx| {
-                apply_sql_highlights_inner(editor, driver, cx);
-            });
-        });
-        *pending_highlight.borrow_mut() = Some(task);
-    })
-    .detach();
-}
-
-fn apply_sql_highlights(editor: &Entity<Editor>, driver: DatabaseDriver, cx: &mut App) {
-    editor.update(cx, |editor, cx| {
-        apply_sql_highlights_inner(editor, driver, cx);
-    });
-}
-
-fn apply_sql_highlights_inner(
-    editor: &mut Editor,
-    driver: DatabaseDriver,
-    cx: &mut Context<Editor>,
-) {
-    for key in DB_SQL_HIGHLIGHT_KEYS {
-        editor.clear_highlights(key, cx);
-    }
-    let text = editor.text(cx);
-    if text.len() > SQL_HIGHLIGHT_MAX_BYTES {
-        return;
-    }
-    let tokens = crate::sql_highlight::highlight_tokens(&text, driver);
-    if tokens.is_empty() {
-        return;
-    }
-    let snapshot = editor.buffer().read(cx).snapshot(cx);
-    let syntax = cx.theme().syntax().clone();
-    let default_text = cx.theme().colors().text;
-
-    let mut ranges_by_kind: HashMap<crate::sql_highlight::SqlTokenKind, Vec<_>> =
-        HashMap::default();
-    for token in tokens {
-        let range = snapshot.anchor_before(editor::MultiBufferOffset(token.range.start))
-            ..snapshot.anchor_after(editor::MultiBufferOffset(token.range.end));
-        ranges_by_kind.entry(token.kind).or_default().push(range);
-    }
-    for (kind, ranges) in ranges_by_kind {
-        let (key, style) = sql_highlight_style(kind, &syntax, default_text);
-        editor.highlight_text(key, ranges, style, cx);
-    }
-}
-
-fn sql_highlight_style(
-    kind: crate::sql_highlight::SqlTokenKind,
-    syntax: &theme::SyntaxTheme,
-    default_text: gpui::Hsla,
-) -> (HighlightKey, HighlightStyle) {
-    use crate::sql_highlight::SqlTokenKind;
-    let (key, capture) = match kind {
-        SqlTokenKind::Keyword => (HighlightKey::DbSqlKeyword, Some("keyword")),
-        SqlTokenKind::DataType => (HighlightKey::DbSqlDataType, Some("type")),
-        SqlTokenKind::Function => (HighlightKey::DbSqlFunction, Some("function")),
-        SqlTokenKind::String => (HighlightKey::DbSqlString, Some("string")),
-        SqlTokenKind::Number => (HighlightKey::DbSqlNumber, Some("number")),
-        SqlTokenKind::Comment => (HighlightKey::DbSqlComment, Some("comment")),
-        SqlTokenKind::Operator => (HighlightKey::DbSqlOperator, Some("operator")),
-        SqlTokenKind::Variable => (HighlightKey::DbSqlVariable, Some("variable")),
-        SqlTokenKind::Identifier => (HighlightKey::DbSqlIdentifier, None),
-    };
-    let mut style = capture
-        .and_then(|name| syntax.style_for_name(name))
-        .unwrap_or_default();
-    // Force an explicit color on every token so tree-sitter's string-bleed on
-    // malformed input is masked on every glyph, not just recognized captures.
-    if style.color.is_none() {
-        style.color = Some(default_text);
-    }
-    (key, style)
-}
-
 /// A stable synthetic language-server id for diagnostics produced by the SQL
 /// validator, which has no real language server behind it. Chosen far above
 /// any id a real running language server would be assigned, to avoid ever
@@ -3869,17 +3839,52 @@ pub fn execute_current_sql_query_to_file(
             .and_then(|c| {
                 c.provider.clone().map(|provider| {
                     (
-                        c.config.starting_database().unwrap_or_default(),
-                        c.config.label.clone(),
-                        provider,
+                        c.config.id,
+                        ExportedQuery {
+                            provider,
+                            database: c.config.starting_database().unwrap_or_default(),
+                            connection_label: c.config.label.clone(),
+                            sql: sql.clone(),
+                        },
                     )
                 })
             })
     };
-    let Some((db_name, conn_label, provider)) = connection else {
+    let Some((connection_id, query)) = connection else {
         return;
     };
 
+    let changes = changes_to_ask_about(&store, connection_id, [sql.as_str()], cx);
+    if changes.is_empty() {
+        export_to_a_chosen_file(query, window, cx);
+        return;
+    }
+    let workspace_handle = workspace.weak_handle();
+    let on_confirm: OnAnswer = Box::new(move |window, cx| {
+        workspace_handle
+            .update(cx, |_, cx| export_to_a_chosen_file(query, window, cx))
+            .log_err();
+    });
+    WholeTableQuestion::open(
+        workspace,
+        &store,
+        connection_id,
+        changes,
+        on_confirm,
+        None,
+        window,
+        cx,
+    );
+}
+
+struct ExportedQuery {
+    provider: Arc<dyn db_client::provider::DbProvider>,
+    database: String,
+    connection_label: String,
+    sql: String,
+}
+
+fn export_to_a_chosen_file(query: ExportedQuery, window: &mut Window, cx: &mut Context<Workspace>) {
     let home = paths::home_dir().to_path_buf();
     let default_format = crate::execute_to_file::ExecuteToFileFormat::Csv;
     let path_rx = cx.prompt_for_new_path(&home, Some(default_format.default_file_name()));
@@ -3893,10 +3898,10 @@ pub fn execute_current_sql_query_to_file(
                 if let Some(panel) = workspace.panel::<DatabasePanel>(cx) {
                     panel.update(cx, |panel, cx| {
                         panel.start_export_to_file(
-                            format!("Execute to File: {conn_label}").into(),
-                            provider,
-                            db_name,
-                            sql,
+                            format!("Execute to File: {}", query.connection_label).into(),
+                            query.provider,
+                            query.database,
+                            query.sql,
                             output_path,
                             format,
                             cx,
@@ -4307,6 +4312,19 @@ fn explain_statement(
             (panel, id, database, driver, sql)
         }
     };
+    if request.analyze {
+        let store = panel.read(cx).store.clone();
+        let changes = changes_to_ask_about(&store, id, [sql.as_str()], cx);
+        if !changes.is_empty() {
+            let on_confirm: OnAnswer = Box::new(move |window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.open_explain_plan(id, database, driver, sql, true, window, cx);
+                });
+            });
+            WholeTableQuestion::open(workspace, &store, id, changes, on_confirm, None, window, cx);
+            return;
+        }
+    }
     panel.update(cx, |panel, cx| {
         panel.open_explain_plan(id, database, driver, sql, request.analyze, window, cx);
     });
@@ -4443,9 +4461,9 @@ fn run_sql_from_editor(
         return;
     }
 
-    let connection = {
+    let connection_id = {
         let store_ref = store.read(cx);
-        let resolved = store_ref
+        store_ref
             .connections()
             .iter()
             .find(|c| c.config.id == bound_connection_id)
@@ -4455,10 +4473,79 @@ fn run_sql_from_editor(
                     .connections()
                     .iter()
                     .find(|c| matches!(c.status, ConnectionStatus::Connected))
-            });
+            })
+            .map(|c| c.config.id)
+    };
+    let Some(connection_id) = connection_id else {
+        return;
+    };
+
+    let changes = changes_to_ask_about(
+        &store,
+        connection_id,
+        statements.iter().map(|statement| statement.sql.as_str()),
+        cx,
+    );
+    if changes.is_empty() {
+        run_statements_of_editor(
+            workspace,
+            store,
+            editor,
+            connection_id,
+            statements,
+            window,
+            cx,
+        );
+        return;
+    }
+    let on_confirm: OnAnswer = Box::new({
+        let workspace = workspace.weak_handle();
+        let store = store.clone();
+        move |window: &mut Window, cx: &mut App| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    run_statements_of_editor(
+                        workspace,
+                        store,
+                        editor,
+                        connection_id,
+                        statements,
+                        window,
+                        cx,
+                    );
+                })
+                .log_err();
+        }
+    });
+    WholeTableQuestion::open(
+        workspace,
+        &store,
+        connection_id,
+        changes,
+        on_confirm,
+        None,
+        window,
+        cx,
+    );
+}
+
+fn run_statements_of_editor(
+    workspace: &mut Workspace,
+    store: Entity<DatabaseStore>,
+    editor: Entity<Editor>,
+    conn_id: ConnectionId,
+    statements: Vec<SqlStatementRun>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let connection = {
+        let store_ref = store.read(cx);
+        let resolved = store_ref
+            .connections()
+            .iter()
+            .find(|c| c.config.id == conn_id);
         resolved.map(|c| {
             (
-                c.config.id,
                 c.config.starting_database().unwrap_or_default(),
                 c.config.label.clone(),
                 matches!(c.status, ConnectionStatus::Connected),
@@ -4470,7 +4557,7 @@ fn run_sql_from_editor(
             )
         })
     };
-    let (conn_id, db_name, conn_label, connected, env_color) = match connection {
+    let (db_name, conn_label, connected, env_color) = match connection {
         Some(connection) => connection,
         None => return,
     };
@@ -4806,6 +4893,7 @@ pub struct DatabasePanel {
     export: ExportUiState,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     tree_scroll_handle: UniformListScrollHandle,
+    tree_rows: TreeRowsCache,
     // True until the first `DatabaseStoreEvent` after load carries the
     // disk-loaded folders/connections. There's nothing to restore no
     // persisted collapse state was found, so as soon as real ids exist,
@@ -5464,19 +5552,21 @@ impl Render for RenameTableView {
     }
 }
 
-/// Workspace modal that picks the second table for the Compare Data flow, then
-/// hands the chosen table to `on_pick` (the panel runs the comparison).
-type ComparePickCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
+/// Workspace modal that picks what a table or a result is compared with, or
+/// copied to, and hands the choice to `on_pick`, which does the rest.
+pub(crate) type ComparePickCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
 
-struct ComparePickerView {
+pub(crate) struct ComparePickerView {
     focus_handle: FocusHandle,
+    scroll_handle: gpui::ScrollHandle,
     left_table: String,
     candidates: Vec<String>,
+    nothing_to_pick: SharedString,
     on_pick: ComparePickCallback,
 }
 
 impl ComparePickerView {
-    fn new(
+    pub(crate) fn new(
         left_table: String,
         candidates: Vec<String>,
         on_pick: ComparePickCallback,
@@ -5484,10 +5574,22 @@ impl ComparePickerView {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            scroll_handle: gpui::ScrollHandle::new(),
             left_table,
             candidates,
+            nothing_to_pick: "No other tables to compare".into(),
             on_pick,
         }
+    }
+
+    pub(crate) fn when_nothing_to_pick(mut self, message: impl Into<SharedString>) -> Self {
+        self.nothing_to_pick = message.into();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidates_for_test(&self) -> &[String] {
+        &self.candidates
     }
 }
 
@@ -5540,9 +5642,11 @@ impl Render for ComparePickerView {
                         .pb_3()
                         .gap_0p5()
                         .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
+                        .vertical_scrollbar_for(&self.scroll_handle, window, cx)
                         .when(is_empty, |column| {
                             column.child(
-                                Label::new("No other tables to compare")
+                                Label::new(self.nothing_to_pick.clone())
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             )
@@ -5787,6 +5891,7 @@ impl DatabasePanel {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     initial_collapse_pending,
                     position: dock_position_from_str(restored.dock_position.as_deref()),
                     pending_tree_state_serialization: Task::ready(None),
@@ -6905,19 +7010,116 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let store = self.store.clone();
+        self.open_exec_dialog_with(id, database, connection_label, None, window, cx);
+    }
+
+    /// `script` is what the dialog opens with, for a script that was not run after
+    /// all and that the reader would otherwise have to paste again.
+    fn open_exec_dialog_with(
+        &mut self,
+        id: ConnectionId,
+        database: String,
+        connection_label: SharedString,
+        script: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity().downgrade();
         let label_for_run = connection_label.clone();
-        let on_run: crate::sql_exec::ExecRunCallback =
-            Arc::new(move |sql_text, _window, cx: &mut App| {
-                store.update(cx, |store, cx| {
-                    store.start_exec_job(id, database.clone(), label_for_run.clone(), sql_text, cx);
-                });
+        let on_run: crate::sql_exec::ExecRunCallback = Arc::new(move |script, window, cx| {
+            let panel = panel.clone();
+            let database = database.clone();
+            let label = label_for_run.clone();
+            // The dialog calls this while it is being updated, and opening
+            // another one in its place updates it once more.
+            window.defer(cx, move |window, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.run_script(id, database, label, script, window, cx);
+                    })
+                    .log_err();
             });
+        });
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace.toggle_modal(window, cx, |window, cx| {
-                    crate::sql_exec::ExecDialog::new(connection_label, window, cx).on_run(on_run)
+                    let mut dialog = crate::sql_exec::ExecDialog::new(connection_label, window, cx)
+                        .on_run(on_run);
+                    if let Some(script) = script {
+                        dialog.set_text(script, window, cx);
+                    }
+                    dialog
                 });
+            })
+            .log_err();
+    }
+
+    fn run_script(
+        &mut self,
+        id: ConnectionId,
+        database: String,
+        label: SharedString,
+        script: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialect = connection_dialect(&self.store.downgrade(), id, cx);
+        let statements = crate::sql_exec::split_sql_statements(&script, dialect.as_deref());
+        let changes =
+            changes_to_ask_about(&self.store, id, statements.iter().map(String::as_str), cx);
+        if changes.is_empty() {
+            self.store.update(cx, |store, cx| {
+                store.start_exec_job(id, database, label, script, cx);
+            });
+            return;
+        }
+        let on_confirm: OnAnswer = Box::new({
+            let store = self.store.clone();
+            let database = database.clone();
+            let label = label.clone();
+            let script = script.clone();
+            move |_: &mut Window, cx: &mut App| {
+                store.update(cx, |store, cx| {
+                    store.start_exec_job(id, database, label, script, cx);
+                });
+            }
+        });
+        let on_cancel: OnAnswer = Box::new({
+            let panel = cx.entity().downgrade();
+            let workspace = self.workspace.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let is_free = workspace
+                    .update(cx, |workspace, cx| !workspace.has_active_modal(window, cx))
+                    .unwrap_or(false);
+                if is_free {
+                    panel
+                        .update(cx, |panel, cx| {
+                            panel.open_exec_dialog_with(
+                                id,
+                                database,
+                                label,
+                                Some(script),
+                                window,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                }
+            }
+        });
+        let store = self.store.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                WholeTableQuestion::open(
+                    workspace,
+                    &store,
+                    id,
+                    changes,
+                    on_confirm,
+                    Some(on_cancel),
+                    window,
+                    cx,
+                );
             })
             .log_err();
     }
@@ -7638,12 +7840,20 @@ impl DatabasePanel {
                 store.execute_query(id, database.clone(), explain_sql, cx)
             });
             let result = task.await;
-            let roots = match result {
-                Ok(result) => parse_plan_tree(&plan_text_from_result(&result)),
-                Err(error) => vec![PlanNode {
-                    text: format!("EXPLAIN failed: {error}"),
-                    children: Vec::new(),
-                }],
+            let (plan_text, roots) = match result {
+                Ok(result) => {
+                    let plan_text = plan_text_from_result(&result);
+                    let roots = parse_plan_tree(&plan_text);
+                    (plan_text, roots)
+                }
+                Err(error) => {
+                    let message = format!("EXPLAIN failed: {error}");
+                    let node = PlanNode {
+                        text: message.clone(),
+                        children: Vec::new(),
+                    };
+                    (message, vec![node])
+                }
             };
             workspace
                 .update_in(cx, |workspace, window, cx| {
@@ -7655,7 +7865,13 @@ impl DatabasePanel {
                         sql,
                     };
                     let view = cx.new(|cx| {
-                        ExplainPlanView::new(roots, Some(context), is_analyze, window, cx)
+                        ExplainPlanView::new(
+                            roots,
+                            Some(context),
+                            is_analyze.then_some(plan_text),
+                            window,
+                            cx,
+                        )
                     });
                     workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
                 })
@@ -7919,27 +8135,32 @@ impl DatabasePanel {
             let right = provider.execute_query(&database, &right_query).await;
             // Match rows by the left table's primary key when it has one, so a
             // value change reads as Changed rather than Added+Removed.
-            let key_columns = provider
+            let key = provider
                 .describe_table(&database, &left_table)
                 .await
                 .log_err()
                 .map(|columns| {
                     columns
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, column)| column.column_key.as_deref() == Some("PRI"))
-                        .map(|(index, _)| index)
+                        .into_iter()
+                        .filter(|column| column.column_key.as_deref() == Some("PRI"))
+                        .map(|column| column.name)
                         .collect::<Vec<_>>()
                 })
-                .filter(|keys| !keys.is_empty());
+                .unwrap_or_default();
             let (Ok(left), Ok(right)) = (left, right) else {
                 return anyhow::Ok(());
             };
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    let view = cx.new(|cx| {
-                        CompareDataView::new(left, right, key_columns, title, window, cx)
-                    });
+                    let comparison = Comparison {
+                        title,
+                        left_rows: LoadedRows::of(&left),
+                        right_rows: LoadedRows::of(&right),
+                        left: Arc::new(left),
+                        right: Arc::new(right),
+                        key,
+                    };
+                    let view = cx.new(|cx| CompareDataView::new(comparison, window, cx));
                     workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
                 })
                 .log_err();
@@ -8197,7 +8418,7 @@ impl DatabasePanel {
                             excerpt: usage.excerpt.clone().into(),
                         });
                     }
-                    console_matches.push((editor.clone(), text));
+                    console_matches.push((editor, text));
                 }
             }
         }
@@ -9002,6 +9223,30 @@ impl DatabasePanel {
         is_selected
     }
 
+    /// The rows of the tree, built again only when something they show changed:
+    /// a frame asks for them several times over.
+    fn visible_rows(&self, cx: &Context<Self>) -> Rc<TreeRows> {
+        let filter = self.table_filter_editor.read(cx).text(cx);
+        let store = self.store.read(cx);
+        if let Some((inputs, rows)) = self.tree_rows.built.borrow().as_ref()
+            && inputs.still_hold(self, &filter, store)
+        {
+            return rows.clone();
+        }
+        #[cfg(test)]
+        self.tree_rows.builds.set(self.tree_rows.builds.get() + 1);
+        let rows = self.build_visible_rows(cx);
+        let widest_index = rows
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, row)| row_width_metric(row))
+            .map(|(index, _)| index);
+        let rows = Rc::new(TreeRows { rows, widest_index });
+        let inputs = TreeRowsInputs::of(self, filter, store);
+        *self.tree_rows.built.borrow_mut() = Some((inputs, rows.clone()));
+        rows
+    }
+
     /// Walks the currently-expanded tree once and produces one `DbTreeRow` per
     /// visible row, in the exact paint order the old nested renderer used. This
     /// is O(visible rows) data shuffling with no element construction; the
@@ -9148,11 +9393,28 @@ impl DatabasePanel {
                     };
                     let tbl_key = (db_name.clone(), table.name.clone());
                     let table_expanded = conn.expanded_table_set.contains(&tbl_key);
-                    let columns: Vec<ColumnInfo> = conn
+                    let columns: Arc<[ColumnInfo]> = conn
                         .expanded_tables
                         .get(&tbl_key)
                         .cloned()
                         .unwrap_or_default();
+                    let is_view = matches!(table.kind, db_client::TableKind::View);
+
+                    rows.push(DbTreeRow::Table {
+                        id,
+                        driver: conn.config.driver,
+                        database: db_name.clone(),
+                        name: table.name.clone(),
+                        is_view,
+                        highlight_indices,
+                        columns: columns.clone(),
+                        depth: depth + 2,
+                        expanded: table_expanded,
+                    });
+                    if !table_expanded {
+                        continue;
+                    }
+
                     let idx_data = conn
                         .table_indexes
                         .get(&tbl_key)
@@ -9164,27 +9426,9 @@ impl DatabasePanel {
                         .get(&tbl_key)
                         .cloned()
                         .unwrap_or_default();
-                    let is_view = matches!(table.kind, db_client::TableKind::View);
-                    let columns_arc: Arc<[ColumnInfo]> = Arc::from(columns);
-
-                    rows.push(DbTreeRow::Table {
-                        id,
-                        driver: conn.config.driver,
-                        database: db_name.clone(),
-                        name: table.name.clone(),
-                        is_view,
-                        highlight_indices,
-                        columns: columns_arc.clone(),
-                        depth: depth + 2,
-                        expanded: table_expanded,
-                    });
-                    if !table_expanded {
-                        continue;
-                    }
-
                     let fk_columns: HashSet<String> =
                         fk_data.iter().map(|fk| fk.from_column.clone()).collect();
-                    for column in columns_arc.iter() {
+                    for column in columns.iter() {
                         let is_fk = fk_columns.contains(&column.name);
                         rows.push(DbTreeRow::Column {
                             id,
@@ -10101,7 +10345,7 @@ impl DatabasePanel {
                 let db_for_table = database.clone();
                 let table_name = name.clone();
                 let highlight_indices = highlight_indices.clone();
-                let table_columns: Option<Vec<ColumnInfo>> = Some(columns.to_vec());
+                let table_columns = columns.clone();
                 let entity = cx.entity();
                 let selected_node = self.selected_tree_node.clone();
                 let tbl_actions_group: SharedString =
@@ -10339,7 +10583,7 @@ impl DatabasePanel {
                                 .on_click(cx.listener({
                                     let db = db_for_table.clone();
                                     let tbl = table_name.clone();
-                                    let cols = table_columns.clone().unwrap_or_default();
+                                    let cols = table_columns.clone();
                                     let workspace = self.workspace.clone();
                                     move |this, _, window, cx| {
                                         let insert = Self::generate_insert_template(
@@ -10375,7 +10619,7 @@ impl DatabasePanel {
                     let db = db_for_table.clone();
                     let tbl = table_name.clone();
                     let workspace = self.workspace.clone();
-                    let cols = table_columns.clone().unwrap_or_default();
+                    let cols = table_columns.clone();
                     move |window: &mut Window, cx: &mut App| {
                         ContextMenu::build(window, cx, {
                             let entity = entity.clone();
@@ -11851,22 +12095,18 @@ impl DatabasePanel {
     fn render_tree_background(&self, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
         let is_top_level_target = self.drag_target == Some(DropTarget::TopLevel);
-        let rows = self.build_visible_rows(cx);
-        let row_count = rows.len();
-        let widest_index = rows
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, row)| row_width_metric(row))
-            .map(|(index, _)| index);
+        let tree = self.visible_rows(cx);
+        let row_count = tree.rows.len();
+        let widest_index = tree.widest_index;
         let show_empty_state = row_count == 0;
 
         let rows_list = uniform_list(
             "db-tree-rows",
             row_count,
             cx.processor(|this, range: Range<usize>, _window, cx| {
-                let rows = this.build_visible_rows(cx);
+                let tree = this.visible_rows(cx);
                 range
-                    .filter_map(|index| rows.get(index).map(|row| this.render_row(row, cx)))
+                    .filter_map(|index| tree.rows.get(index).map(|row| this.render_row(row, cx)))
                     .collect::<Vec<_>>()
             }),
         )
@@ -12347,6 +12587,8 @@ mod keybinding_precedence_tests {
 mod tests {
     use super::*;
     use crate::connection_view::ConnectionView;
+    use crate::sql_highlight::{SQL_HIGHLIGHT_DEBOUNCE, SQL_HIGHLIGHT_MAX_BYTES};
+    use editor::HighlightKey;
     use fs::FakeFs;
     use gpui::{TestAppContext, VisualTestContext, actions};
     use project::Project;
@@ -14362,6 +14604,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -14549,6 +14792,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -14792,6 +15036,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -14989,6 +15234,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15226,6 +15472,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15413,6 +15660,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15551,6 +15799,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15663,6 +15912,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15786,6 +16036,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -15952,6 +16203,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -16135,6 +16387,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16219,6 +16472,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16481,6 +16735,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16566,6 +16821,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16676,6 +16932,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -16917,6 +17174,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -17041,6 +17299,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -17159,6 +17418,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -17262,6 +17522,7 @@ mod tests {
                 export: ExportUiState::default(),
                 context_menu: None,
                 tree_scroll_handle: UniformListScrollHandle::new(),
+                tree_rows: TreeRowsCache::default(),
                 _subscriptions: Vec::new(),
             });
             workspace.add_panel(panel.clone(), window, cx);
@@ -18884,6 +19145,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -18976,6 +19238,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -19124,6 +19387,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -19230,6 +19494,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -19576,7 +19841,8 @@ mod tests {
                             column_key: Some("PRI".to_string()),
                             default_value: None,
                             extra: String::new(),
-                        }],
+                        }]
+                        .into(),
                     );
                 }
             });
@@ -19595,6 +19861,213 @@ mod tests {
             let _ = window.draw(cx);
         });
         cx.run_until_parked();
+    }
+
+    fn draw_tree(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Checks what the tree shows against rows built on the spot, and returns
+    /// how many times the tree has built its own so far.
+    #[track_caller]
+    fn assert_tree_rows_are_current(
+        panel: &Entity<DatabasePanel>,
+        after: &str,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        panel.update(cx, |panel, cx| {
+            let shown = panel.visible_rows(cx);
+            let fresh = panel.build_visible_rows(cx);
+            assert_eq!(
+                format!("{:#?}", shown.rows),
+                format!("{fresh:#?}"),
+                "the tree after {after}"
+            );
+            panel.tree_rows.builds.get()
+        })
+    }
+
+    #[gpui::test]
+    async fn the_tree_builds_its_rows_again_only_when_they_change(cx: &mut TestAppContext) {
+        let config = db_client::ConnectionConfig {
+            label: "tree-cache".to_string(),
+            auto_connect: false,
+            ..Default::default()
+        };
+        let id = config.id;
+        let (panel, mut cx) = load_connected_panel(cx, config).await;
+        let workspace = panel
+            .read_with(&cx, |panel, _| panel.workspace.upgrade())
+            .expect("workspace handle must be live");
+        seed_expanded_tree(&panel, id, &mut cx);
+        focus_and_draw(&workspace, &mut cx);
+
+        let mut builds = assert_tree_rows_are_current(&panel, "the first draw", &mut cx);
+        assert!(builds > 0, "the tree was not drawn");
+        for _ in 0..5 {
+            draw_tree(&mut cx);
+        }
+        assert_eq!(
+            assert_tree_rows_are_current(&panel, "five more draws", &mut cx),
+            builds,
+            "a draw that changes nothing must not build the rows again"
+        );
+
+        fn connection(store: &mut DatabaseStore) -> &mut ActiveConnection {
+            store.connections.first_mut().expect("a connection")
+        }
+        type Change = fn(&mut DatabasePanel, ConnectionId, &mut Context<DatabasePanel>);
+        let changes: [(&str, Change); 10] = [
+            ("folding the connection", |panel, id, _| {
+                panel.collapsed_connections.insert(id);
+            }),
+            ("unfolding the connection", |panel, id, _| {
+                panel.collapsed_connections.remove(&id);
+            }),
+            ("folding a table", |panel, id, cx| {
+                panel.store.update(cx, |store, cx| {
+                    store
+                        .toggle_table_expanded(id, "shop".into(), "orders".into(), cx)
+                        .detach();
+                });
+            }),
+            ("unfolding the table", |panel, id, cx| {
+                panel.store.update(cx, |store, cx| {
+                    store
+                        .toggle_table_expanded(id, "shop".into(), "orders".into(), cx)
+                        .detach();
+                });
+            }),
+            ("columns arriving", |panel, _, cx| {
+                panel.store.update(cx, |store, _| {
+                    connection(store)
+                        .expanded_tables
+                        .insert(("shop".to_string(), "orders".to_string()), Arc::default());
+                });
+            }),
+            ("a view arriving", |panel, _, cx| {
+                panel.store.update(cx, |store, _| {
+                    connection(store)
+                        .db_views
+                        .insert("shop".to_string(), vec!["totals".to_string()]);
+                });
+            }),
+            ("unfolding the views", |panel, id, _| {
+                panel.views_expanded.insert((id, "shop".to_string()));
+            }),
+            ("unfolding the server objects", |panel, id, _| {
+                panel.server_objects_expanded.insert(id);
+            }),
+            ("users arriving", |panel, id, _| {
+                panel
+                    .server_users
+                    .insert(id, vec![("root".to_string(), "localhost".to_string())]);
+            }),
+            ("the connection failing", |panel, _, cx| {
+                panel.store.update(cx, |store, _| {
+                    connection(store).status = ConnectionStatus::Error("gone".to_string());
+                });
+            }),
+        ];
+        for (after, change) in changes {
+            panel.update(&mut cx, |panel, cx| change(panel, id, cx));
+            let builds_after = assert_tree_rows_are_current(&panel, after, &mut cx);
+            assert!(builds_after > builds, "{after} must build the rows again");
+            draw_tree(&mut cx);
+            builds = assert_tree_rows_are_current(&panel, after, &mut cx);
+        }
+
+        for (filter, is_regex) in [
+            ("zzz", false),
+            ("ord", false),
+            ("^ord", false),
+            ("^ord", true),
+        ] {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.table_filter_is_regex = is_regex;
+                panel
+                    .table_filter_editor
+                    .update(cx, |editor, cx| editor.set_text(filter, window, cx));
+            });
+            let builds_after = assert_tree_rows_are_current(&panel, filter, &mut cx);
+            assert!(builds_after > builds, "filter {filter:?} must build again");
+            builds = builds_after;
+        }
+    }
+
+    // A measurement, not a guard. It names nothing but what the panel had
+    // before its rows were kept, so the same function pasted into an older tree
+    // gives the other half of a comparison:
+    //
+    //   cargo test --release -p db_client_ui --lib frame_time_of_a_large_tree \
+    //     -- --ignored --nocapture
+    #[gpui::test]
+    #[ignore]
+    async fn frame_time_of_a_large_tree(cx: &mut TestAppContext) {
+        const TABLES: usize = 100;
+        const COLUMNS: usize = 35;
+        const FRAMES: u32 = 20;
+        let config = db_client::ConnectionConfig {
+            label: "tree-perf".to_string(),
+            auto_connect: false,
+            ..Default::default()
+        };
+        let id = config.id;
+        let (panel, mut cx) = load_connected_panel(cx, config).await;
+        let workspace = panel
+            .read_with(&cx, |panel, _| panel.workspace.upgrade())
+            .expect("workspace handle must be live");
+        seed_expanded_tree(&panel, id, &mut cx);
+        focus_and_draw(&workspace, &mut cx);
+
+        for unfolded in [false, true] {
+            panel.update(&mut cx, |panel, cx| {
+                panel.store.update(cx, |store, cx| {
+                    let conn = store.connections.first_mut().expect("a connection");
+                    let mut tables = Vec::new();
+                    for table in 0..TABLES {
+                        let name = format!("table_{table}");
+                        let key = ("shop".to_string(), name.clone());
+                        let columns: Vec<_> = (0..COLUMNS)
+                            .map(|column| db_client::schema::ColumnInfo {
+                                name: format!("column_{column}"),
+                                data_type: "varchar(255)".to_string(),
+                                is_nullable: true,
+                                column_key: None,
+                                default_value: None,
+                                extra: String::new(),
+                            })
+                            .collect();
+                        conn.expanded_tables.insert(key.clone(), columns.into());
+                        if unfolded {
+                            conn.expanded_table_set.insert(key);
+                        }
+                        tables.push(db_client::TableInfo {
+                            name,
+                            kind: db_client::TableKind::Table,
+                        });
+                    }
+                    conn.expanded_databases.insert("shop".to_string(), tables);
+                    cx.notify();
+                });
+            });
+            draw_tree(&mut cx);
+            let start = Instant::now();
+            for _ in 0..FRAMES {
+                draw_tree(&mut cx);
+            }
+            let took = start.elapsed() / FRAMES;
+            eprintln!(
+                "TREE COST: a frame, {} columns, tables {}: {:.3} ms",
+                TABLES * COLUMNS,
+                if unfolded { "unfolded" } else { "folded" },
+                took.as_secs_f64() * 1000.0
+            );
+        }
     }
 
     // Real clicks through the event pipeline must keep exactly one tree row
@@ -21312,6 +21785,7 @@ mod tests {
                     export: ExportUiState::default(),
                     context_menu: None,
                     tree_scroll_handle: UniformListScrollHandle::new(),
+                    tree_rows: TreeRowsCache::default(),
                     _subscriptions: vec![sub],
                 }
             });
@@ -21657,6 +22131,7 @@ mod tests {
                         export: ExportUiState::default(),
                         context_menu: None,
                         tree_scroll_handle: UniformListScrollHandle::new(),
+                        tree_rows: TreeRowsCache::default(),
                         _subscriptions: vec![sub],
                     }
                 });
@@ -21836,6 +22311,7 @@ mod tests {
                     store.update_user_settings(cx, |content| {
                         content.database_console = Some(settings::DatabaseConsoleSettingsContent {
                             subquery_choice: Some(choice),
+                            ..Default::default()
                         });
                     });
                 });
@@ -22189,5 +22665,450 @@ mod tests {
         let choices = chooser.read_with(&console.cx, |chooser, cx| chooser.choices(cx));
         assert!(choices[0].correlated, "{choices:?}");
         assert!(!choices[1].correlated);
+    }
+
+    fn question(console: &mut ChooserConsole) -> Option<Entity<WholeTableQuestion>> {
+        console.workspace.read_with(&console.cx, |workspace, cx| {
+            workspace.active_modal::<WholeTableQuestion>(cx)
+        })
+    }
+
+    fn asked_about(console: &mut ChooserConsole) -> Vec<(String, Option<String>)> {
+        let question = question(console).expect("the question is open");
+        question.read_with(&console.cx, |question, _| question.headlines())
+    }
+
+    #[gpui::test]
+    async fn a_delete_without_a_condition_runs_only_after_the_answer(cx: &mut TestAppContext) {
+        let sql = "DELETE FROM orders";
+        let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+
+        console.press("ctrl-enter");
+        assert_eq!(
+            asked_about(&mut console),
+            [(
+                "DELETE without WHERE".to_string(),
+                Some("orders".to_string())
+            )]
+        );
+        let opened = question(&mut console).expect("the question is open");
+        assert_eq!(
+            opened.read_with(&console.cx, |question, _| question.connection_shown().0),
+            "chooser"
+        );
+        assert!(
+            opened.update_in(&mut console.cx, |question, window, _| {
+                question.cancel_is_focused(window)
+            }),
+            "Cancel has the focus"
+        );
+        assert!(console.calls().is_empty(), "nothing runs before the answer");
+        assert!(
+            console.result_view().is_none(),
+            "no result tab opens before the answer"
+        );
+
+        console.press("escape");
+        assert!(question(&mut console).is_none(), "Escape closes it");
+        assert!(console.calls().is_empty(), "Escape runs nothing");
+
+        console.press("ctrl-enter");
+        console.press("enter");
+        assert!(question(&mut console).is_none(), "Enter presses Cancel");
+        assert!(console.calls().is_empty(), "Cancel runs nothing");
+
+        console.press("ctrl-enter");
+        console.click("BUTTON-Cancel");
+        assert!(question(&mut console).is_none());
+        assert!(console.calls().is_empty(), "Cancel runs nothing");
+
+        console.press("ctrl-enter");
+        console.click("BUTTON-Run Anyway");
+        assert!(question(&mut console).is_none());
+        assert_eq!(console.calls(), [sql.to_string()], "it runs once");
+    }
+
+    #[gpui::test]
+    async fn the_question_can_be_answered_from_the_keyboard(cx: &mut TestAppContext) {
+        let sql = "UPDATE orders SET paid = 1 WHERE 1 = 1";
+        let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+        console.press("ctrl-enter");
+        console.press("tab");
+        console.press("enter");
+        assert!(question(&mut console).is_none());
+        assert_eq!(console.calls(), [sql.to_string()]);
+    }
+
+    #[gpui::test]
+    async fn a_statement_with_a_condition_runs_at_once(cx: &mut TestAppContext) {
+        for sql in [
+            "DELETE FROM orders WHERE id = 1",
+            "UPDATE orders SET paid = 1 LIMIT 5",
+            "INSERT INTO orders VALUES (1)",
+        ] {
+            let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+            console.press("ctrl-enter");
+            assert!(question(&mut console).is_none(), "{sql}");
+            assert_eq!(console.calls(), [sql.to_string()]);
+        }
+    }
+
+    #[gpui::test]
+    async fn a_script_is_asked_about_once_with_every_such_statement(cx: &mut TestAppContext) {
+        let script = "DELETE FROM a;\nSELECT 1;\nTRUNCATE TABLE b;";
+        let mut console = ChooserConsole::open(cx, script, 0..script.len()).await;
+        console.press("ctrl-enter");
+        assert_eq!(
+            asked_about(&mut console),
+            [
+                ("DELETE without WHERE".to_string(), Some("a".to_string())),
+                ("TRUNCATE".to_string(), Some("b".to_string())),
+            ]
+        );
+        assert!(console.calls().is_empty(), "not even the first one runs");
+
+        console.click("BUTTON-Run Anyway");
+        assert!(question(&mut console).is_none(), "one question for all");
+        assert_eq!(
+            console.calls(),
+            ["DELETE FROM a", "SELECT 1", "TRUNCATE TABLE b"]
+        );
+    }
+
+    #[gpui::test]
+    async fn the_question_can_be_switched_off(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "DELETE FROM orders", 0..0).await;
+        console.cx.update(|_window, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.database_console = Some(settings::DatabaseConsoleSettingsContent {
+                        confirm_whole_table_changes: Some(false),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        console.press("ctrl-enter");
+        assert!(question(&mut console).is_none());
+        assert_eq!(console.calls(), ["DELETE FROM orders".to_string()]);
+    }
+
+    #[gpui::test]
+    async fn a_long_statement_scrolls_and_leaves_the_buttons_in_a_small_window(
+        cx: &mut TestAppContext,
+    ) {
+        let assignments: Vec<String> = (0..80)
+            .map(|index| format!("    column_{index} = '{}'", "long value ".repeat(20)))
+            .collect();
+        let sql = format!("UPDATE orders SET\n{}", assignments.join(",\n"));
+        let mut console = ChooserConsole::open(cx, &sql, 0..0).await;
+        let window_size = gpui::size(px(640.), px(400.));
+        console.cx.simulate_resize(window_size);
+        console.cx.run_until_parked();
+        console.press("ctrl-enter");
+
+        for selector in ["BUTTON-Cancel", "BUTTON-Run Anyway", "DIALOG-CLOSE"] {
+            let bounds = console
+                .cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not drawn"));
+            assert!(
+                bounds.left() >= px(0.)
+                    && bounds.right() <= window_size.width
+                    && bounds.bottom() <= window_size.height,
+                "{selector} is at {bounds:?} in a window of {window_size:?}"
+            );
+        }
+        let cancel = debug_center(&mut console.cx, "BUTTON-Cancel");
+        let confirm = debug_center(&mut console.cx, "BUTTON-Run Anyway");
+        assert!(cancel.x < confirm.x, "the confirming action is last");
+
+        let scroll = question(&mut console)
+            .expect("the question is open")
+            .read_with(&console.cx, |question, _| question.scroll_handle());
+        let furthest = scroll.max_offset();
+        assert!(
+            furthest.x > px(0.) && furthest.y > px(0.),
+            "the statement is larger than its box both ways: {furthest:?}"
+        );
+        let over_the_statement = debug_center(&mut console.cx, "WHOLE_TABLE_STATEMENTS");
+        for (delta, expected) in [
+            (gpui::point(px(0.), px(-100_000.)), (px(0.), -furthest.y)),
+            (
+                gpui::point(px(-100_000.), px(0.)),
+                (-furthest.x, -furthest.y),
+            ),
+            (gpui::point(px(0.), px(100_000.)), (-furthest.x, px(0.))),
+            (gpui::point(px(100_000.), px(0.)), (px(0.), px(0.))),
+        ] {
+            console.cx.simulate_event(gpui::ScrollWheelEvent {
+                position: over_the_statement,
+                delta: gpui::ScrollDelta::Pixels(delta),
+                ..Default::default()
+            });
+            console.cx.run_until_parked();
+            let reached = scroll.offset();
+            assert!(
+                (reached.x - expected.0).abs() < px(1.) && (reached.y - expected.1).abs() < px(1.),
+                "the wheel reached {reached:?} instead of {expected:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn a_script_of_the_exec_dialog_is_asked_about_and_not_lost(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "SELECT 1", 0..0).await;
+        let connection_id = console.store.read_with(&console.cx, |store, _| {
+            store
+                .connections()
+                .first()
+                .map(|connection| connection.config.id)
+                .expect("a connection")
+        });
+        let panel = console
+            .workspace
+            .read_with(&console.cx, |workspace, cx| {
+                workspace.panel::<DatabasePanel>(cx)
+            })
+            .expect("the panel is there");
+        let script = "DROP TABLE a;\nSELECT 1;";
+        panel.update_in(&mut console.cx, |panel, window, cx| {
+            panel.open_exec_dialog_with(
+                connection_id,
+                "shop".to_string(),
+                "chooser".into(),
+                Some(script.to_string()),
+                window,
+                cx,
+            );
+        });
+        console.cx.run_until_parked();
+
+        console.click("BUTTON-Run");
+        assert_eq!(
+            asked_about(&mut console),
+            [("DROP TABLE".to_string(), Some("a".to_string()))]
+        );
+        assert!(console.calls().is_empty());
+
+        console.press("escape");
+        assert!(console.calls().is_empty(), "Escape runs nothing");
+        let dialog = console
+            .workspace
+            .read_with(&console.cx, |workspace, cx| {
+                workspace.active_modal::<crate::sql_exec::ExecDialog>(cx)
+            })
+            .expect("the dialog is back");
+        assert_eq!(
+            dialog.read_with(&console.cx, |dialog, cx| dialog.text(cx)),
+            script,
+            "with the script that was pasted into it"
+        );
+
+        console.click("BUTTON-Run");
+        console.click("BUTTON-Run Anyway");
+        assert_eq!(console.calls(), ["DROP TABLE a", "SELECT 1"]);
+        assert!(
+            console.workspace.read_with(&console.cx, |workspace, cx| {
+                workspace
+                    .active_modal::<crate::sql_exec::ExecDialog>(cx)
+                    .is_none()
+            }),
+            "the dialog does not come back after the script has run"
+        );
+    }
+
+    #[gpui::test]
+    async fn an_export_of_such_a_statement_asks_before_it_asks_for_a_file(cx: &mut TestAppContext) {
+        let sql = "DELETE FROM orders RETURNING id";
+        let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+        let export = |console: &mut ChooserConsole| {
+            console
+                .workspace
+                .update_in(&mut console.cx, |workspace, window, cx| {
+                    execute_current_sql_query_to_file(workspace, window, cx);
+                });
+            console.cx.run_until_parked();
+        };
+        export(&mut console);
+        assert!(question(&mut console).is_some());
+        console.press("escape");
+        assert!(!console.cx.did_prompt_for_new_path());
+
+        export(&mut console);
+        console.click("BUTTON-Run Anyway");
+        assert!(console.cx.did_prompt_for_new_path());
+        assert!(console.calls().is_empty(), "no file has been picked yet");
+    }
+
+    #[gpui::test]
+    async fn explain_analyze_asks_because_it_runs_the_statement(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "DELETE FROM orders", 0..0).await;
+        console
+            .workspace
+            .update_in(&mut console.cx, |workspace, window, cx| {
+                explain_analyze_current_sql_query(workspace, window, cx);
+            });
+        console.cx.run_until_parked();
+        assert!(question(&mut console).is_some());
+        console.press("escape");
+        assert!(console.calls().is_empty());
+    }
+
+    #[gpui::test]
+    async fn running_a_statement_again_from_the_history_asks_again(cx: &mut TestAppContext) {
+        let sql = "DELETE FROM orders";
+        let mut console = ChooserConsole::open(cx, sql, 0..0).await;
+        console.press("ctrl-enter");
+        console.click("BUTTON-Run Anyway");
+        assert_eq!(console.calls().len(), 1);
+
+        let result = console.result_view().expect("the result tab is open");
+        for (answer, runs) in [("BUTTON-Cancel", 1), ("BUTTON-Run Anyway", 2)] {
+            result.update_in(&mut console.cx, |view, window, cx| {
+                let handle = view.focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            console.cx.run_until_parked();
+            console
+                .cx
+                .dispatch_action(crate::result_view::OpenQueryHistory);
+            console.cx.run_until_parked();
+            console.click("QUERY_HISTORY_ROW-0");
+            assert!(question(&mut console).is_some());
+            console.click(answer);
+            assert_eq!(console.calls().len(), runs, "after {answer}");
+        }
+    }
+
+    struct NamesProvider;
+
+    #[async_trait::async_trait]
+    impl db_client::DbProvider for NamesProvider {
+        async fn ping(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> anyhow::Result<Vec<db_client::DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(&self, _database: &str) -> anyhow::Result<Vec<db_client::TableInfo>> {
+            Ok(Vec::new())
+        }
+        async fn describe_table(
+            &self,
+            _database: &str,
+            _table: &str,
+        ) -> anyhow::Result<Vec<db_client::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn execute_query(
+            &self,
+            _database: &str,
+            sql: &str,
+        ) -> anyhow::Result<db_client::schema::QueryResult> {
+            let (columns, rows) = if sql.contains("old_names") {
+                (["ID", "Name"], [["1", "ann"], ["2", "bob"], ["3", "cid"]])
+            } else {
+                (["id", "name"], [["1", "ann"], ["2", "BOB"], ["4", "dan"]])
+            };
+            Ok(db_client::schema::QueryResult {
+                columns: columns.map(str::to_string).to_vec(),
+                rows: rows
+                    .map(|row| row.map(|cell| Some(cell.to_string())).to_vec())
+                    .to_vec(),
+                rows_affected: 0,
+                execution_time_ms: 0,
+                timing: None,
+                raw_documents: None,
+            })
+        }
+        async fn get_table_ddl(&self, _database: &str, _table: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[gpui::test]
+    async fn two_open_results_are_compared_from_the_view_menu(cx: &mut TestAppContext) {
+        let script = "SELECT * FROM old_names;\nSELECT * FROM new_names;";
+        let mut console =
+            ChooserConsole::open_on(cx, script, 0..0, Some(std::sync::Arc::new(NamesProvider)))
+                .await;
+        console.press("ctrl-enter");
+        let first = console.result_view().expect("the first result is open");
+        first.update(&mut console.cx, |view, _| view.set_pinned_for_test(true));
+
+        let second_statement = script.find("SELECT * FROM new_names").expect("marker");
+        console
+            .editor
+            .update_in(&mut console.cx, |editor, window, cx| {
+                editor.change_selections(editor::SelectionEffects::no_scroll(), window, cx, |s| {
+                    let cursor = editor::MultiBufferOffset(second_statement);
+                    s.select_ranges([cursor..cursor]);
+                });
+            });
+        console.focus_editor();
+        console.press("ctrl-enter");
+
+        console.click("BUTTON-View");
+        console.cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        console.click("MENU_ITEM-Compare with…");
+        let picker = console
+            .workspace
+            .read_with(&console.cx, |workspace, cx| {
+                workspace.active_modal::<ComparePickerView>(cx)
+            })
+            .expect("the list of the other results is open");
+        assert_eq!(
+            picker.read_with(&console.cx, |picker, _| picker
+                .candidates_for_test()
+                .to_vec()),
+            ["chooser — Results · 3 rows"],
+            "the other result is offered, and this one is not"
+        );
+        console.click("BUTTON-chooser — Results · 3 rows");
+
+        let comparison = console
+            .workspace
+            .read_with(&console.cx, |workspace, cx| {
+                workspace.items_of_type::<CompareDataView>(cx).next()
+            })
+            .expect("the comparison opens as a tab");
+        let counts = |console: &ChooserConsole| {
+            comparison
+                .read_with(&console.cx, |view, _| view.counts_for_test())
+                .expect("the comparison is done")
+        };
+        assert_eq!(
+            counts(&console),
+            [2, 2, 0, 1],
+            "without a key whole rows are compared"
+        );
+        assert!(console.cx.debug_bounds("COMPARE_ROW-Removed-1").is_some());
+
+        let key = console
+            .cx
+            .debug_bounds("COMPARE_KEY-id")
+            .expect("the key columns can be picked");
+        console.cx.simulate_click(
+            gpui::point(key.left() + px(8.), key.center().y),
+            gpui::Modifiers::none(),
+        );
+        console.cx.run_until_parked();
+        assert_eq!(
+            comparison.read_with(&console.cx, |view, _| view.key_for_test()),
+            ["id"]
+        );
+        assert_eq!(counts(&console), [1, 1, 1, 1]);
+        for row in [
+            "COMPARE_ROW-Unchanged-0",
+            "COMPARE_ROW-Changed-1",
+            "COMPARE_ROW-Removed-2",
+            "COMPARE_ROW-Added-3",
+        ] {
+            assert!(console.cx.debug_bounds(row).is_some(), "{row} is not drawn");
+        }
     }
 }

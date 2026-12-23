@@ -291,7 +291,12 @@ pub struct ConfigurationsToolbar {
     /// matters: which pair to paint is read afresh in every draw, and this is
     /// what decides whether a draw is asked for at all.
     a_run_was_going_on: bool,
-    _watching_the_run: Task<()>,
+    /// Whether the window has focus, and whether any part of it is on screen.
+    window_active: bool,
+    window_visible: bool,
+    watching_the_window: Option<[Subscription; 2]>,
+    /// Looks at the run while somebody can see the answer change.
+    watching_the_run: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -399,26 +404,73 @@ impl ConfigurationsToolbar {
             workspace: workspace.weak_handle(),
             pointing: None,
             a_run_was_going_on: false,
-            _watching_the_run: Task::ready(()),
+            window_active: false,
+            window_visible: false,
+            watching_the_window: None,
+            watching_the_run: None,
             _subscriptions: vec![subscription],
         };
         toolbar.keep_pointing_at_something(cx);
-        toolbar._watching_the_run = cx.spawn(async move |toolbar, cx| {
+        toolbar
+    }
+
+    /// Starts following the window the pair is drawn in, at the first draw: a
+    /// pair that is never drawn has nothing to keep up to date.
+    fn follow_the_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.watching_the_window.is_some() {
+            return;
+        }
+        self.window_active = window.is_window_active();
+        self.window_visible = window.visibility().is_visible();
+        self.watching_the_window = Some([
+            cx.observe_window_activation(window, |toolbar, window, cx| {
+                toolbar.window_active = window.is_window_active();
+                toolbar.look_while_it_matters(cx);
+            }),
+            cx.observe_window_visibility(window, |toolbar, visibility, _, cx| {
+                toolbar.window_visible = visibility.is_visible();
+                toolbar.look_while_it_matters(cx);
+            }),
+        ]);
+        self.look_while_it_matters(cx);
+    }
+
+    /// A window without focus starts nothing, so there the pair only waits for
+    /// a run that is going on to end; a window nobody can see waits for nothing.
+    fn has_something_to_look_for(&self) -> bool {
+        self.window_visible && (self.window_active || self.a_run_was_going_on)
+    }
+
+    fn look_while_it_matters(&mut self, cx: &mut Context<Self>) {
+        if !self.window_visible {
+            self.watching_the_run = None;
+            return;
+        }
+        // A look already going on ends by itself, after one more look: a run
+        // may have started since the last one.
+        if self.watching_the_run.is_some() || !self.has_something_to_look_for() {
+            return;
+        }
+        self.watching_the_run = Some(cx.spawn(async move |toolbar, cx| {
             loop {
-                cx.background_executor().timer(HOW_OFTEN_IT_LOOKS).await;
-                let looked = toolbar.update(cx, |toolbar, cx| {
+                let goes_on = toolbar.update(cx, |toolbar, cx| {
                     let going_on = toolbar.the_run_it_points_at(cx).is_some();
                     if going_on != toolbar.a_run_was_going_on {
                         toolbar.a_run_was_going_on = going_on;
                         cx.notify();
                     }
+                    let goes_on = toolbar.has_something_to_look_for();
+                    if !goes_on {
+                        toolbar.watching_the_run = None;
+                    }
+                    goes_on
                 });
-                if looked.is_err() {
+                if !goes_on.unwrap_or(false) {
                     return;
                 }
+                cx.background_executor().timer(HOW_OFTEN_IT_LOOKS).await;
             }
-        });
-        toolbar
+        }));
     }
 
     /// The first configuration the project keeps, or the newest way run on the
@@ -952,7 +1004,8 @@ impl ConfigurationsToolbar {
 }
 
 impl Render for ConfigurationsToolbar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_the_window(window, cx);
         let pointing_at = self.what_it_points_at(cx);
         let toolbar = cx.entity();
         // `None` for the reason a nonexistent pointing "cannot" be debugged
@@ -2154,6 +2207,44 @@ mod tests {
             toolbar.read_with(&cx, |toolbar, cx| toolbar.what_it_points_at(cx)),
             Some((SharedString::from("go run ./cmd/one-off"), false))
         );
+    }
+
+    /// With nothing running there is nothing to see end, so a window without
+    /// focus, or one nobody can see, has no reason to look every second.
+    #[gpui::test]
+    async fn the_pair_looks_at_the_run_only_while_it_matters(cx: &mut TestAppContext) {
+        let (_, toolbar, mut cx) = a_toolbar(cx).await;
+        let is_looking = |cx: &VisualTestContext| {
+            toolbar.read_with(cx, |toolbar, _| toolbar.watching_the_run.is_some())
+        };
+        assert!(
+            !is_looking(&cx),
+            "never drawn, so nothing to keep up to date"
+        );
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        toolbar.update_in(&mut cx, |toolbar, window, cx| {
+            toolbar.follow_the_window(window, cx)
+        });
+        cx.run_until_parked();
+        assert!(is_looking(&cx), "a run may start in the window in front");
+
+        cx.deactivate_window();
+        cx.executor().advance_clock(HOW_OFTEN_IT_LOOKS);
+        cx.run_until_parked();
+        assert!(!is_looking(&cx), "nothing runs and the window has no focus");
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(is_looking(&cx));
+
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        cx.run_until_parked();
+        assert!(!is_looking(&cx), "nobody can see the window");
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        cx.run_until_parked();
+        assert!(is_looking(&cx));
     }
 
     /// The window the plaque lives in during a test: the plaque is a strip in a
@@ -4433,16 +4524,14 @@ mod tests {
             let template = the_kept_configuration(&over.toolbar, index, &cx);
             runs.push(a_run_of(&template, &over, &mut cx).await);
         }
-        let before =
-            crate::process_metrics::MACHINE_READS.load(std::sync::atomic::Ordering::SeqCst);
+        let before = crate::process_metrics::MACHINE_READS.get();
 
         let stopping =
             cx.update(|_window, cx| crate::run_instances::stop_all_for_good(runs.clone(), cx));
         assert!(stopping.await, "nothing the runs started is left");
 
         assert_eq!(
-            crate::process_metrics::MACHINE_READS.load(std::sync::atomic::Ordering::SeqCst)
-                - before,
+            crate::process_metrics::MACHINE_READS.get() - before,
             1,
             "three runs, one look at the machine"
         );

@@ -1,5 +1,7 @@
 use anyhow::Result;
 
+use crate::connection::DatabaseDriver;
+
 /// Why a request was refused for not being a read. A type of its own, so a
 /// caller can tell a refusal from a query that failed.
 #[derive(Debug)]
@@ -481,18 +483,50 @@ pub fn check_statement(text: &str, language: Language) -> Result<()> {
     Ok(())
 }
 
+/// Whether `text` starts as a read and yet does more than one: it calls a
+/// function known for that, or holds a second statement.
+///
+/// It comes on top of a look at the words of the statement, which finds writes.
+/// What a function written by a user does cannot be known from here.
+pub fn does_more_than_it_says(driver: DatabaseDriver, text: &str) -> bool {
+    let language = match driver {
+        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => Language::MySql,
+        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => Language::Postgres,
+        DatabaseDriver::SQLite => Language::Sqlite,
+        DatabaseDriver::ClickHouse => Language::ClickHouse,
+        DatabaseDriver::Cassandra => Language::Cql,
+        DatabaseDriver::Trino => Language::Trino,
+        DatabaseDriver::DynamoDb => Language::PartiQl,
+        DatabaseDriver::InfluxDb => Language::InfluxDb,
+        DatabaseDriver::Snowflake => Language::Snowflake,
+        DatabaseDriver::BigQuery => Language::BigQuery,
+        DatabaseDriver::SqlServer => {
+            return crate::mssql::check_console_reads_only(text).is_err();
+        }
+        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => {
+            return crate::elasticsearch::check_reads_only(text).is_err();
+        }
+        // The look at the words of these is as strict as it gets.
+        DatabaseDriver::Redis
+        | DatabaseDriver::MongoDB
+        | DatabaseDriver::Neo4j
+        | DatabaseDriver::Aerospike => return false,
+    };
+    check_statement(text, language).is_err()
+}
+
 /// Whether a backslash escapes the character after it. In MySQL and PostgreSQL
 /// that is a setting of the session (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`,
 /// `standard_conforming_strings`), so the text cannot say it.
 #[derive(Debug, Clone, Copy, Default)]
-struct Reading {
-    escapes_in_strings: bool,
-    escapes_in_double_quotes: bool,
+pub(crate) struct Reading {
+    pub(crate) escapes_in_strings: bool,
+    pub(crate) escapes_in_double_quotes: bool,
 }
 
 /// Every way the server may read a text. A statement passes only when all of
 /// them are harmless, so it does not matter which one the server takes.
-fn readings(language: Language) -> &'static [Reading] {
+pub(crate) fn readings(language: Language) -> &'static [Reading] {
     const PLAIN: Reading = Reading {
         escapes_in_strings: false,
         escapes_in_double_quotes: false,
@@ -664,7 +698,7 @@ fn tokens_of(text: &str, language: Language, reading: Reading) -> Result<(Vec<To
     Ok((tokens, true))
 }
 
-fn opens_a_line_comment(characters: &[char], index: usize, language: Language) -> bool {
+pub(crate) fn opens_a_line_comment(characters: &[char], index: usize, language: Language) -> bool {
     let next = characters.get(index + 1).copied();
     match characters.get(index) {
         // To MySQL `--` is a comment only before a space: `1--1` is two.
@@ -687,7 +721,11 @@ fn opens_a_line_comment(characters: &[char], index: usize, language: Language) -
 }
 
 /// The `$tag$` that opens a string at `index`, if one does.
-fn dollar_quote(characters: &[char], index: usize, language: Language) -> Option<Vec<char>> {
+pub(crate) fn dollar_quote(
+    characters: &[char],
+    index: usize,
+    language: Language,
+) -> Option<Vec<char>> {
     if !matches!(
         language,
         Language::Postgres | Language::ClickHouse | Language::Cql
@@ -713,7 +751,7 @@ fn dollar_quote(characters: &[char], index: usize, language: Language) -> Option
 }
 
 /// The text of the quote that opens at `start`, and the index after its end.
-fn quoted(
+pub(crate) fn quoted(
     characters: &[char],
     start: usize,
     closing: char,

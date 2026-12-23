@@ -154,6 +154,8 @@ impl EnvironmentEditorModal {
         };
         this.rebuild_for_scope(window, cx);
         this.watch_name_editor(window, cx);
+        cx.on_release(|this, cx| this.store.update(cx, |store, cx| store.save_now(cx)))
+            .detach();
         this
     }
 

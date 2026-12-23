@@ -1,21 +1,31 @@
+mod bundled_stubs;
 mod edited_system;
 mod name_semantics;
 mod type_completions;
 mod type_errors;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use gpui::{App, AppContext as _, Entity, Task};
-use language::Buffer;
-use project::{Hover, HoverBlock, HoverBlockKind, InProcessHover, InProcessHoverContext};
-use ruff_db::files::{File, system_path_to_file};
-use ruff_db::system::SystemPathBuf;
+use gpui::{App, AppContext as _, Context, Entity, Task};
+use language::{Buffer, LanguageName};
+use project::toolchain_store::ToolchainStoreEvent;
+use project::worktree_store::WorktreeStoreEvent;
+use project::{
+    Hover, HoverBlock, HoverBlockKind, InProcessHover, InProcessHoverContext, PathChange, Project,
+    UpdatedEntriesSet, WorktreeId,
+};
+use ruff_db::Db as _;
+use ruff_db::files::{File, system_path_to_file, vendored_path_to_file};
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use text::PointUtf16;
 use ty_ide::MarkupKind;
+use ty_project::metadata::options::{EnvironmentOptions, Options};
+use ty_project::metadata::value::RelativePathBuf;
+use ty_project::watch::{ChangeEvent, CreatedKind, DeletedKind, ExistingPathKind};
 use ty_project::{ProjectDatabase, ProjectMetadata, SemanticDb as _};
 
 use crate::edited_system::{EditedSystem, OpenBuffers};
@@ -30,56 +40,329 @@ pub use crate::type_errors::{TypeChecker, type_checker};
 /// they answer out of rather than each building its own -- which would cost
 /// the whole of one again per source.
 pub fn init(cx: &mut App) {
-    let types = Arc::new(TypesFromTy::default());
+    let types = Arc::new(TypesFromTy::with_stubs_under(
+        paths::temp_dir().join("python_stubs"),
+    ));
+    cx.observe_new({
+        let types = types.clone();
+        move |project: &mut Project, _, cx: &mut Context<Project>| {
+            cx.subscribe(&project.worktree_store(), {
+                let types = types.clone();
+                move |project, _, event, cx| {
+                    if let WorktreeStoreEvent::WorktreeUpdatedEntries(worktree_id, changes) = event
+                    {
+                        types.note_what_changed_on_disk(project, *worktree_id, changes, cx);
+                    }
+                }
+            })
+            .detach();
+            let Some(toolchains) = project.toolchain_store() else {
+                return;
+            };
+            let types = types.clone();
+            cx.subscribe(&toolchains, move |project, _, event, cx| match event {
+                ToolchainStoreEvent::ToolchainActivated => {
+                    types.follow_the_toolchains_of(project, cx)
+                }
+                ToolchainStoreEvent::CustomToolchainsModified => {}
+            })
+            .detach();
+        }
+    })
+    .detach();
     project::register_in_process_hover(types.clone(), cx);
     project::register_in_process_completions(types.clone(), cx);
     project::register_in_process_semantics(types.clone(), cx);
     type_errors::register(types, cx);
 }
 
-#[derive(Default)]
 pub(crate) struct TypesFromTy {
     projects: Mutex<HashMap<PathBuf, Arc<PythonProject>>>,
+    /// Where the stubs `ty` carries inside the binary are written for a reader
+    /// to be sent to.
+    stubs: PathBuf,
 }
 
 pub(crate) struct PythonProject {
+    root: SystemPathBuf,
+    stubs: PathBuf,
+    /// The interpreter chosen in the editor, or nothing where `ty` is left to
+    /// find one.
+    interpreter: Mutex<Option<PathBuf>>,
+    /// What changed on disk since the last question, for the next one to read.
+    changed_on_disk: Mutex<HashSet<PathBuf>>,
     // One lock over the database rather than a handle per query: salsa cancels
     // every outstanding query when an input changes, and every hover changes an
     // input (the text of the buffer being read). Serialising them is what makes
     // the cancellation path unreachable, and hovers are rare enough to afford it.
-    database: Mutex<ProjectDatabase>,
+    //
+    // Built by the first question, which is never asked on the foreground
+    // thread: finding the environment reads the disk.
+    database: Mutex<Option<Built>>,
     open: Arc<OpenBuffers>,
 }
 
+struct Built {
+    database: ProjectDatabase,
+    with_interpreter: Option<PathBuf>,
+}
+
 impl TypesFromTy {
+    fn with_stubs_under(stubs: PathBuf) -> Self {
+        Self {
+            projects: Mutex::default(),
+            stubs,
+        }
+    }
+
+    /// Takes over the interpreters chosen in the editor. The databases they are
+    /// news to are built anew by the next question, not here.
+    fn follow_the_toolchains_of(&self, project: &Project, cx: &App) {
+        let Some(toolchains) = project.toolchain_store() else {
+            return;
+        };
+        let language = LanguageName::new_static("Python");
+        for worktree in project.visible_worktrees(cx) {
+            let worktree = worktree.read(cx);
+            let chosen =
+                toolchains
+                    .read(cx)
+                    .toolchain_nearest_the_root(worktree.id(), &language, cx);
+            if let Some(chosen) = chosen
+                && let Some(project) = self.project_for(&worktree.abs_path())
+            {
+                project.use_interpreter(PathBuf::from(chosen.path.to_string()));
+            }
+        }
+    }
+
+    /// Keeps the paths only: `ty` never looks at a file again by itself, and
+    /// what became of these is read off the foreground thread.
+    fn note_what_changed_on_disk(
+        &self,
+        project: &Project,
+        worktree_id: WorktreeId,
+        changes: &UpdatedEntriesSet,
+        cx: &App,
+    ) {
+        let Some(worktree) = project.worktree_for_id(worktree_id, cx) else {
+            return;
+        };
+        let worktree = worktree.read(cx);
+        let known = self
+            .projects
+            .lock()
+            .ok()
+            .and_then(|projects| projects.get(&*worktree.abs_path()).cloned());
+        let Some(known) = known else {
+            return;
+        };
+        known.note_what_changed_on_disk(
+            changes
+                .iter()
+                .filter(|(path, _, change)| matters_to_python(path.as_std_path(), change))
+                .map(|(path, _, _)| worktree.absolutize(path)),
+        );
+    }
+
+    /// The directory whose project answers about the file at `path`.
+    ///
+    /// A file outside every worktree is one the reader was led to from inside
+    /// one: a library or a stub. The project it was reached from knows it
+    /// already, where a project of its own would be a second database.
+    fn root_for(&self, worktree_roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+        if let Some(root) = worktree_roots.iter().find(|root| path.starts_with(root)) {
+            return Some(root.clone());
+        }
+        let projects = self.projects.lock().ok()?;
+        worktree_roots
+            .iter()
+            .find(|root| projects.contains_key(root.as_path()))
+            .cloned()
+            .or_else(|| path.parent().map(Path::to_path_buf))
+    }
+
     fn project_for(&self, root: &Path) -> Option<Arc<PythonProject>> {
         let mut projects = self.projects.lock().ok()?;
         if let Some(project) = projects.get(root) {
             return Some(project.clone());
         }
-        let project = Arc::new(PythonProject::discover(root)?);
+        let project = Arc::new(PythonProject::at(root, self.stubs.clone())?);
         projects.insert(root.to_path_buf(), project.clone());
         Some(project)
     }
 }
 
 impl PythonProject {
+    fn at(root: &Path, stubs: PathBuf) -> Option<Self> {
+        Some(Self {
+            root: SystemPathBuf::from_path_buf(root.to_path_buf()).ok()?,
+            stubs,
+            interpreter: Mutex::default(),
+            changed_on_disk: Mutex::default(),
+            database: Mutex::default(),
+            open: Arc::new(OpenBuffers::default()),
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn discover(root: &Path) -> Option<Self> {
-        let root = SystemPathBuf::from_path_buf(root.to_path_buf()).ok()?;
-        let open = Arc::new(OpenBuffers::default());
-        let system = EditedSystem::new(&root, open.clone());
-        let metadata = match ProjectMetadata::discover(&root, &system) {
+        Self::at(root, root.join("stubs_of_the_test"))
+    }
+
+    fn use_interpreter(&self, interpreter: PathBuf) {
+        if let Ok(mut chosen) = self.interpreter.lock() {
+            *chosen = Some(interpreter);
+        }
+    }
+
+    fn note_what_changed_on_disk(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        if let Ok(mut changed) = self.changed_on_disk.lock() {
+            changed.extend(paths);
+        }
+    }
+
+    fn read_what_changed_on_disk(&self, database: &mut ProjectDatabase) {
+        let changed = match self.changed_on_disk.lock() {
+            Ok(mut changed) => std::mem::take(&mut *changed),
+            Err(_) => return,
+        };
+        let mut events = Vec::with_capacity(changed.len());
+        for path in changed {
+            if is_an_environment(&path) {
+                events.push(ChangeEvent::Rescan);
+            }
+            let Ok(path) = SystemPathBuf::from_path_buf(path) else {
+                continue;
+            };
+            self.open.forget(&path);
+            events.push(
+                match ExistingPathKind::from_system(database.system(), &path) {
+                    ExistingPathKind::File => ChangeEvent::Created {
+                        path,
+                        kind: CreatedKind::File,
+                    },
+                    ExistingPathKind::Directory => ChangeEvent::Created {
+                        path,
+                        kind: CreatedKind::Directory,
+                    },
+                    ExistingPathKind::Any => ChangeEvent::Deleted {
+                        path,
+                        kind: DeletedKind::Any,
+                    },
+                },
+            );
+        }
+        if !events.is_empty() {
+            database.apply_changes(&events);
+        }
+    }
+
+    fn build(&self, interpreter: Option<&Path>) -> Option<ProjectDatabase> {
+        let root = &self.root;
+        let system = EditedSystem::new(root, self.open.clone());
+        let mut metadata = match ProjectMetadata::discover(root, &system) {
             Ok(metadata) => metadata,
             Err(error) => {
                 log::warn!("no Python project at {root}: {error}");
                 return None;
             }
         };
-        Some(Self {
-            database: Mutex::new(ProjectDatabase::use_defaults(metadata, system)),
-            open,
-        })
+        // An interpreter that is gone would leave the project without any
+        // environment, where `ty` may still find one by itself.
+        if let Some(interpreter) = interpreter
+            .filter(|interpreter| interpreter.exists())
+            .and_then(SystemPath::from_std_path)
+        {
+            // Below what the project's own configuration says, which is also
+            // how `ty` ranks the interpreter another editor hands it.
+            metadata.apply_fallback_options(Options {
+                environment: Some(EnvironmentOptions {
+                    python: Some(RelativePathBuf::python_extension(interpreter)),
+                    ..EnvironmentOptions::default()
+                }),
+                ..Options::default()
+            });
+        }
+        Some(ProjectDatabase::use_defaults(metadata, system))
     }
+
+    /// Runs one query about the file at `path`, whose text in the editor is
+    /// `text`, and returns nothing rather than propagating a panic.
+    ///
+    /// A query that falls over is one lookup that has no answer, and must not be
+    /// the end of the editor the reader is working in.
+    ///
+    /// Blocking: it waits for the query before it, and the first one builds the
+    /// database.
+    pub(crate) fn ask<Answer>(
+        &self,
+        path: &SystemPath,
+        text: &str,
+        question: impl FnOnce(&ProjectDatabase, File) -> Option<Answer>,
+    ) -> Option<Answer> {
+        let mut built = self.database.lock().ok()?;
+        let interpreter = self.interpreter.lock().ok()?.clone();
+        if built
+            .as_ref()
+            .is_none_or(|built| built.with_interpreter != interpreter)
+        {
+            // Dropped before the next is built, so that there are never two.
+            *built = None;
+            *built = Some(Built {
+                database: self.build(interpreter.as_deref())?,
+                with_interpreter: interpreter,
+            });
+        }
+        let database = &mut built.as_mut()?.database;
+        self.read_what_changed_on_disk(database);
+
+        // `ty` knows a stub by its place in the binary. The copy a reader was
+        // sent to would be a second module of the same name.
+        let stub = bundled_stubs::stub_at(&self.stubs, path.as_std_path());
+        if stub.is_none() && self.open.record(path, text.to_string()) {
+            File::sync_path(&mut *database, path);
+        }
+        let database = &*database;
+
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let file = match &stub {
+                Some(stub) => vendored_path_to_file(database, stub),
+                None => system_path_to_file(database, path),
+            }
+            .ok()?;
+            question(database, file)
+        }))
+        .ok()
+        .flatten()
+    }
+}
+
+/// Whether a change at `path` can change an answer about Python: a module, what
+/// configures the project, or a directory that came or went as a whole.
+fn matters_to_python(path: &Path, change: &PathChange) -> bool {
+    if matches!(change, PathChange::Loaded) {
+        return false;
+    }
+    if is_an_environment(path)
+        || matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("pyproject.toml" | "ty.toml")
+        )
+    {
+        return true;
+    }
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) => matches!(extension, "py" | "pyi"),
+        None => matches!(change, PathChange::Added | PathChange::Removed),
+    }
+}
+
+fn is_an_environment(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(".venv" | "pyvenv.cfg")
+    )
 }
 
 impl InProcessHover for TypesFromTy {
@@ -90,10 +373,8 @@ impl InProcessHover for TypesFromTy {
         position: PointUtf16,
         cx: &mut App,
     ) -> Task<Option<Vec<Hover>>> {
-        let Some(asked) = what_was_asked(&context.worktree_roots, buffer, position, cx) else {
-            return Task::ready(None);
-        };
-        let Some(project) = self.project_for(&asked.root) else {
+        let Some((project, asked)) = self.asked(&context.worktree_roots, buffer, position, cx)
+        else {
             return Task::ready(None);
         };
         let snapshot = buffer.read(cx).snapshot();
@@ -116,7 +397,6 @@ impl InProcessHover for TypesFromTy {
 
 /// Everything an answer needs that can only be read on the foreground thread.
 pub(crate) struct Asked {
-    pub(crate) root: PathBuf,
     pub(crate) path: SystemPathBuf,
     pub(crate) text: String,
     pub(crate) offset: TextSize,
@@ -128,50 +408,40 @@ struct Said {
     about: TextRange,
 }
 
-pub(crate) fn what_was_asked(
-    worktree_roots: &[PathBuf],
-    buffer: &Entity<Buffer>,
-    position: PointUtf16,
-    cx: &App,
-) -> Option<Asked> {
-    let buffer = buffer.read(cx);
-    let path = buffer.file()?.as_local()?.abs_path(cx);
-    if !matches!(
-        path.extension().and_then(|extension| extension.to_str()),
-        Some("py" | "pyi")
-    ) {
-        return None;
-    }
-    let root = worktree_roots
-        .iter()
-        .find(|root| path.starts_with(root))
-        .cloned()
-        .or_else(|| path.parent().map(Path::to_path_buf))?;
+impl TypesFromTy {
+    /// The project that answers about that buffer, and everything about the
+    /// question that can only be read on the foreground thread.
+    pub(crate) fn asked(
+        &self,
+        worktree_roots: &[PathBuf],
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        cx: &App,
+    ) -> Option<(Arc<PythonProject>, Asked)> {
+        let buffer = buffer.read(cx);
+        let path = buffer.file()?.as_local()?.abs_path(cx);
+        if !matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("py" | "pyi")
+        ) {
+            return None;
+        }
+        let project = self.project_for(&self.root_for(worktree_roots, &path)?)?;
 
-    let snapshot = buffer.snapshot();
-    let offset = snapshot.point_utf16_to_offset(position);
-    Some(Asked {
-        root,
-        path: SystemPathBuf::from_path_buf(path).ok()?,
-        text: snapshot.text(),
-        offset: TextSize::try_from(offset).ok()?,
-    })
+        let snapshot = buffer.snapshot();
+        let offset = snapshot.point_utf16_to_offset(position);
+        let asked = Asked {
+            path: SystemPathBuf::from_path_buf(path).ok()?,
+            text: snapshot.text(),
+            offset: TextSize::try_from(offset).ok()?,
+        };
+        Some((project, asked))
+    }
 }
 
 /// Asks `ty` what the name under the cursor is, as Markdown.
-///
-/// Returns `None` rather than propagating a panic: a type-inference query that
-/// falls over is a wrong answer to one hover, and must not be the end of the
-/// editor the reader is typing into.
 fn answer(project: &PythonProject, asked: &Asked) -> Option<Said> {
-    let mut database = project.database.lock().ok()?;
-    if project.open.record(&asked.path, asked.text.clone()) {
-        File::sync_path(&mut *database, &asked.path);
-    }
-    let database = &*database;
-
-    std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let file = system_path_to_file(database, &asked.path).ok()?;
+    project.ask(&asked.path, &asked.text, |database, file| {
         let found = ty_ide::hover(database, database.program_file(file), asked.offset)?;
         // A hover whose range lands in another file cannot be turned into an
         // anchor in this buffer, and its offsets would silently point at the
@@ -182,9 +452,7 @@ fn answer(project: &PythonProject, asked: &Asked) -> Option<Said> {
         let about = found.file_range().range();
         let markdown = found.display(database, MarkupKind::Markdown).to_string();
         (!markdown.trim().is_empty()).then_some(Said { markdown, about })
-    }))
-    .ok()
-    .flatten()
+    })
 }
 
 #[cfg(test)]
@@ -203,7 +471,6 @@ mod tests {
         answer(
             &project,
             &Asked {
-                root: directory.path().to_path_buf(),
                 path: SystemPathBuf::from_path_buf(path).expect("a UTF-8 path"),
                 text: source.to_string(),
                 offset: TextSize::try_from(offset).expect("an offset that fits"),
@@ -250,7 +517,6 @@ mod tests {
         let said = answer(
             &project,
             &Asked {
-                root: directory.path().to_path_buf(),
                 path: SystemPathBuf::from_path_buf(path).expect("a UTF-8 path"),
                 text: "answer = 'one'\n".to_string(),
                 offset: TextSize::new(0),
@@ -303,7 +569,6 @@ mod tests {
         let before = resident_bytes();
         let project = PythonProject::discover(directory.path()).expect("a project");
         let asked_about = |name: &str, source: &str, offset: usize| Asked {
-            root: directory.path().to_path_buf(),
             path: SystemPathBuf::from_path_buf(directory.path().join(name)).expect("a UTF-8 path"),
             text: source.to_string(),
             offset: TextSize::try_from(offset).expect("an offset that fits"),

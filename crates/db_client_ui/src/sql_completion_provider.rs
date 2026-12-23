@@ -11,7 +11,7 @@ use project::lsp_store::CompletionDocumentation;
 use project::{Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource};
 use sqlparser::dialect::Dialect;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use theme::ActiveTheme as _;
@@ -1296,6 +1296,23 @@ fn mongo_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<Candidat
     }
 }
 
+/// The tables whose columns the context can offer, in lower case: the one that
+/// the qualifier names, or every table in scope.
+fn tables_offering_columns(context: &ParsedContext) -> Vec<String> {
+    match &context.qualifier {
+        Some(qualifier) => vec![
+            resolve_table(qualifier, &context.tables_in_scope)
+                .unwrap_or_else(|| qualifier.clone())
+                .to_lowercase(),
+        ],
+        None => context
+            .tables_in_scope
+            .iter()
+            .map(|table| table.name.to_lowercase())
+            .collect(),
+    }
+}
+
 /// Pure candidate builder: turns a schema snapshot + parsed context + dialect
 /// into the ordered list of suggestions, before any prefix filtering (the
 /// editor filters interactively).
@@ -1336,9 +1353,10 @@ fn build_candidates(
             }
         }
         // `alias.`/`table.` -> that table's columns.
-        let table =
-            resolve_table(qualifier, &context.tables_in_scope).unwrap_or_else(|| qualifier.clone());
-        if let Some(columns) = schema.columns_by_table.get(&table.to_lowercase()) {
+        for table in tables_offering_columns(context) {
+            let Some(columns) = schema.columns_by_table.get(&table) else {
+                continue;
+            };
             for (name, data_type) in columns {
                 items.push(CandidateItem {
                     text: name.clone(),
@@ -1352,8 +1370,8 @@ fn build_candidates(
 
     match context.kind {
         ContextKind::Columns => {
-            for table_ref in &context.tables_in_scope {
-                if let Some(columns) = schema.columns_by_table.get(&table_ref.name.to_lowercase()) {
+            for table in tables_offering_columns(context) {
+                if let Some(columns) = schema.columns_by_table.get(&table) {
                     for (name, data_type) in columns {
                         items.push(CandidateItem {
                             text: name.clone(),
@@ -1419,12 +1437,7 @@ fn build_candidates(
 }
 
 fn dedup_sorted(mut items: Vec<CandidateItem>) -> Vec<CandidateItem> {
-    items.sort_by(|a, b| {
-        a.kind
-            .rank()
-            .cmp(&b.kind.rank())
-            .then_with(|| a.text.to_lowercase().cmp(&b.text.to_lowercase()))
-    });
+    items.sort_by_cached_key(|item| (item.kind.rank(), item.text.to_lowercase()));
     items.dedup_by(|a, b| a.text == b.text && a.kind == b.kind);
     items
 }
@@ -1543,6 +1556,7 @@ fn read_schema_snapshot(
     id: ConnectionId,
     database: &str,
     qualifier_schema: Option<&str>,
+    context: &ParsedContext,
 ) -> SchemaSnapshot {
     let Some(conn) = store.connections().iter().find(|c| c.config.id == id) else {
         return SchemaSnapshot::default();
@@ -1581,9 +1595,21 @@ fn read_schema_snapshot(
             .insert(schema_name.to_string(), objects.into_iter().collect());
     }
 
-    for ((_db, table), columns) in &conn.expanded_tables {
+    // Only what the context asks for: a connection can hold the columns of a
+    // thousand tables, and this runs on every keystroke.
+    let wanted: HashSet<String> = tables_offering_columns(context).into_iter().collect();
+    for ((table_database, table), columns) in &conn.expanded_tables {
+        let table = table.to_lowercase();
+        if !wanted.contains(&table) {
+            continue;
+        }
+        // Several databases can have a table of this name; the one being
+        // queried knows best which columns it has.
+        if table_database != database && snapshot.columns_by_table.contains_key(&table) {
+            continue;
+        }
         snapshot.columns_by_table.insert(
-            table.to_lowercase(),
+            table,
             columns
                 .iter()
                 .map(|c| (c.name.clone(), c.data_type.clone()))
@@ -1677,12 +1703,19 @@ impl CompletionProvider for SqlCompletionProvider {
             None
         };
 
-        let mut snapshot =
-            read_schema_snapshot(store.read(cx), connection_id, &database, qualifier_schema);
-        if snapshot.tables.is_empty()
-            && snapshot.databases.is_empty()
-            && snapshot.columns_by_table.is_empty()
-        {
+        let mut snapshot = read_schema_snapshot(
+            store.read(cx),
+            connection_id,
+            &database,
+            qualifier_schema,
+            &context,
+        );
+        let has_columns = store
+            .read(cx)
+            .connections()
+            .iter()
+            .any(|conn| conn.config.id == connection_id && !conn.expanded_tables.is_empty());
+        if snapshot.tables.is_empty() && snapshot.databases.is_empty() && !has_columns {
             store
                 .update(cx, |store, cx| {
                     store.prefetch_full_schema(connection_id, cx)
@@ -2056,6 +2089,51 @@ mod tests {
         assert!(keywords_for(DatabaseDriver::Trino).contains(&"SELECT"));
         assert!(keywords_for(DatabaseDriver::Snowflake).contains(&"QUALIFY"));
         assert!(functions_for(DatabaseDriver::BigQuery).contains(&"SAFE_CAST"));
+    }
+
+    #[gpui::test]
+    fn only_the_columns_of_the_tables_in_scope_are_read(cx: &mut gpui::TestAppContext) {
+        let store = gpui::AppContext::new(cx, DatabaseStore::new);
+        let config = db_client::ConnectionConfig::default();
+        let id = config.id;
+        store.update(cx, |store, _| {
+            let mut conn = crate::store::ActiveConnection::new(config);
+            let mut add = |database: &str, table: &str, column: &str| {
+                let column = db_client::schema::ColumnInfo {
+                    name: column.to_string(),
+                    data_type: "int".to_string(),
+                    is_nullable: false,
+                    column_key: None,
+                    default_value: None,
+                    extra: String::new(),
+                };
+                conn.expanded_tables.insert(
+                    (database.to_string(), table.to_string()),
+                    vec![column].into(),
+                );
+            };
+            add("shop", "Users", "current");
+            for index in 0..20 {
+                add(&format!("archive_{index}"), "users", "archived");
+                add("shop", &format!("other_{index}"), "id");
+            }
+            store.connections.push(conn);
+        });
+
+        let read = |text: &str| {
+            let context = ctx(text);
+            store.read_with(cx, |store, _| {
+                read_schema_snapshot(store, id, "shop", None, &context).columns_by_table
+            })
+        };
+        let expected = HashMap::from([(
+            "users".to_string(),
+            vec![("current".to_string(), "int".to_string())],
+        )]);
+        assert_eq!(read("SELECT  FROM users u WHERE "), expected);
+        assert_eq!(read("SELECT * FROM users u WHERE u."), expected);
+        assert_eq!(read("SELECT * FROM users u WHERE users."), expected);
+        assert!(read("SELECT * FROM nowhere WHERE ").is_empty());
     }
 
     fn sample_schema() -> SchemaSnapshot {

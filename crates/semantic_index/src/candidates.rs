@@ -72,16 +72,17 @@ enum Nearness {
 /// The declarations a name may mean where the name alone cannot say which,
 /// nearest first and at most [`MOST_CANDIDATES`].
 ///
-/// Never exactly one: a list of one reads as an answer, and what a name means
-/// for certain is [`crate::resolution`]'s to say. Nothing at all where there are
-/// more than a reader would go through and none is nearer than the rest.
+/// Never exactly one, but for Python where [`is_told_by_the_file`] says so: a
+/// list of one reads as an answer, and what a name means for certain is
+/// [`crate::resolution`]'s to say. Nothing at all where there are more than a
+/// reader would go through and none is nearer than the rest.
 pub fn candidates(
     store: &Symbols,
     language: &str,
     name: &str,
     asked: AskedFrom,
 ) -> Result<Vec<Definition>> {
-    let found = store.every_declaration(language, name, MOST_WORTH_RANKING + 1)?;
+    let mut found = store.every_declaration(language, name, MOST_WORTH_RANKING + 1)?;
     if found.len() > MOST_WORTH_RANKING {
         return Ok(Vec::new());
     }
@@ -91,7 +92,32 @@ pub fn candidates(
     if is_bound_here {
         return Ok(Vec::new());
     }
+    if language == "python" {
+        found.retain(|one| can_be_written_in_python(one, asked.through_a_value));
+        if let [only] = found.as_slice()
+            && is_told_by_the_file(only, asked)
+            && !(only.path == asked.path && only.line == asked.row + 1)
+        {
+            return Ok(found);
+        }
+    }
     nearest_first(store, language, asked, found)
+}
+
+/// What a class declares is reached through the class or a value of it only.
+fn can_be_written_in_python(one: &Definition, through_a_value: bool) -> bool {
+    through_a_value || one.owner.is_none()
+}
+
+/// Whether the one declaration the project has for a name of Python is more
+/// than a guess.
+///
+/// Such a name is asked about where its types say nothing, and most of what is
+/// written so belongs to a library. The project's own is meant where the file
+/// declares it or at least uses the file that does.
+pub fn is_told_by_the_file(one: &Definition, asked: AskedFrom) -> bool {
+    can_be_written_in_python(one, asked.through_a_value)
+        && (one.path == asked.path || asked.brought_in.iter().any(|part| part.holds(&one.path)))
 }
 
 /// The same for the word at byte `start` of a text that is parsed, which has
@@ -230,6 +256,7 @@ pub fn brought_in_by(language: &str, head: &str) -> Vec<BroughtIn> {
     match language {
         "c" | "cpp" => lines.filter_map(what_an_include_names).collect(),
         "java" => lines.flat_map(what_a_java_import_names).collect(),
+        "python" => lines.flat_map(what_a_python_import_names).collect(),
         _ => Vec::new(),
     }
 }
@@ -286,6 +313,49 @@ fn what_a_java_import_names(line: &str) -> Vec<BroughtIn> {
             .chain(around)
             .collect(),
     }
+}
+
+/// The dots of a relative import are left out: how far up it starts is not told
+/// by the line alone, and the rest of the path is matched by its end anyway.
+fn what_a_python_import_names(line: &str) -> Vec<BroughtIn> {
+    let as_a_path = |dotted: &str| dotted.trim().trim_start_matches('.').replace('.', "/");
+    // Without its `as shelves`, the brackets around several, or a comment.
+    let named = |written: &str| {
+        written
+            .trim_matches(|letter: char| letter.is_whitespace() || "()\\".contains(letter))
+            .split_whitespace()
+            .next()
+            .filter(|name| !matches!(*name, "*" | "#"))
+            .map(as_a_path)
+    };
+    let mut paths = Vec::new();
+    if let Some((module, names)) = line
+        .strip_prefix("from ")
+        .and_then(|rest| rest.split_once(" import "))
+    {
+        let module = as_a_path(module);
+        // `from shop import shelves` may name a module as well as a class.
+        paths.extend(
+            names
+                .split(',')
+                .filter_map(named)
+                .map(|name| match module.is_empty() {
+                    true => name,
+                    false => format!("{module}/{name}"),
+                }),
+        );
+        paths.push(module);
+    } else if let Some(names) = line.strip_prefix("import ") {
+        paths.extend(names.split(',').filter_map(named));
+    }
+    paths
+        .into_iter()
+        .filter(|path| !path.is_empty())
+        .flat_map(|path| {
+            let package = format!("{path}/__init__");
+            [BroughtIn::File(path), BroughtIn::File(package)]
+        })
+        .collect()
 }
 
 pub(crate) fn directory_of(path: &str) -> &str {
@@ -513,6 +583,56 @@ mod tests {
                 ("two.cpp".to_string(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn a_python_import_names_the_modules_it_may_bring_in() {
+        let imports = brought_in_by(
+            "python",
+            "import os, shop.stock as stock\nfrom .shelves import (Shelf, Label as Tag)\n\
+             from . import dust  # swept later\nfrom shop.tills import *\nfromage = 1\n",
+        );
+        for (path, is_brought_in) in [
+            ("src/shop/stock.py", true),
+            ("src/shop/stock/__init__.py", true),
+            ("src/shop/shelves.py", true),
+            ("src/shop/dust.py", true),
+            ("src/shop/tills.py", true),
+            ("src/shop/bookshelves.py", false),
+            ("src/shop/other.py", false),
+        ] {
+            assert_eq!(
+                imports.iter().any(|part| part.holds(path)),
+                is_brought_in,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_python_declaration_is_offered_only_where_the_file_knows_of_it() {
+        let store = Symbols::open_in_memory().expect("a store");
+        let of_a_class = Definition {
+            owner: Some("Shelf".to_string()),
+            ..declared("shop/shelves.py", 2, "python")
+        };
+        store
+            .record("shop/shelves.py", &[of_a_class])
+            .expect("recording a file");
+        let brought_in = brought_in_by("python", "from shop.shelves import Shelf\n");
+        let asked = |brought_in: &[BroughtIn], through_a_value| {
+            let asked = AskedFrom {
+                through_a_value,
+                ..asked_from("main.py", brought_in)
+            };
+            offered(&store, "python", asked)
+        };
+        assert_eq!(
+            asked(&brought_in, true),
+            vec![("shop/shelves.py".to_string(), 2)]
+        );
+        assert_eq!(asked(&[], true), vec![], "a guess");
+        assert_eq!(asked(&brought_in, false), vec![], "no name by itself");
     }
 
     #[test]

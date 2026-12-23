@@ -26,16 +26,19 @@ const WHOLE_STATEMENT_LABEL: &str = "Whole statement";
 #[derive(Clone, Debug, RegisterSetting)]
 pub struct DatabaseConsoleSettings {
     pub subquery_choice: SubqueryChoice,
+    pub confirm_whole_table_changes: bool,
 }
 
 impl Settings for DatabaseConsoleSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
+        let configured = content.database_console.as_ref();
         Self {
-            subquery_choice: content
-                .database_console
-                .as_ref()
+            subquery_choice: configured
                 .and_then(|configured| configured.subquery_choice)
                 .unwrap_or_default(),
+            confirm_whole_table_changes: configured
+                .and_then(|configured| configured.confirm_whole_table_changes)
+                .unwrap_or(true),
         }
     }
 }

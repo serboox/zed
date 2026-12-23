@@ -383,14 +383,10 @@ struct ProjectScan {
 /// The Rust language the rest of the crate already knows how to read, found
 /// the same way [`crate::symbols::build`] and [`crate::structural::search`]
 /// do.
-fn language_named(name: &str) -> Result<Readable> {
-    let (readable, _) = languages::readable();
-    readable
-        .into_iter()
-        .find(|language| language.name == name)
-        .with_context(|| {
-            format!("{name} is not one of the languages the editor ships an outline query for")
-        })
+fn language_named(name: &str) -> Result<&'static Readable> {
+    languages::readable_named(name).with_context(|| {
+        format!("{name} is not one of the languages the editor ships an outline query for")
+    })
 }
 
 /// The index of a capture by name, or `None` where the query has no such
@@ -532,7 +528,7 @@ pub struct FoundInText {
 /// One language, read and compiled once: the grammar, its outline query and
 /// its references query.
 struct Ready {
-    readable: Readable,
+    readable: &'static Readable,
     references: tree_sitter::Query,
 }
 
@@ -614,10 +610,37 @@ pub fn resolution_in_file(file_name: &str, contents: &[u8]) -> Result<Option<Fil
     parser
         .set_language(&prepared.readable.grammar)
         .with_context(|| format!("loading the {language} grammar"))?;
-    let Some(tree) = languages::parsed(&mut parser, language, contents) else {
+    Ok(languages::parsed(&mut parser, language, contents)
+        .map(|tree| resolution_in_tree(language, contents, &prepared, &tree)))
+}
+
+/// The same for a file already parsed as `read_as`. A file that is of another
+/// language by its name is parsed again as that one.
+pub(crate) fn resolution_in_parsed(
+    file_name: &str,
+    read_as: &str,
+    contents: &[u8],
+    tree: &tree_sitter::Tree,
+) -> Result<Option<FileResolution>> {
+    let Some(language) = languages::claiming(file_name) else {
         return Ok(None);
     };
-    let occurrences = references_in_tree(language, contents, &prepared, &tree);
+    if language != read_as {
+        return resolution_in_file(file_name, contents);
+    }
+    let prepared = ready_for(language, Queries::Written)?;
+    Ok(Some(resolution_in_tree(
+        language, contents, &prepared, tree,
+    )))
+}
+
+fn resolution_in_tree(
+    language: &str,
+    contents: &[u8],
+    prepared: &Ready,
+    tree: &tree_sitter::Tree,
+) -> FileResolution {
+    let occurrences = references_in_tree(language, contents, prepared, tree);
 
     let mut locals = Vec::new();
     let mut members = Vec::new();
@@ -639,7 +662,7 @@ pub fn resolution_in_file(file_name: &str, contents: &[u8]) -> Result<Option<Fil
             import.binds = brought_in.get(&import.name) == Some(&import.means);
         }
     }
-    Ok(Some(FileResolution {
+    FileResolution {
         occurrences,
         locals,
         members,
@@ -647,7 +670,7 @@ pub fn resolution_in_file(file_name: &str, contents: &[u8]) -> Result<Option<Fil
         gated,
         bases: crate::written_types::bases_in(language, tree.root_node(), contents),
         said: crate::said::said_in(language, tree.root_node(), contents),
-    }))
+    }
 }
 
 /// Walks a file for the two things a references query cannot say: which names
@@ -981,7 +1004,7 @@ pub fn references_in_text_with(
     queries: Queries,
 ) -> Result<Option<Vec<FoundInText>>> {
     let prepared = ready_for(language, queries)?;
-    let readable = &prepared.readable;
+    let readable = prepared.readable;
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&readable.grammar)
@@ -2964,7 +2987,7 @@ pub async fn measure(
         })?;
 
     let definitions_started = Instant::now();
-    let defined = defined_symbols_pass(root, language, &rust);
+    let defined = defined_symbols_pass(root, language, rust);
     let definitions_pass = definitions_started.elapsed();
     anyhow::ensure!(
         !defined.at.is_empty(),
@@ -2973,7 +2996,7 @@ pub async fn measure(
     );
 
     let references_started = Instant::now();
-    let scan = scan_references(root, language, &rust, &references_query, defined);
+    let scan = scan_references(root, language, rust, &references_query, defined);
     let references_pass = references_started.elapsed();
 
     // Built before the language server starts, and for a reason measured
@@ -2993,22 +3016,22 @@ pub async fn measure(
             )
         })
         .collect();
-    let module_tree =
-        match crate::modules::read_with(root, &rust, declared_for_the_tree.into_iter()) {
-            Ok(tree) => tree,
-            Err(error) => {
-                // A tree that cannot be read is not a reason to abandon the
-                // run: without one every shared name is declined, which is
-                // where this measurement started. But it must not be silent,
-                // because the numbers would then look like a decision rather
-                // than a failure.
-                log::warn!(
-                    "the module tree could not be read, so every shared name will be \
+    let module_tree = match crate::modules::read_with(root, rust, declared_for_the_tree.into_iter())
+    {
+        Ok(tree) => tree,
+        Err(error) => {
+            // A tree that cannot be read is not a reason to abandon the
+            // run: without one every shared name is declined, which is
+            // where this measurement started. But it must not be silent,
+            // because the numbers would then look like a decision rather
+            // than a failure.
+            log::warn!(
+                "the module tree could not be read, so every shared name will be \
                      declined: {error:#}"
-                );
-                crate::modules::ModuleTree::default()
-            }
-        };
+            );
+            crate::modules::ModuleTree::default()
+        }
+    };
 
     // Read once, before anything is sampled: in one mode the recording *is* the
     // sample, and in the other it is what the run is about to fill.

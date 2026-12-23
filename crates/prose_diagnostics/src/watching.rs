@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use collections::{HashMap, HashSet};
-use gpui::{App, AppContext as _, Entity, Task, actions};
+use collections::HashSet;
+use gpui::{App, Entity, WeakEntity, actions};
 use language::{Buffer, DiagnosticSourceKind};
 use project::Project;
-use project::buffer_store::BufferStoreEvent;
 use settings::Settings as _;
+use workspace::open_file_checks::{ChecksInFlight, check_in_turn, watch_open_files};
 
 use crate::{ProseDiagnosticsSettings, prose_of, what_harper_said};
 
@@ -34,6 +34,10 @@ const PROSE_SERVER_ID: language::LanguageServerId = language::LanguageServerId(u
 /// own -- and no longer.
 const SETTLE: Duration = Duration::from_millis(100);
 
+/// The longest text read for prose, in bytes. Grammar rules cost far more for
+/// each byte than a parser does, and nobody writes this much in one file.
+const LONGEST_PROSE: usize = 256 * 1024;
+
 /// The source of a project's prose advice: what it last said, and what it is
 /// working on now.
 #[derive(Default)]
@@ -43,46 +47,22 @@ struct Checking {
     /// something else, so a cleared file needs an empty report rather than
     /// silence.
     advised_on: HashSet<PathBuf>,
-    /// The reading in flight for each file. Replaced, and so cancelled, when
-    /// another starts on the same file: the old answer is about text the reader
-    /// has since changed.
-    running: HashMap<PathBuf, Task<()>>,
+    running: ChecksInFlight,
 }
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
-        let project = workspace.project().clone();
+        let project = workspace.project().downgrade();
         let checking = Rc::new(RefCell::new(Checking::default()));
-
-        // Every buffer already open, and every one opened later. Collected
-        // first: reading the store borrows the context that watching one needs
-        // mutably.
-        let already_open: Vec<Entity<Buffer>> =
-            project.read(cx).buffer_store().read(cx).buffers().collect();
-        for buffer in already_open {
-            watch_one(&project, &buffer, &checking, cx);
-        }
-        let buffer_store = project.read(cx).buffer_store().clone();
-        cx.subscribe(&buffer_store, {
+        watch_open_files(workspace, cx, {
             let project = project.clone();
             let checking = checking.clone();
-            move |_: &mut workspace::Workspace, _, event, cx| {
-                if let BufferStoreEvent::BufferAdded(buffer) = event {
-                    watch_one(&project, buffer, &checking, cx);
-                }
-            }
-        })
-        .detach();
+            move |buffer, cx| watch_one(&project, buffer, &checking, cx)
+        });
 
-        workspace.register_action({
-            let project = project.clone();
-            let checking = checking.clone();
-            move |_, _: &Check, _, cx| {
-                let open: Vec<Entity<Buffer>> =
-                    project.read(cx).buffer_store().read(cx).buffers().collect();
-                for buffer in open {
-                    read_the_prose(&project, &buffer, &checking, cx);
-                }
+        workspace.register_action(move |workspace, _: &Check, _, cx| {
+            for buffer in workspace.open_files(cx) {
+                read_the_prose(&project, &buffer, &checking, cx);
             }
         });
     })
@@ -94,11 +74,12 @@ pub fn init(cx: &mut App) {
 /// opened happens after the store reports it added. A check made only at
 /// subscription time would miss the first file of a session entirely.
 fn watch_one(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
     checking: &Rc<RefCell<Checking>>,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
+    checking.borrow().running.stop_when_closed(buffer, cx);
     cx.subscribe(buffer, {
         let project = project.clone();
         let checking = checking.clone();
@@ -117,7 +98,7 @@ fn watch_one(
 }
 
 fn read_the_prose(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
     checking: &Rc<RefCell<Checking>>,
     cx: &mut gpui::Context<workspace::Workspace>,
@@ -151,17 +132,21 @@ fn read_the_prose(
     else {
         return;
     };
-    let text = read.text();
+    let is_too_long = read.len() > LONGEST_PROSE;
+    let text = read.snapshot();
+    let file = buffer.entity_id();
 
-    let project = project.downgrade();
+    let project = project.clone();
     let held = checking.clone();
     let task = cx.spawn({
-        let path = path.clone();
-        async move |_, cx| {
+        async move |workspace, cx| {
             cx.background_executor().timer(SETTLE).await;
-            let said = cx
-                .background_spawn(async move { what_harper_said(&text, &prose) })
-                .await;
+            let said = if is_too_long {
+                Vec::new()
+            } else {
+                let check = async move { what_harper_said(&text.text(), &prose) };
+                check_in_turn(&workspace, file, check, cx).await
+            };
 
             // Nothing to say about a file nothing was said about before is
             // nothing to tell the editor. Nothing to say about a file that had
@@ -219,5 +204,5 @@ fn read_the_prose(
             }
         }
     });
-    checking.borrow_mut().running.insert(path, task);
+    checking.borrow().running.replace(file, task);
 }

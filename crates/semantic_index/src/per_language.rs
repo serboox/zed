@@ -910,6 +910,25 @@ pub fn bindings_are_listed(language: &str) -> bool {
     )
 }
 
+/// Whether a declaration of this kind is written just as the binding of a local
+/// is, in a language whose locals are not told apart from what a file declares.
+pub(crate) fn is_declared_as_a_local_is(language: &str, kind: &str) -> bool {
+    language == "python" && kind == "assignment"
+}
+
+/// Which scope of a Python file a declaration of the outline is written in, by
+/// the node that holds the statements of that scope.
+pub(crate) fn python_scope_of(defined: tree_sitter::Node) -> usize {
+    let mut current = defined;
+    while let Some(parent) = current.parent() {
+        if matches!(parent.kind(), "module" | "block") {
+            return parent.id();
+        }
+        current = parent;
+    }
+    current.id()
+}
+
 /// Whether `node` declares names whose meaning is the scope they are read in
 /// -- a local, a parameter, a generic parameter, an import's alias. Such a
 /// name cannot be answered about by text alone, so the index declines to.
@@ -1693,7 +1712,7 @@ pub fn declares_a_type(language: &str, kind: &str) -> bool {
         // `type ( A struct{}; B struct{} )` yields two definitions and
         // not one. The kind recorded is the captured node's.
         "go" => &["type_spec", "type_alias"],
-        "python" => &["class_definition"],
+        "python" => &["class_definition", "type_alias_statement"],
         "typescript" | "tsx" | "javascript" => &[
             "class_declaration",
             "abstract_class_declaration",

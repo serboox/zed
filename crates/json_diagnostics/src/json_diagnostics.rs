@@ -40,10 +40,9 @@ static JSON: Reads = Reads {
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
-        let project = workspace.project().clone();
         let watching = schema_documents::watch(&JSON, workspace, cx);
-        workspace.register_action(move |_, _: &Validate, _, cx| {
-            schema_documents::recheck_everything(&JSON, &watching, &project, cx);
+        workspace.register_action(move |workspace, _: &Validate, _, cx| {
+            schema_documents::recheck_everything(&JSON, &watching, workspace, cx);
         });
     })
     .detach();

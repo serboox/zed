@@ -6,12 +6,15 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use collections::HashMap;
-use gpui::{App, AppContext as _, AsyncApp, Entity, EntityId, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Entity, Task, WeakEntity};
 use jsonschema::Validator;
-use language::{Buffer, DiagnosticSourceKind, LanguageRegistry};
-use project::buffer_store::BufferStoreEvent;
+use language::{Buffer, BufferSnapshot, DiagnosticSourceKind, LanguageRegistry};
 use project::{LspStore, Project};
 use settings::SettingsLocation;
+use workspace::Workspace;
+use workspace::open_file_checks::{
+    ChecksInFlight, LARGEST_FILE_CHECKED, check_in_turn, watch_open_files,
+};
 
 use crate::{Association, schema_covering, validator_for};
 
@@ -78,10 +81,7 @@ pub struct Watching {
     /// The schema covering each file, by absolute path, worked out once. A
     /// `None` is a file no schema covers, which is most of them.
     covering: HashMap<PathBuf, Option<String>>,
-    /// The check in flight for each buffer. Dropped, and so cancelled, when
-    /// the next edit to that buffer starts another. One per buffer rather
-    /// than one in total: two open files must not cancel each other.
-    checking: HashMap<EntityId, Task<()>>,
+    checking: ChecksInFlight,
 }
 
 /// Watches every buffer of these languages in one workspace, and checks each
@@ -97,29 +97,12 @@ pub fn watch(
     workspace: &mut workspace::Workspace,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) -> Rc<RefCell<Watching>> {
-    let project = workspace.project().clone();
+    let project = workspace.project().downgrade();
     let watching = Rc::new(RefCell::new(Watching::default()));
-
-    // Every buffer already open, and every one opened later. Collected
-    // first: reading the store borrows the context that watching one needs
-    // mutably.
-    let already_open: Vec<Entity<Buffer>> =
-        project.read(cx).buffer_store().read(cx).buffers().collect();
-    for buffer in already_open {
-        watch_one(reads, &project, &buffer, &watching, cx);
-    }
-    let buffer_store = project.read(cx).buffer_store().clone();
-    cx.subscribe(&buffer_store, {
-        let project = project.clone();
+    watch_open_files(workspace, cx, {
         let watching = watching.clone();
-        move |_: &mut workspace::Workspace, _, event, cx| {
-            if let BufferStoreEvent::BufferAdded(buffer) = event {
-                watch_one(reads, &project, buffer, &watching, cx);
-            }
-        }
-    })
-    .detach();
-
+        move |buffer, cx| watch_one(reads, &project, buffer, &watching, cx)
+    });
     watching
 }
 
@@ -130,7 +113,7 @@ pub fn watch(
 pub fn recheck_everything(
     reads: &'static Reads,
     watching: &Rc<RefCell<Watching>>,
-    project: &Entity<Project>,
+    workspace: &Workspace,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
     {
@@ -138,17 +121,17 @@ pub fn recheck_everything(
         watching.schemas.clear();
         watching.covering.clear();
     }
-    let open: Vec<Entity<Buffer>> = project.read(cx).buffer_store().read(cx).buffers().collect();
-    for buffer in open {
+    let project = workspace.project().downgrade();
+    for buffer in workspace.open_files(cx) {
         if is_covered(reads, &buffer, cx) {
-            check_soon(reads, project, &buffer, watching, cx);
+            check_soon(reads, &project, &buffer, watching, cx);
         }
     }
 }
 
 fn watch_one(
     reads: &'static Reads,
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
     watching: &Rc<RefCell<Watching>>,
     cx: &mut gpui::Context<workspace::Workspace>,
@@ -175,14 +158,7 @@ fn watch_one(
         }
     })
     .detach();
-    cx.observe_release(buffer, {
-        let watching = watching.clone();
-        let id = buffer.entity_id();
-        move |_: &mut workspace::Workspace, _: &mut Buffer, _| {
-            watching.borrow_mut().checking.remove(&id);
-        }
-    })
-    .detach();
+    watching.borrow().checking.stop_when_closed(buffer, cx);
 
     // A buffer that is already open has not been edited, and would otherwise
     // wait for its first keystroke to say anything about a file that is
@@ -205,32 +181,32 @@ fn is_covered(reads: &Reads, buffer: &Entity<Buffer>, cx: &App) -> bool {
 
 fn check_soon(
     reads: &'static Reads,
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
     watching: &Rc<RefCell<Watching>>,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
     let id = buffer.entity_id();
-    let project = project.downgrade();
+    let project = project.clone();
     let buffer = buffer.downgrade();
     let held = watching.clone();
-    let task = cx.spawn(async move |_, cx| {
+    let task = cx.spawn(async move |workspace, cx| {
         cx.background_executor().timer(SETTLE).await;
-        if let Err(error) = check(reads, &project, &buffer, &held, cx).await {
+        if let Err(error) = check(reads, &workspace, &project, &buffer, &held, cx).await {
             // Nothing here is the reader's problem: a schema that will not
             // build, a buffer closed mid-check. None of it is a reason to
             // interrupt them, and none of it clears what they were shown.
             log::debug!("checking a buffer against its schema: {error:#}");
         }
     });
-    watching.borrow_mut().checking.insert(id, task);
+    watching.borrow().checking.replace(id, task);
 }
 
 /// What has to be known before anything can be checked, gathered in one pass
 /// over the application so the rest of the work can leave it alone.
 struct About {
     path: PathBuf,
-    text: String,
+    text: BufferSnapshot,
     /// The schema covering this file, already resolved to a URI, or nothing
     /// where none covers it -- which is most files, and every TOML one.
     covered_by: Option<String>,
@@ -253,7 +229,7 @@ fn about(
             local.abs_path(cx),
             file.worktree_id(cx),
             file.path().clone(),
-            read.text(),
+            read.snapshot(),
         )
     };
     if served_by_a_language_server(project, buffer, cx) {
@@ -335,6 +311,7 @@ fn covering(
 
 async fn check(
     reads: &'static Reads,
+    workspace: &WeakEntity<Workspace>,
     project: &WeakEntity<Project>,
     buffer: &WeakEntity<Buffer>,
     watching: &Rc<RefCell<Watching>>,
@@ -353,20 +330,23 @@ async fn check(
         return Ok(());
     };
 
+    if about.text.len() > LARGEST_FILE_CHECKED {
+        return show(reads, project, about.path, Vec::new(), cx);
+    }
+
     let mut diagnostics = Vec::new();
     if let Some(faults) = reads.faults {
         let text = about.text.clone();
-        diagnostics.extend(cx.background_spawn(async move { faults(&text) }).await);
+        let check = async move { faults(&text.text()) };
+        diagnostics.extend(check_in_turn(workspace, buffer.entity_id(), check, cx).await);
     }
     if let Some(uri) = about.covered_by {
         match validator(reads, &uri, project, watching, cx).await {
             Some(validator) => {
                 let text = about.text;
                 let say = reads.diagnostics;
-                diagnostics.extend(
-                    cx.background_spawn(async move { say(&text, &validator) })
-                        .await,
-                );
+                let check = async move { say(&text.text(), &validator) };
+                diagnostics.extend(check_in_turn(workspace, buffer.entity_id(), check, cx).await);
             }
             // A schema that would not resolve or would not build means
             // silence for a language that has nothing else to say, so that

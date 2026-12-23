@@ -1170,6 +1170,25 @@ impl DisplayMap {
         }
     }
 
+    /// Replaces some of the ranges highlighted under `key` and leaves the others,
+    /// and their anchors, alone. The caller keeps the ranges in order.
+    pub fn splice_highlighted_text(
+        &mut self,
+        key: HighlightKey,
+        replaced: Range<usize>,
+        ranges: Vec<Range<Anchor>>,
+        style: HighlightStyle,
+    ) {
+        let highlights = Arc::make_mut(&mut self.text_highlights)
+            .entry(key)
+            .or_insert_with(|| Arc::new((style, Vec::new())));
+        let (previous_style, previous_ranges) = Arc::make_mut(highlights);
+        *previous_style = style;
+        let end = replaced.end.min(previous_ranges.len());
+        let start = replaced.start.min(end);
+        previous_ranges.splice(start..end, ranges);
+    }
+
     #[instrument(skip_all)]
     pub(crate) fn highlight_inlays(
         &mut self,

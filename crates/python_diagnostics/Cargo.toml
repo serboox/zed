@@ -23,7 +23,6 @@ project.workspace = true
 python_types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-smol.workspace = true
 which.workspace = true
 workspace.workspace = true
 
@@ -39,6 +38,7 @@ project = { workspace = true, features = ["test-support"] }
 release_channel.workspace = true
 semver.workspace = true
 settings = { workspace = true, features = ["test-support"] }
+smol.workspace = true
 tempfile.workspace = true
 theme = { workspace = true, features = ["test-support"] }
 theme_settings.workspace = true

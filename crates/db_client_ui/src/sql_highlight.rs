@@ -1,8 +1,16 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use collections::HashMap;
 use db_client::DatabaseDriver;
+use editor::{Editor, EditorEvent, HighlightKey};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, HighlightStyle, Task, WeakEntity};
+use multi_buffer::{Anchor, MultiBufferOffset, MultiBufferSnapshot, ToOffset as _};
+use theme::ActiveTheme as _;
 
 use crate::console_statements::statement_spans;
 use crate::sql_ast::dialect_for_driver;
@@ -24,6 +32,238 @@ pub(crate) enum SqlTokenKind {
 pub(crate) struct SqlHighlightToken {
     pub range: Range<usize>,
     pub kind: SqlTokenKind,
+}
+
+const SQL_TOKEN_KINDS: [SqlTokenKind; 9] = [
+    SqlTokenKind::Keyword,
+    SqlTokenKind::DataType,
+    SqlTokenKind::Function,
+    SqlTokenKind::String,
+    SqlTokenKind::Number,
+    SqlTokenKind::Comment,
+    SqlTokenKind::Operator,
+    SqlTokenKind::Identifier,
+    SqlTokenKind::Variable,
+];
+
+impl SqlTokenKind {
+    fn highlight_key(self) -> HighlightKey {
+        match self {
+            Self::Keyword => HighlightKey::DbSqlKeyword,
+            Self::DataType => HighlightKey::DbSqlDataType,
+            Self::Function => HighlightKey::DbSqlFunction,
+            Self::String => HighlightKey::DbSqlString,
+            Self::Number => HighlightKey::DbSqlNumber,
+            Self::Comment => HighlightKey::DbSqlComment,
+            Self::Operator => HighlightKey::DbSqlOperator,
+            Self::Identifier => HighlightKey::DbSqlIdentifier,
+            Self::Variable => HighlightKey::DbSqlVariable,
+        }
+    }
+
+    fn style(self, syntax: &theme::SyntaxTheme, default_text: gpui::Hsla) -> HighlightStyle {
+        let capture = match self {
+            Self::Keyword => Some("keyword"),
+            Self::DataType => Some("type"),
+            Self::Function => Some("function"),
+            Self::String => Some("string"),
+            Self::Number => Some("number"),
+            Self::Comment => Some("comment"),
+            Self::Operator => Some("operator"),
+            Self::Variable => Some("variable"),
+            Self::Identifier => None,
+        };
+        let mut style = capture
+            .and_then(|name| syntax.style_for_name(name))
+            .unwrap_or_default();
+        // Force an explicit color on every token so tree-sitter's string-bleed on
+        // malformed input is masked on every glyph, not just recognized captures.
+        if style.color.is_none() {
+            style.color = Some(default_text);
+        }
+        style
+    }
+}
+
+pub(crate) const SQL_HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Above this buffer size the resilient tokenizer is skipped. The editor
+/// intersects every highlighted range on each render frame, and thousands of
+/// them (e.g. a pasted multi-row INSERT) stall typing and scrolling; tree-sitter
+/// still provides baseline coloring past this point.
+pub(crate) const SQL_HIGHLIGHT_MAX_BYTES: usize = 128 * 1024;
+
+type AppliedRanges = Arc<(HighlightStyle, Vec<Range<Anchor>>)>;
+
+/// Colors `editor` from our resilient tokenizer on open and, debounced, after
+/// edits. This is the only in-process way to keep coloring correct after a
+/// malformed region (e.g. a pasted PHP-interpolated string), which otherwise
+/// makes tree-sitter paint the rest of the buffer as one string.
+pub(crate) fn install_sql_highlighting(
+    editor: Entity<Editor>,
+    driver: DatabaseDriver,
+    cx: &mut App,
+) {
+    let recoloring: Rc<RefCell<Option<Task<()>>>> = Rc::default();
+    let start = move |editor: WeakEntity<Editor>, wait: Option<Duration>, cx: &mut App| {
+        let task = cx.spawn(async move |cx| {
+            if let Some(wait) = wait {
+                cx.background_executor().timer(wait).await;
+            }
+            recolor(&editor, driver, cx).await;
+        });
+        *recoloring.borrow_mut() = Some(task);
+    };
+    start(editor.downgrade(), None, cx);
+    cx.subscribe(&editor, move |editor, event, cx| {
+        if matches!(event, EditorEvent::BufferEdited) {
+            start(editor.downgrade(), Some(SQL_HIGHLIGHT_DEBOUNCE), cx);
+        }
+    })
+    .detach();
+}
+
+async fn recolor(editor: &WeakEntity<Editor>, driver: DatabaseDriver, cx: &mut AsyncApp) {
+    let read = editor.update(cx, |editor, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        if snapshot.len().0 > SQL_HIGHLIGHT_MAX_BYTES {
+            for kind in SQL_TOKEN_KINDS {
+                editor.clear_highlights(kind.highlight_key(), cx);
+            }
+            return None;
+        }
+        Some((snapshot, applied_ranges(editor, cx)))
+    });
+    let Ok(Some((snapshot, applied))) = read else {
+        return;
+    };
+    let edit_count = snapshot.edit_count();
+    let changes = cx
+        .background_spawn(async move { changed_ranges(&snapshot, driver, applied) })
+        .await;
+    editor
+        .update(cx, |editor, cx| {
+            if editor.buffer().read(cx).snapshot(cx).edit_count() == edit_count {
+                apply_changes(editor, changes, cx);
+            }
+        })
+        .ok();
+}
+
+fn applied_ranges(editor: &Editor, cx: &App) -> HashMap<HighlightKey, AppliedRanges> {
+    editor
+        .display_map
+        .read(cx)
+        .all_text_highlights()
+        .filter(|(key, _)| {
+            SQL_TOKEN_KINDS
+                .iter()
+                .any(|kind| kind.highlight_key() == **key)
+        })
+        .map(|(key, ranges)| (*key, ranges.clone()))
+        .collect()
+}
+
+/// What an edit changed among the tokens of one kind.
+struct ChangedRanges {
+    kind: SqlTokenKind,
+    /// The ranges the change was worked out against.
+    applied: Option<AppliedRanges>,
+    replaced: Range<usize>,
+    ranges: Vec<Range<Anchor>>,
+}
+
+fn changed_ranges(
+    snapshot: &MultiBufferSnapshot,
+    driver: DatabaseDriver,
+    mut applied: HashMap<HighlightKey, AppliedRanges>,
+) -> Vec<ChangedRanges> {
+    let mut tokens_by_kind: HashMap<SqlTokenKind, Vec<Range<usize>>> = HashMap::default();
+    for token in highlight_tokens(&snapshot.text(), driver) {
+        tokens_by_kind
+            .entry(token.kind)
+            .or_default()
+            .push(token.range);
+    }
+    let mut changes = Vec::new();
+    for kind in SQL_TOKEN_KINDS {
+        let tokens = tokens_by_kind.remove(&kind).unwrap_or_default();
+        let applied = applied.remove(&kind.highlight_key());
+        let before: Vec<Range<usize>> = applied
+            .iter()
+            .flat_map(|applied| applied.1.iter())
+            .map(|range| range.start.to_offset(snapshot).0..range.end.to_offset(snapshot).0)
+            .collect();
+        let kept_first = before
+            .iter()
+            .zip(&tokens)
+            .take_while(|(before, now)| before == now)
+            .count();
+        let kept_last = before[kept_first..]
+            .iter()
+            .rev()
+            .zip(tokens[kept_first..].iter().rev())
+            .take_while(|(before, now)| before == now)
+            .count();
+        let ranges = tokens[kept_first..tokens.len() - kept_last]
+            .iter()
+            .map(|range| {
+                snapshot.anchor_before(MultiBufferOffset(range.start))
+                    ..snapshot.anchor_after(MultiBufferOffset(range.end))
+            })
+            .collect();
+        changes.push(ChangedRanges {
+            kind,
+            applied,
+            replaced: kept_first..before.len() - kept_last,
+            ranges,
+        });
+    }
+    changes
+}
+
+fn apply_changes(editor: &mut Editor, changes: Vec<ChangedRanges>, cx: &mut Context<Editor>) {
+    let syntax = cx.theme().syntax().clone();
+    let default_text = cx.theme().colors().text;
+    let mut now_applied = applied_ranges(editor, cx);
+    for change in changes {
+        let key = change.kind.highlight_key();
+        let style = change.kind.style(&syntax, default_text);
+        let now_applied = now_applied.remove(&key);
+        match (&now_applied, &change.applied) {
+            (None, None) if change.ranges.is_empty() => continue,
+            (None, None) => {}
+            (Some(now_applied), Some(applied)) if Arc::ptr_eq(now_applied, applied) => {
+                let is_same_style = applied.0 == style;
+                if is_same_style && change.replaced.is_empty() && change.ranges.is_empty() {
+                    continue;
+                }
+            }
+            // The places are those of a list that is no longer the one applied.
+            _ => continue,
+        }
+        // Let go of, so that the list is changed in place rather than copied.
+        drop(now_applied);
+        drop(change.applied);
+        editor.display_map.update(cx, |map, _| {
+            map.splice_highlighted_text(key, change.replaced, change.ranges, style);
+        });
+        cx.notify();
+    }
+}
+
+/// The colors of `text` for an element that draws it without an editor.
+pub(crate) fn highlighted_ranges(
+    text: &str,
+    driver: DatabaseDriver,
+    cx: &App,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let syntax = cx.theme().syntax();
+    let default_text = cx.theme().colors().text;
+    highlight_tokens(text, driver)
+        .into_iter()
+        .map(|token| (token.range, token.kind.style(syntax, default_text)))
+        .collect()
 }
 
 /// Tokenizes SQL for syntax coloring, one statement at a time.
@@ -406,6 +646,54 @@ fn push(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use language::Buffer;
+    use multi_buffer::MultiBuffer;
+
+    #[gpui::test]
+    fn an_edit_changes_only_the_ranges_around_it(cx: &mut App) {
+        const STATEMENT: &str = "SELECT a FROM t;\n";
+        let buffer = cx.new(|cx| Buffer::local(STATEMENT.repeat(100), cx));
+        let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+        let driver = DatabaseDriver::MySQL;
+
+        let snapshot = buffer.read(cx).snapshot(cx);
+        let first = changed_ranges(&snapshot, driver, HashMap::default());
+        let applied: HashMap<HighlightKey, AppliedRanges> = first
+            .into_iter()
+            .map(|change| {
+                let ranges = Arc::new((HighlightStyle::default(), change.ranges));
+                (change.kind.highlight_key(), ranges)
+            })
+            .collect();
+        let tokens: usize = applied.values().map(|applied| applied.1.len()).sum();
+        assert!(tokens >= 400, "four words in each statement, got {tokens}");
+
+        let unchanged = changed_ranges(&snapshot, driver, applied.clone());
+        assert!(
+            unchanged
+                .iter()
+                .all(|change| change.replaced.is_empty() && change.ranges.is_empty()),
+            "the same text changes nothing"
+        );
+
+        let at = MultiBufferOffset(STATEMENT.len() * 50 + "SELECT a FROM t".len());
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(at..at, " WHERE b = 1")], None, cx);
+        });
+        let snapshot = buffer.read(cx).snapshot(cx);
+        let changes = changed_ranges(&snapshot, driver, applied);
+        let keywords = changes
+            .iter()
+            .find(|change| change.kind == SqlTokenKind::Keyword)
+            .expect("every kind is reported");
+        assert_eq!(keywords.replaced, 102..102, "two keywords in each of 51");
+        assert_eq!(keywords.ranges.len(), 1, "WHERE");
+        let touched: usize = changes
+            .iter()
+            .map(|change| change.replaced.len() + change.ranges.len())
+            .sum();
+        assert!(touched < 12, "one clause was added, {touched} ranges moved");
+    }
 
     fn find_token<'a>(
         tokens: &'a [SqlHighlightToken],

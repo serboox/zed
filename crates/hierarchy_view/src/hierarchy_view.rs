@@ -4,7 +4,7 @@ use editor::{Editor, SelectionEffects, scroll::Autoscroll};
 use gpui::{
     Action, AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Context, ElementId,
     Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Styled, Subscription, UniformListScrollHandle, WeakEntity,
+    Pixels, Render, SharedString, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
     Window, actions, div, px, uniform_list,
 };
 use language::{Anchor, Location, PointUtf16, SymbolKind};
@@ -265,6 +265,9 @@ pub struct HierarchyPanel {
     active: bool,
     scroll_handle: UniformListScrollHandle,
     content: Content,
+    /// Which tree is shown. Another question or another direction makes another
+    /// one, and an answer asked for by an earlier tree is no part of it.
+    tree: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -293,6 +296,7 @@ impl HierarchyPanel {
             active: false,
             scroll_handle: UniformListScrollHandle::new(),
             content: Content::Empty,
+            tree: 0,
             _subscriptions: Vec::new(),
         })
     }
@@ -337,6 +341,8 @@ impl HierarchyPanel {
         cx: &mut Context<Self>,
     ) {
         self.content = Content::Loading { direction };
+        self.tree += 1;
+        let tree = self.tree;
         cx.notify();
 
         let lsp_store = self.project.read(cx).lsp_store();
@@ -378,6 +384,9 @@ impl HierarchyPanel {
                 }
             }
             this.update(cx, |this, cx| {
+                if this.tree != tree {
+                    return;
+                }
                 this.content = match result {
                     Ok(outcome) => Content::Ready {
                         direction,
@@ -408,6 +417,7 @@ impl HierarchyPanel {
             return;
         };
         *direction = direction.flip();
+        self.tree += 1;
         if let HierarchyOutcome::Found(nodes) = outcome {
             for node in nodes {
                 node.expansion = Expansion::Collapsed;
@@ -450,6 +460,7 @@ impl HierarchyPanel {
         };
         let source = node.row.source.clone();
         node.expansion = Expansion::Loading;
+        let tree = self.tree;
         cx.notify();
 
         let lsp_store = self.project.read(cx).lsp_store();
@@ -467,6 +478,9 @@ impl HierarchyPanel {
             )
             .await;
             this.update(cx, |this, cx| {
+                if this.tree != tree {
+                    return;
+                }
                 let Content::Ready { outcome, .. } = &mut this.content else {
                     return;
                 };
@@ -1006,9 +1020,9 @@ async fn types_from_the_index(
     let related = cx.update(|cx| match direction {
         Direction::Supertypes => call_hierarchy::supertypes(&index, called, cx),
         Direction::Subtypes => call_hierarchy::subtypes(&index, called, cx),
-        Direction::IncomingCalls | Direction::OutgoingCalls => None,
+        Direction::IncomingCalls | Direction::OutgoingCalls => Task::ready(None),
     });
-    let Some(related) = related else {
+    let Some(related) = related.await else {
         return Ok(HierarchyOutcome::Unsupported);
     };
     let mut nodes = Vec::new();
@@ -2057,6 +2071,41 @@ mod tests {
                 assert_eq!(named, vec![expected]);
             });
         }
+    }
+
+    /// What was asked about one direction may be answered once the tree shows
+    /// the other.
+    #[gpui::test]
+    async fn turning_the_tree_around_while_it_loads_keeps_the_answer_out(cx: &mut TestAppContext) {
+        init_test(cx);
+        let held = open_workspace_over_a_real_project(None, cx).await;
+        let (workspace, panel, project) = (
+            held.workspace.clone(),
+            held.panel.clone(),
+            held.project.clone(),
+        );
+        let shelves = held.project_at.path().join("shelves.rs");
+        let cx = &mut VisualTestContext::from_window(held.window.into(), cx);
+        open_at(&workspace, &project, &shelves, (0, 11), cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            HierarchyPanel::start(workspace, Direction::Subtypes, window, cx);
+        });
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            panel.toggle_expand(vec![0], cx);
+            assert!(
+                flatten_content(&panel.content).iter().any(
+                    |row| matches!(row, FlatRow::Status { text, .. } if text.as_ref() == "Loading…")
+                ),
+                "the reader is told that the types are being looked for"
+            );
+            panel.flip_direction(cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert!(matches!(root_of(panel).expansion, Expansion::Collapsed));
+        });
     }
 
     fn root_of(panel: &HierarchyPanel) -> &Node {

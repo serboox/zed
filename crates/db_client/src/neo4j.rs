@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use crate::schema::{
     CheckConstraintInfo, ColumnInfo, DatabaseInfo, IndexInfo, QueryResult, TableInfo, TableKind,
     UserInfo,
 };
+use crate::whole_table::Operation;
 
 const JSON_CONTENT: &str = "application/json";
 const ACCESS_MODE_HEADER: &str = "access-mode";
@@ -1563,10 +1564,831 @@ fn check_call(after: &[CypherToken]) -> Result<()> {
     .into())
 }
 
+/// What `text` does to nodes or relationships that nothing narrows: no condition or
+/// property on them, none on what they are connected to, and no `LIMIT`. What cannot
+/// be told is taken for the whole.
+pub(crate) fn unrestricted_change(text: &str) -> Option<Operation> {
+    let tokens = written_cypher_tokens(text).ok()?;
+    if let [drop, database, ..] = tokens.as_slice()
+        && drop.is_word("DROP")
+        && database.is_word("DATABASE")
+    {
+        return Some(Operation::DropDatabase);
+    }
+    ChangeReader::new(tokens).read()
+}
+
+#[derive(Debug, Clone)]
+struct WrittenToken {
+    token: CypherToken,
+    /// As the query spells it, since the names of variables differ by case. Empty
+    /// for a string.
+    text: String,
+    /// How far after an opening bracket the closing one stands.
+    closes_after: Option<usize>,
+}
+
+impl WrittenToken {
+    fn is_word(&self, word: &str) -> bool {
+        matches!(&self.token, CypherToken::Word(found) if found == word)
+    }
+
+    fn is_symbol(&self, symbol: char) -> bool {
+        self.token == CypherToken::Symbol(symbol)
+    }
+
+    fn opens(&self) -> bool {
+        matches!(self.token, CypherToken::Symbol('(' | '[' | '{'))
+    }
+
+    fn closes(&self) -> bool {
+        matches!(self.token, CypherToken::Symbol(')' | ']' | '}'))
+    }
+
+    fn name(&self) -> Option<&str> {
+        let may_be_a_name = match &self.token {
+            CypherToken::Word(word) => {
+                !word.starts_with(|character: char| character == '$' || character.is_ascii_digit())
+            }
+            CypherToken::Quoted => true,
+            CypherToken::Symbol(_) => false,
+        };
+        (may_be_a_name && !self.text.is_empty()).then_some(self.text.as_str())
+    }
+}
+
+/// The words a clause begins with, or that end the one before.
+const CLAUSES: &[&str] = &[
+    "CALL", "CREATE", "DELETE", "DETACH", "FINISH", "FOREACH", "INSERT", "LIMIT", "LOAD", "MATCH",
+    "MERGE", "NODETACH", "OFFSET", "ON", "OPTIONAL", "ORDER", "REMOVE", "RETURN", "SET", "SKIP",
+    "UNION", "UNWIND", "USE", "USING", "WHERE", "WITH", "YIELD",
+];
+
+/// The variables that can be used at a point of a query, each with its group.
+type Scope = HashMap<String, usize>;
+
+/// What the braces of a `CALL { ... }` put aside until they close.
+struct OuterQuery {
+    scope: Scope,
+    /// The scope that each part of a `UNION` in the braces begins with.
+    imported: Scope,
+    returned: Vec<Scope>,
+}
+
+struct Pattern {
+    names: Vec<String>,
+    has_a_condition: bool,
+}
+
+/// Goes over the clauses of a query and keeps track of which variables are narrowed.
+/// Variables that a pattern connects are in one group, as narrowing one of them
+/// narrows the others.
+struct ChangeReader {
+    tokens: Vec<WrittenToken>,
+    index: usize,
+    /// The group that each group was joined to, or itself.
+    parents: Vec<usize>,
+    is_narrowed: Vec<bool>,
+    scope: Scope,
+    outer_queries: Vec<OuterQuery>,
+    has_returned: bool,
+    matches_something: bool,
+    /// The groups that an `OPTIONAL MATCH` looked for each group from: a condition
+    /// that drops the rows of the one drops those of the others.
+    origins: Vec<Vec<usize>>,
+    /// What an `OPTIONAL MATCH` found, with what it was looked for from. Its `WHERE`
+    /// drops none of the rows found before.
+    optional: Option<Vec<(usize, HashSet<usize>)>>,
+}
+
+impl ChangeReader {
+    fn new(tokens: Vec<WrittenToken>) -> Self {
+        Self {
+            tokens,
+            index: 0,
+            parents: Vec::new(),
+            is_narrowed: Vec::new(),
+            scope: Scope::default(),
+            outer_queries: Vec::new(),
+            has_returned: false,
+            matches_something: false,
+            origins: Vec::new(),
+            optional: None,
+        }
+    }
+
+    fn read(mut self) -> Option<Operation> {
+        while let Some(token) = self.tokens.get(self.index) {
+            if token.is_symbol('}') {
+                self.index += 1;
+                self.leave_a_subquery();
+                continue;
+            }
+            let CypherToken::Word(word) = &token.token else {
+                self.index += 1;
+                continue;
+            };
+            if !CLAUSES.contains(&word.as_str()) || self.is_a_name(self.index) {
+                self.index += 1;
+                continue;
+            }
+            let word = word.clone();
+            self.index += 1;
+            if !matches!(word.as_str(), "WHERE" | "USING") {
+                self.optional = None;
+            }
+            match word.as_str() {
+                // `ON MATCH SET` belongs to a `MERGE`, `ON ERROR` to a `CALL`.
+                "ON" => self.index += 1,
+                "OPTIONAL" => {
+                    if self.is_at("MATCH") {
+                        self.index += 1;
+                        self.read_match(true);
+                    }
+                }
+                "MATCH" => self.read_match(false),
+                "WHERE" => self.read_condition(),
+                "WITH" => self.read_projection(),
+                "RETURN" => {
+                    self.read_projection();
+                    self.has_returned = true;
+                }
+                "LIMIT" => {
+                    // Groups of their own: outside of these rows nothing is narrowed.
+                    let names: Vec<String> = self.scope.keys().cloned().collect();
+                    for name in names {
+                        self.declare(name, true);
+                    }
+                }
+                "DELETE" => {
+                    let clause = self.take_clause();
+                    if self.changes_the_unrestricted(&clause) {
+                        return Some(Operation::Delete);
+                    }
+                }
+                "SET" | "REMOVE" => {
+                    let clause = self.take_clause();
+                    for item in self.split_at_commas(clause) {
+                        // The rest of the item is the new value.
+                        let changed = item
+                            .clone()
+                            .find(|index| {
+                                self.tokens.get(*index).is_some_and(|token| !token.opens())
+                            })
+                            .map_or(item, |index| index..index + 1);
+                        if self.changes_the_unrestricted(&changed) {
+                            return Some(Operation::Update);
+                        }
+                    }
+                }
+                "CREATE" | "MERGE" | "INSERT" => {
+                    let clause = self.take_clause();
+                    for name in self.read_pattern(clause).names {
+                        if !self.scope.contains_key(&name) {
+                            self.declare(name, true);
+                        }
+                    }
+                }
+                "UNWIND" => {
+                    let clause = self.take_clause();
+                    if let Some((name, group)) = self.read_item(clause) {
+                        self.scope.insert(name, group);
+                    }
+                }
+                "YIELD" => {
+                    let clause = self.take_clause();
+                    for item in self.split_at_commas(clause) {
+                        let name = item
+                            .end
+                            .checked_sub(1)
+                            .filter(|last| item.contains(last))
+                            .and_then(|last| self.tokens.get(last)?.name());
+                        if let Some(name) = name.map(str::to_string) {
+                            self.declare(name, true);
+                        }
+                    }
+                }
+                "FOREACH" => self.read_foreach(),
+                "LOAD" => self.read_load(),
+                "CALL" => self.read_call(),
+                "UNION" => {
+                    let has_returned = std::mem::take(&mut self.has_returned);
+                    let part = std::mem::take(&mut self.scope);
+                    if let Some(outer) = self.outer_queries.last_mut() {
+                        if has_returned {
+                            outer.returned.push(part);
+                        }
+                        self.scope = outer.imported.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn is_at(&self, word: &str) -> bool {
+        self.tokens
+            .get(self.index)
+            .is_some_and(|token| token.is_word(word))
+    }
+
+    /// Whether the word is a label, a relationship type, a property or a key, which
+    /// may be spelled like a clause, or the end of `STARTS WITH`.
+    fn is_a_name(&self, index: usize) -> bool {
+        let before = |distance: usize| {
+            index
+                .checked_sub(distance)
+                .and_then(|index| self.tokens.get(index))
+        };
+        let Some(previous) = before(1) else {
+            return false;
+        };
+        let is_a_property = previous.is_symbol('.')
+            && !before(2).is_some_and(|token| {
+                token
+                    .text
+                    .starts_with(|character: char| character.is_ascii_digit())
+            });
+        previous.is_symbol(':')
+            || is_a_property
+            || previous.is_word("STARTS")
+            || previous.is_word("ENDS")
+    }
+
+    /// The tokens up to the next clause, or to the bracket that ends this query.
+    fn take_clause(&mut self) -> Range<usize> {
+        let start = self.index;
+        while let Some(token) = self.tokens.get(self.index) {
+            let ends = match &token.token {
+                CypherToken::Word(word) => {
+                    CLAUSES.contains(&word.as_str()) && !self.is_a_name(self.index)
+                }
+                CypherToken::Symbol(_) => token.closes(),
+                CypherToken::Quoted => false,
+            };
+            if ends {
+                break;
+            }
+            self.index = self.after(self.index);
+        }
+        start..self.index
+    }
+
+    /// The index after the token, and after the brackets that it opens.
+    fn after(&self, index: usize) -> usize {
+        match self.tokens.get(index) {
+            Some(token) if token.opens() => token
+                .closes_after
+                .map_or(self.tokens.len(), |length| index + length + 1),
+            _ => index + 1,
+        }
+    }
+
+    fn split_at_commas(&self, clause: Range<usize>) -> Vec<Range<usize>> {
+        let mut items = Vec::new();
+        let mut start = clause.start;
+        let mut index = clause.start;
+        while index < clause.end {
+            if self
+                .tokens
+                .get(index)
+                .is_some_and(|token| token.is_symbol(','))
+            {
+                items.push(start..index);
+                start = index + 1;
+            }
+            index = self.after(index);
+        }
+        items.push(start..clause.end);
+        items
+    }
+
+    fn representative(&mut self, mut group: usize) -> usize {
+        while let Some(parent) = self.parents.get(group).copied()
+            && parent != group
+        {
+            let grandparent = self.parents.get(parent).copied().unwrap_or(parent);
+            if let Some(entry) = self.parents.get_mut(group) {
+                *entry = grandparent;
+            }
+            group = grandparent;
+        }
+        group
+    }
+
+    fn new_group(&mut self, is_narrowed: bool) -> usize {
+        self.parents.push(self.parents.len());
+        self.is_narrowed.push(is_narrowed);
+        self.origins.push(Vec::new());
+        self.parents.len() - 1
+    }
+
+    fn declare(&mut self, name: String, is_narrowed: bool) {
+        let group = self.new_group(is_narrowed);
+        self.scope.insert(name, group);
+    }
+
+    fn is_group_narrowed(&mut self, group: usize) -> bool {
+        let group = self.representative(group);
+        self.is_narrowed.get(group).copied().unwrap_or_default()
+    }
+
+    fn narrow(&mut self, group: usize) {
+        let group = self.representative(group);
+        if let Some(is_narrowed) = self.is_narrowed.get_mut(group) {
+            *is_narrowed = true;
+        }
+    }
+
+    fn join(&mut self, one: usize, other: usize) {
+        let is_narrowed = self.is_group_narrowed(one) || self.is_group_narrowed(other);
+        let (one, other) = (self.representative(one), self.representative(other));
+        if one == other {
+            return;
+        }
+        if let Some(parent) = self.parents.get_mut(one) {
+            *parent = other;
+        }
+        let origins = self.origins.get_mut(one).map(std::mem::take);
+        if let (Some(origins), Some(joined)) = (origins, self.origins.get_mut(other)) {
+            joined.extend(origins);
+        }
+        if is_narrowed {
+            self.narrow(other);
+        }
+    }
+
+    /// The group of the variable at `index`, unless the word there is something else.
+    fn mentioned_group(&mut self, index: usize) -> Option<usize> {
+        let name = self.tokens.get(index)?.name()?;
+        let is_a_call = self
+            .tokens
+            .get(index + 1)
+            .is_some_and(|next| next.is_symbol('('));
+        if is_a_call || self.is_a_name(index) {
+            return None;
+        }
+        let group = *self.scope.get(name)?;
+        Some(self.representative(group))
+    }
+
+    fn mentioned_groups(&mut self, clause: Range<usize>) -> HashSet<usize> {
+        clause
+            .filter_map(|index| self.mentioned_group(index))
+            .collect()
+    }
+
+    fn changes_the_unrestricted(&mut self, clause: &Range<usize>) -> bool {
+        let groups = self.mentioned_groups(clause.clone());
+        // Something that is not known here is more likely everything than not.
+        (groups.is_empty() && self.matches_something)
+            || groups
+                .into_iter()
+                .any(|group| !self.is_group_narrowed(group))
+    }
+
+    /// The variables of a pattern, and whether it asks for a property, as
+    /// `(n {id: 1})`, `(n $properties)` and `(n WHERE n.id = 1)` do.
+    fn read_pattern(&self, pattern: Range<usize>) -> Pattern {
+        let mut names = Vec::new();
+        let mut has_a_condition = false;
+        // Where the brackets that are open at the moment close.
+        let mut closings: Vec<usize> = Vec::new();
+        let mut index = pattern.start;
+        while index < pattern.end {
+            let Some(token) = self.tokens.get(index) else {
+                break;
+            };
+            while closings.last().is_some_and(|closing| *closing <= index) {
+                closings.pop();
+            }
+            let previous = index
+                .checked_sub(1)
+                .and_then(|previous| self.tokens.get(previous));
+            let next = self.tokens.get(index + 1);
+            if token.is_symbol('{') {
+                // The braces of `-->{1,3}` say how many steps the path takes.
+                has_a_condition |= next.is_some_and(|key| key.name().is_some());
+                index = self.after(index);
+                continue;
+            }
+            if token.is_symbol('(') || token.is_symbol('[') {
+                // `(n:$(label))`
+                if previous.is_some_and(|previous| previous.text == "$") {
+                    index = self.after(index);
+                } else {
+                    closings.push(self.after(index) - 1);
+                    index += 1;
+                }
+                continue;
+            }
+            if let Some(closing) = closings.last().copied()
+                && !self.is_a_name(index)
+            {
+                if token.is_word("WHERE") {
+                    has_a_condition = true;
+                    index = closing;
+                    continue;
+                }
+                has_a_condition |= token.text.starts_with('$');
+            }
+            // `(name:Label)`, `[name]` and `name = (a)-->(b)`
+            let names_an_element =
+                previous.is_some_and(|previous| previous.is_symbol('(') || previous.is_symbol('['));
+            let names_the_path =
+                closings.is_empty() && next.is_some_and(|next| next.is_symbol('='));
+            if (names_an_element || names_the_path)
+                && let Some(name) = token.name()
+            {
+                names.push(name.to_string());
+            }
+            index += 1;
+        }
+        Pattern {
+            names,
+            has_a_condition,
+        }
+    }
+
+    fn read_match(&mut self, is_optional: bool) {
+        self.matches_something = true;
+        let clause = self.take_clause();
+        let mut found = Vec::new();
+        for path in self.split_at_commas(clause) {
+            let pattern = self.read_pattern(path);
+            let group = self.new_group(pattern.has_a_condition);
+            let mut known = HashSet::new();
+            for name in pattern.names {
+                match self.scope.get(&name).copied() {
+                    Some(other) => {
+                        let other = self.representative(other);
+                        if other != group {
+                            known.insert(other);
+                        }
+                    }
+                    None => {
+                        self.scope.insert(name, group);
+                    }
+                }
+            }
+            if is_optional {
+                if known.iter().any(|known| self.is_group_narrowed(*known)) {
+                    self.narrow(group);
+                }
+                if let Some(origins) = self.origins.get_mut(group) {
+                    origins.extend(&known);
+                }
+                found.push((group, known));
+            } else {
+                for known in known {
+                    self.join(known, group);
+                }
+            }
+        }
+        self.optional = is_optional.then_some(found);
+    }
+
+    fn read_condition(&mut self) {
+        let clause = self.take_clause();
+        let narrowed = self.groups_narrowed_by(clause);
+        match self.optional.take() {
+            Some(found) => {
+                for (group, known) in found {
+                    let group = self.representative(group);
+                    let is_narrowed = narrowed.contains(&group)
+                        || known
+                            .into_iter()
+                            .any(|known| narrowed.contains(&self.representative(known)));
+                    if is_narrowed {
+                        self.narrow(group);
+                    }
+                }
+            }
+            None => {
+                let mut pending: Vec<usize> = narrowed.into_iter().collect();
+                let mut seen = HashSet::new();
+                while let Some(group) = pending.pop() {
+                    let group = self.representative(group);
+                    if seen.insert(group) {
+                        self.narrow(group);
+                        pending.extend(self.origins.get(group).into_iter().flatten());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The groups that are narrowed whichever way the condition comes true: with
+    /// `a.id = 1 OR n.id = 1` every `n` is still found next to one `a`.
+    fn groups_narrowed_by(&mut self, condition: Range<usize>) -> HashSet<usize> {
+        #[derive(Default)]
+        struct Level {
+            end: usize,
+            is_negated: bool,
+            negates_the_next: bool,
+            operand_start: usize,
+            operand: HashSet<usize>,
+            joined_by_and: Option<HashSet<usize>>,
+            joined_by_or: Option<HashSet<usize>>,
+        }
+
+        fn all_of(one: HashSet<usize>, other: HashSet<usize>) -> HashSet<usize> {
+            let (mut large, small) = if one.len() < other.len() {
+                (other, one)
+            } else {
+                (one, other)
+            };
+            large.extend(small);
+            large
+        }
+
+        fn common_to(one: HashSet<usize>, other: HashSet<usize>) -> HashSet<usize> {
+            let (large, mut small) = if one.len() < other.len() {
+                (other, one)
+            } else {
+                (one, other)
+            };
+            small.retain(|group| large.contains(group));
+            small
+        }
+
+        impl Level {
+            fn new(start: usize, end: usize, is_negated: bool) -> Self {
+                Self {
+                    end,
+                    is_negated,
+                    operand_start: start,
+                    ..Self::default()
+                }
+            }
+
+            fn end_operand(&mut self, index: usize) {
+                let operand = std::mem::take(&mut self.operand);
+                self.joined_by_and = Some(match self.joined_by_and.take() {
+                    None => operand,
+                    Some(joined) if self.is_negated => common_to(joined, operand),
+                    Some(joined) => all_of(joined, operand),
+                });
+                self.negates_the_next = false;
+                self.operand_start = index + 1;
+            }
+
+            fn end_alternative(&mut self) {
+                let alternative = self.joined_by_and.take().unwrap_or_default();
+                self.joined_by_or = Some(match self.joined_by_or.take() {
+                    None => alternative,
+                    Some(joined) if self.is_negated => all_of(joined, alternative),
+                    Some(joined) => common_to(joined, alternative),
+                });
+            }
+        }
+
+        fn joins(token: &WrittenToken) -> bool {
+            token.is_word("AND") || token.is_word("OR") || token.is_word("XOR")
+        }
+
+        let mut level = Level::new(condition.start, condition.end, false);
+        let mut outer_levels: Vec<Level> = Vec::new();
+        let mut index = condition.start;
+        loop {
+            if index >= level.end {
+                level.end_operand(index);
+                level.end_alternative();
+                let narrowed = level.joined_by_or.take().unwrap_or_default();
+                let Some(outer) = outer_levels.pop() else {
+                    return narrowed;
+                };
+                index = level.end + 1;
+                level = outer;
+                level.operand = narrowed;
+                continue;
+            }
+            let Some(token) = self.tokens.get(index) else {
+                return HashSet::new();
+            };
+            let after = self.after(index).min(level.end);
+            if joins(token) && !self.is_a_name(index) {
+                let is_and = token.is_word("AND");
+                level.end_operand(index);
+                if !is_and {
+                    level.end_alternative();
+                }
+                index += 1;
+            } else if token.is_word("NOT") && index == level.operand_start {
+                level.negates_the_next ^= true;
+                level.operand_start = index + 1;
+                index += 1;
+            } else if token.is_symbol('(')
+                && token.closes_after.is_some()
+                && index == level.operand_start
+                && (after == level.end || self.tokens.get(after).is_some_and(joins))
+            {
+                let is_negated = level.is_negated ^ level.negates_the_next;
+                outer_levels.push(level);
+                level = Level::new(index + 1, after - 1, is_negated);
+                index += 1;
+            } else {
+                // `n:Label` picks no more than `MATCH (n:Label)` does.
+                let is_a_label_test = after == index + 1
+                    && self
+                        .tokens
+                        .get(after)
+                        .is_some_and(|next| next.is_symbol(':'));
+                if is_a_label_test {
+                    index = after;
+                    continue;
+                }
+                // The brackets of a call, a list or a pattern are a part of the operand.
+                for mentioned in index..after {
+                    level.operand.extend(self.mentioned_group(mentioned));
+                }
+                index = after;
+            }
+        }
+    }
+
+    fn read_projection(&mut self) {
+        let mut clause = self.take_clause();
+        if self
+            .tokens
+            .get(clause.start)
+            .is_some_and(|token| token.is_word("DISTINCT"))
+        {
+            clause.start += 1;
+        }
+        let mut projected = Scope::default();
+        for item in self.split_at_commas(clause) {
+            let is_everything = item.len() == 1
+                && self
+                    .tokens
+                    .get(item.start)
+                    .is_some_and(|token| token.is_symbol('*'));
+            if is_everything {
+                projected.extend(self.scope.clone());
+            } else if let Some((name, group)) = self.read_item(item) {
+                projected.insert(name, group);
+            }
+        }
+        self.scope = projected;
+    }
+
+    /// The variable that `expression AS name` or `name` hands on, and its group.
+    fn read_item(&mut self, item: Range<usize>) -> Option<(String, usize)> {
+        let name = item.end.checked_sub(1)?;
+        let alias = name
+            .checked_sub(1)
+            .filter(|alias| item.contains(alias))
+            .filter(|alias| {
+                self.tokens
+                    .get(*alias)
+                    .is_some_and(|token| token.is_word("AS"))
+            });
+        let expression = match alias {
+            Some(alias) => item.start..alias,
+            None if item.len() == 1 => item,
+            None => return None,
+        };
+        let name = self.tokens.get(name)?.name()?.to_string();
+        Some((name, self.group_of_expression(expression)))
+    }
+
+    fn group_of_expression(&mut self, expression: Range<usize>) -> usize {
+        let groups: Vec<usize> = self.mentioned_groups(expression).into_iter().collect();
+        if let [only] = groups.as_slice() {
+            return *only;
+        }
+        let is_narrowed = groups
+            .into_iter()
+            .all(|group| self.is_group_narrowed(group));
+        self.new_group(is_narrowed)
+    }
+
+    /// `FOREACH (name IN list | clauses)`: the clauses are read with the rest.
+    fn read_foreach(&mut self) {
+        let name = self.index + 1;
+        let end = self.after(self.index);
+        let bar = (name..end).find(|index| {
+            self.tokens
+                .get(*index)
+                .is_some_and(|token| token.is_symbol('|'))
+        });
+        let (Some(bar), Some(variable)) = (
+            bar,
+            self.tokens
+                .get(name)
+                .and_then(|token| token.name())
+                .map(str::to_string),
+        ) else {
+            return;
+        };
+        let group = self.group_of_expression(name + 1..bar);
+        self.scope.insert(variable, group);
+        self.index = bar + 1;
+    }
+
+    /// `LOAD CSV WITH HEADERS FROM 'address' AS name`
+    fn read_load(&mut self) {
+        while let Some(token) = self.tokens.get(self.index) {
+            let is_the_last = token.is_word("AS");
+            self.index += 1;
+            if is_the_last {
+                break;
+            }
+        }
+        let name = self.tokens.get(self.index).and_then(|token| token.name());
+        if let Some(name) = name.map(str::to_string) {
+            self.declare(name, true);
+        }
+    }
+
+    /// `CALL { ... }`, `CALL (n) { ... }` or `CALL procedure(...)`.
+    fn read_call(&mut self) {
+        let Some(token) = self.tokens.get(self.index) else {
+            return;
+        };
+        let mut imported: Vec<String> = Vec::new();
+        let mut imports_everything = false;
+        if token.is_symbol('(') {
+            let after = self.after(self.index);
+            for token in self.tokens.get(self.index..after).unwrap_or_default() {
+                imports_everything |= token.is_symbol('*');
+                imported.extend(token.name().map(str::to_string));
+            }
+            self.index = after;
+        }
+        if !self
+            .tokens
+            .get(self.index)
+            .is_some_and(|token| token.is_symbol('{'))
+        {
+            self.take_clause();
+            return;
+        }
+        self.index += 1;
+        // Such a subquery names what it takes in by the `WITH` it begins with.
+        if imports_everything || self.is_at("WITH") {
+            imported = self.scope.keys().cloned().collect();
+        }
+        // In groups of their own, since what the subquery narrows for itself stays as
+        // it was outside.
+        let mut scope = Scope::default();
+        for name in imported {
+            if let Some(group) = self.scope.get(&name).copied() {
+                let is_narrowed = self.is_group_narrowed(group);
+                scope.insert(name, self.new_group(is_narrowed));
+            }
+        }
+        self.outer_queries.push(OuterQuery {
+            scope: std::mem::replace(&mut self.scope, scope.clone()),
+            imported: scope,
+            returned: Vec::new(),
+        });
+    }
+
+    fn leave_a_subquery(&mut self) {
+        let Some(mut outer) = self.outer_queries.pop() else {
+            return;
+        };
+        if std::mem::take(&mut self.has_returned) {
+            outer.returned.push(std::mem::take(&mut self.scope));
+        }
+        let mut groups_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (name, group) in outer.returned.into_iter().flatten() {
+            groups_by_name.entry(name).or_default().push(group);
+        }
+        self.scope = outer.scope;
+        for (name, groups) in groups_by_name {
+            let only = groups.first().copied().filter(|_| groups.len() == 1);
+            let group = match only {
+                Some(only) => only,
+                None => {
+                    let is_narrowed = groups
+                        .into_iter()
+                        .all(|group| self.is_group_narrowed(group));
+                    self.new_group(is_narrowed)
+                }
+            };
+            self.scope.insert(name, group);
+        }
+    }
+}
+
 /// The words of a query in upper case, with comments left out.
 fn cypher_tokens(text: &str) -> Result<Vec<CypherToken>> {
+    let tokens = written_cypher_tokens(text)?;
+    Ok(tokens.into_iter().map(|written| written.token).collect())
+}
+
+fn written_cypher_tokens(text: &str) -> Result<Vec<WrittenToken>> {
     let refuse =
-        |reason: &str| -> Result<Vec<CypherToken>> { Err(NotARead(reason.to_string()).into()) };
+        |reason: &str| -> Result<Vec<WrittenToken>> { Err(NotARead(reason.to_string()).into()) };
+    let written = |token: CypherToken, text: String| WrittenToken {
+        token,
+        text,
+        closes_after: None,
+    };
+    let written_word = |word: String| written(CypherToken::Word(word.to_uppercase()), word);
     // The server puts the character in place before it reads the query, so an
     // escaped quote would end a string that still looks open here.
     if text.contains("\\u") || text.contains("\\U") {
@@ -1579,14 +2401,15 @@ fn cypher_tokens(text: &str) -> Result<Vec<CypherToken>> {
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         if character.is_alphanumeric() || matches!(character, '_' | '$') {
-            word.extend(character.to_uppercase());
+            word.push(character);
             continue;
         }
         if !word.is_empty() {
-            tokens.push(CypherToken::Word(std::mem::take(&mut word)));
+            tokens.push(written_word(std::mem::take(&mut word)));
         }
         match character {
             '\'' | '"' | '`' => {
+                let mut name = String::new();
                 loop {
                     match characters.next() {
                         None => return refuse("a quote is left open"),
@@ -1594,10 +2417,11 @@ fn cypher_tokens(text: &str) -> Result<Vec<CypherToken>> {
                             characters.next();
                         }
                         Some(next) if next == character => break,
+                        Some(next) if character == '`' => name.push(next),
                         Some(_) => {}
                     }
                 }
-                tokens.push(CypherToken::Quoted);
+                tokens.push(written(CypherToken::Quoted, name));
             }
             '/' if characters.peek() == Some(&'/') => {
                 while characters
@@ -1619,11 +2443,30 @@ fn cypher_tokens(text: &str) -> Result<Vec<CypherToken>> {
             ';' => return refuse("only one query can be run at a time"),
             '\\' => return refuse("backslashes outside a string are refused"),
             character if character.is_whitespace() => {}
-            character => tokens.push(CypherToken::Symbol(character)),
+            character => {
+                tokens.push(written(
+                    CypherToken::Symbol(character),
+                    character.to_string(),
+                ));
+            }
         }
     }
     if !word.is_empty() {
-        tokens.push(CypherToken::Word(word));
+        tokens.push(written_word(word));
+    }
+    let mut open = Vec::new();
+    let mut pairs = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token.opens() {
+            open.push(index);
+        } else if token.closes() {
+            pairs.extend(open.pop().map(|opening| (opening, index)));
+        }
+    }
+    for (opening, closing) in pairs {
+        if let Some(token) = tokens.get_mut(opening) {
+            token.closes_after = Some(closing - opening);
+        }
     }
     Ok(tokens)
 }

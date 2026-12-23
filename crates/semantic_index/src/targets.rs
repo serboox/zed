@@ -4,7 +4,8 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::definitions::{Definition, Standing};
-use crate::languages::Readable;
+use crate::inventory::{Held, StockWriting};
+use crate::languages;
 use crate::modules::{self, ModuleTree, Placed};
 use crate::symbols::{FactWriting, Placement, Read, Symbols, TargetWriting, Writing};
 
@@ -25,8 +26,7 @@ const THE_CRATE_ROOT: &str = "crate";
 /// Runs inside the caller's transaction, over files whose occurrences were all
 /// just written and resolve to nothing yet.
 pub(crate) fn resolve_the_whole_project(
-    root: &Path,
-    rust: &Readable,
+    files: &mut modules::Files,
     store: &Symbols,
     declared: &[(String, Vec<Definition>)],
 ) -> Result<()> {
@@ -36,7 +36,7 @@ pub(crate) fn resolve_the_whole_project(
             .filter(|one| one.standing == Standing::Defines)
             .map(move |one| (path.as_str(), one.name.as_str(), row_of(one), 0))
     });
-    let tree = match modules::read_with(root, rust, names) {
+    let tree = match modules::read_from(files, names) {
         Ok(tree) => tree,
         Err(trouble) => {
             // Without a tree every name declared more than once is declined,
@@ -63,9 +63,29 @@ pub(crate) fn resolve_the_whole_project(
     Ok(())
 }
 
-/// Replaces what the store holds about the files in `read`, drops the ones that
-/// are `gone`, and works out again every target either of those could have
-/// changed. Returns how many of `gone` the store held.
+/// What a pass found different from what the store holds.
+#[derive(Default)]
+pub(crate) struct Different {
+    pub(crate) read: Vec<Read>,
+    /// What nothing may be held of any longer.
+    pub(crate) gone: Vec<String>,
+    /// What the files that are there look like now.
+    pub(crate) stock: Vec<(String, Held)>,
+    pub(crate) manifests: Manifests,
+}
+
+impl Different {
+    pub(crate) fn is_nothing(&self) -> bool {
+        self.read.is_empty()
+            && self.gone.is_empty()
+            && self.stock.is_empty()
+            && self.manifests == Manifests::AreAsTheyWere
+    }
+}
+
+/// Replaces what the store holds about the files that were `read`, drops the
+/// ones that are `gone`, and works out again every target either of those could
+/// have changed. Returns how many of `gone` the store held.
 ///
 /// One transaction, because three hundred files written one at a time is three
 /// hundred of them and a branch switch has two seconds, and because whoever
@@ -76,17 +96,17 @@ pub(crate) fn resolve_the_whole_project(
 /// besides the files read again, the ones to look at are those writing a name
 /// that a changed file started or stopped declaring -- which on most saves is
 /// nobody.
-pub(crate) fn bring_in_line(
-    root: &Path,
-    rust: Option<&Readable>,
-    store: &Symbols,
-    read: &[Read],
-    gone: &[String],
-    manifests: Manifests,
-) -> Result<usize> {
+pub(crate) fn bring_in_line(root: &Path, store: &Symbols, different: &Different) -> Result<usize> {
+    let Different {
+        read,
+        gone,
+        stock,
+        manifests,
+    } = different;
     store.in_one_transaction(|store| {
         let mut writing = Writing::on(&store.connection)?;
         let mut facts = FactWriting::on(&store.connection)?;
+        let mut stocking = StockWriting::on(store)?;
         let mut stale = Stale::default();
 
         let mut forgotten = 0;
@@ -98,6 +118,10 @@ pub(crate) fn bring_in_line(
             if writing.forget(path)? {
                 forgotten += 1;
             }
+            stocking.forget(path)?;
+        }
+        for (path, held) in stock {
+            stocking.remember(path, held)?;
         }
 
         let mut arrived = Vec::new();
@@ -120,19 +144,16 @@ pub(crate) fn bring_in_line(
             facts.replace_placement(&one.path, kept.as_ref())?;
         }
 
-        let Some(rust) = rust else {
-            return Ok(forgotten);
-        };
         for path in arrived {
             if !stale.rearranged && a_module_is_declared_for(store, path)? {
                 stale.rearranged = true;
             }
         }
-        if !stale.rearranged && manifests == Manifests::MayHaveChanged {
+        if !stale.rearranged && *manifests == Manifests::MayHaveChanged {
             stale.rearranged = crates_have_moved(root, store)?;
         }
         if stale.rearranged {
-            stale.rearrange(root, rust, store, &mut facts)?;
+            stale.rearrange(root, store, &mut facts)?;
         }
         stale.resolve_again(store)?;
         Ok(forgotten)
@@ -141,10 +162,11 @@ pub(crate) fn bring_in_line(
 
 /// Whether the crates of the project may have come, gone or moved since the
 /// store was last written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Manifests {
     MayHaveChanged,
-    /// One source file was saved, and nothing else.
+    /// No manifest was written, and no Rust file came or went.
+    #[default]
     AreAsTheyWere,
 }
 
@@ -176,14 +198,10 @@ impl Stale {
 
     /// Reads the module tree again and records where it puts every file that
     /// is no longer where the store has it.
-    fn rearrange(
-        &mut self,
-        root: &Path,
-        rust: &Readable,
-        store: &Symbols,
-        facts: &mut FactWriting,
-    ) -> Result<()> {
-        let tree = match modules::read(root, rust) {
+    fn rearrange(&mut self, root: &Path, store: &Symbols, facts: &mut FactWriting) -> Result<()> {
+        let read = languages::readable_named(ARRANGED_BY_MODULES)
+            .and_then(|rust| modules::read(root, rust));
+        let tree = match read {
             Ok(tree) => tree,
             Err(trouble) => {
                 log::warn!(

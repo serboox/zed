@@ -40,6 +40,15 @@ impl OpenBuffers {
         true
     }
 
+    /// Goes back to what the disk says of a file. Its buffer is recorded again
+    /// with the next question about it.
+    pub fn forget(&self, path: &SystemPath) {
+        if let Ok(mut edits) = self.edits.lock() {
+            edits.text.remove(path);
+            edits.revision.remove(path);
+        }
+    }
+
     fn text(&self, path: &SystemPath) -> Option<String> {
         self.edits.lock().ok()?.text.get(path).cloned()
     }

@@ -311,6 +311,8 @@ pub struct HtmlPreviewView {
     /// the button looked as though it took two presses.
     #[cfg(feature = "servo")]
     _appearance: Subscription,
+    #[cfg(feature = "servo")]
+    _window_visibility: Subscription,
     /// Stands in for the page in tests, where no engine can start.
     #[cfg(test)]
     stand_in: Option<PageStandIn>,
@@ -625,6 +627,11 @@ impl HtmlPreviewView {
                 frames: None,
                 #[cfg(feature = "servo")]
                 _appearance: workspace::preview_appearance::observe_preview_appearance(cx),
+                #[cfg(feature = "servo")]
+                _window_visibility: cx
+                    .observe_window_visibility(window, |this: &mut Self, _, window, cx| {
+                        this.window_visibility_changed(window, cx)
+                    }),
                 #[cfg(test)]
                 stand_in: None,
                 #[cfg(test)]
@@ -841,6 +848,28 @@ impl HtmlPreviewView {
         }
     }
 
+    /// Whether nobody can see the page: its tab is behind another one, or the
+    /// whole window is minimised or covered.
+    #[cfg(feature = "servo")]
+    fn is_out_of_sight(&self, window: &Window) -> bool {
+        !self.on_screen || !window.visibility().is_visible()
+    }
+
+    /// A window that comes back shows its page at once rather than after
+    /// whatever is left of [`UNSEEN_HEARTBEAT`].
+    #[cfg(feature = "servo")]
+    fn window_visibility_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let out_of_sight = self.is_out_of_sight(window);
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        page.set_throttled(out_of_sight);
+        if !out_of_sight {
+            self.start_pumping(cx);
+            cx.notify();
+        }
+    }
+
     /// Drives the engine while the page is open. Servo lays out, runs script and
     /// paints only while its event loop is being turned, so this is what makes
     /// the page live rather than a photograph.
@@ -882,12 +911,8 @@ impl HtmlPreviewView {
                 let arriving = arriving_until
                     .is_some_and(|until| std::time::Instant::now() < until)
                     && worth_hurrying_the_arrival(arriving_since.map(|since| since.elapsed()));
-                let heartbeat = match (waiting_for_the_card, arriving, unseen || only_spinning) {
-                    (true, _, _) => UNTIL_THE_CARD_IS_ASKED_AGAIN,
-                    (false, true, _) => WHILE_THE_PAGE_ARRIVES,
-                    (false, false, true) => UNSEEN_HEARTBEAT,
-                    (false, false, false) => HEARTBEAT,
-                };
+                let heartbeat =
+                    heartbeat_for(waiting_for_the_card, arriving, unseen || only_spinning);
                 let heartbeat = wait_for_the_held_pointer(heartbeat, pointer_due);
                 // A page turning for nothing is left to the safety net, and its
                 // own asking is ignored until it paints something or the reader
@@ -948,7 +973,7 @@ impl HtmlPreviewView {
                 }
                 let mut held_pointer = None;
                 let turn = view.update_in(cx, |view, window, cx| {
-                    let out_of_sight = !view.on_screen;
+                    let out_of_sight = view.is_out_of_sight(window);
                     let Some(page) = view.page.as_mut() else {
                         return None;
                     };
@@ -2900,6 +2925,17 @@ fn worth_hurrying_the_arrival(arriving_for: Option<Duration>) -> bool {
     arriving_for.is_none_or(|arriving_for| arriving_for < HURRY_AN_ARRIVAL_FOR)
 }
 
+/// How long the driver waits for the engine before it turns the page anyway.
+#[cfg(feature = "servo")]
+fn heartbeat_for(waiting_for_the_card: bool, arriving: bool, idle: bool) -> Duration {
+    match (waiting_for_the_card, arriving, idle) {
+        (true, _, _) => UNTIL_THE_CARD_IS_ASKED_AGAIN,
+        (false, true, _) => WHILE_THE_PAGE_ARRIVES,
+        (false, false, true) => UNSEEN_HEARTBEAT,
+        (false, false, false) => HEARTBEAT,
+    }
+}
+
 /// How long the driver may wait before turning the page again, given how long
 /// until a pointer position held back from the page is due. A position that waits
 /// for the safety net is a hover that arrives a quarter of a second late.
@@ -3146,6 +3182,29 @@ mod tests {
             said > px(0.),
             "and nothing at all is what it said when this went wrong"
         );
+    }
+
+    /// A minimised or fully covered window leaves its tab the active one, so the
+    /// tab alone does not say whether anybody can see the page.
+    #[cfg(feature = "servo")]
+    #[gpui::test]
+    async fn a_page_in_a_hidden_window_goes_to_the_slow_rate(cx: &mut TestAppContext) {
+        let (frame, cx) = a_page_frame(a_page_showing(nothing_in_particular()), cx).await;
+        let rate = |cx: &mut VisualTestContext| {
+            let preview = frame.read_with(cx, |frame, _| frame.preview.clone());
+            preview.update_in(cx, |preview, window, _| {
+                heartbeat_for(false, false, preview.is_out_of_sight(window))
+            })
+        };
+        assert_eq!(rate(cx), HEARTBEAT);
+
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        cx.run_until_parked();
+        assert_eq!(rate(cx), UNSEEN_HEARTBEAT);
+
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        cx.run_until_parked();
+        assert_eq!(rate(cx), HEARTBEAT);
     }
 
     /// A page shown as a device has to really be laid out at that size -- the

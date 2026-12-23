@@ -1442,7 +1442,7 @@ mod tests {
             let pieces = nested_queries_at(text, cursor, Some(&dialect));
             assert!(!pieces.is_empty(), "{text:?} at {marker:?}");
             for piece in pieces {
-                let sql = &text[piece.range.clone()];
+                let sql = &text[piece.range];
                 let tokens = Tokenizer::new(&dialect, sql)
                     .tokenize_with_location()
                     .expect("tokens");
@@ -1607,7 +1607,7 @@ mod tests {
                         continue;
                     }
                     for piece in nested_queries_at(text, cursor, Some(dialect.as_ref())) {
-                        let offered = &text[piece.range.clone()];
+                        let offered = &text[piece.range];
                         let Some(Statement::Query(read)) = statement_of(offered, dialect.as_ref())
                         else {
                             panic!("{text:?} at {cursor}: {offered:?} is not one query");
@@ -1622,7 +1622,7 @@ mod tests {
                             "{text:?} at {cursor}: {offered:?} is not a query of the statement"
                         );
                         assert!(
-                            Statement::Query(read.clone()) != statement,
+                            Statement::Query(read) != statement,
                             "{text:?} at {cursor}: the statement is offered as a piece of itself"
                         );
                     }

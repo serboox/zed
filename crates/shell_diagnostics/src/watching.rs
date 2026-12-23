@@ -1,11 +1,14 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity, actions};
+use gpui::{App, AsyncApp, Entity, WeakEntity, actions};
 use language::{Buffer, DiagnosticSourceKind};
 use project::Project;
-use project::buffer_store::BufferStoreEvent;
+use workspace::open_file_checks::{
+    ChecksInFlight, LARGEST_FILE_CHECKED, check_in_turn, watch_open_files,
+};
 
 use crate::what_shellcheck_reported;
 
@@ -36,6 +39,10 @@ const SHELL_LANGUAGE: &str = "Shell Script";
 const NOTHING_FOUND: i32 = 0;
 const SOMETHING_FOUND: i32 = 1;
 
+/// Idle time after a save before the file is checked, which collapses the burst
+/// one save arrives as: a format-on-save write, then the buffer's own.
+const SETTLE: Duration = Duration::from_millis(100);
+
 /// Reports what shellcheck says about every open shell script in one
 /// workspace, after each save -- but only where no language server is doing
 /// it already.
@@ -47,38 +54,20 @@ const SOMETHING_FOUND: i32 = 1;
 /// and needs no setting to say so.
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
-        let project = workspace.project().clone();
-
-        // Every buffer already open, and every one opened later. Collected
-        // first: reading the store borrows the context that watching one
-        // needs mutably.
-        let already_open: Vec<Entity<Buffer>> =
-            project.read(cx).buffer_store().read(cx).buffers().collect();
-        for buffer in already_open {
-            watch_one(&project, &buffer, cx);
-            check_one(&project, &buffer, cx);
-        }
-
-        let buffer_store = project.read(cx).buffer_store().clone();
-        cx.subscribe(&buffer_store, {
+        let project = workspace.project().downgrade();
+        let in_flight = ChecksInFlight::default();
+        watch_open_files(workspace, cx, {
             let project = project.clone();
-            move |_: &mut workspace::Workspace, _, event, cx| {
-                if let BufferStoreEvent::BufferAdded(buffer) = event {
-                    watch_one(&project, buffer, cx);
-                    check_one(&project, buffer, cx);
-                }
+            let in_flight = in_flight.clone();
+            move |buffer, cx| {
+                watch_one(&project, buffer, &in_flight, cx);
+                check_one(&project, buffer, &in_flight, cx);
             }
-        })
-        .detach();
+        });
 
-        workspace.register_action({
-            let project = project.clone();
-            move |_, _: &Check, _, cx| {
-                let open: Vec<Entity<Buffer>> =
-                    project.read(cx).buffer_store().read(cx).buffers().collect();
-                for buffer in open {
-                    check_one(&project, &buffer, cx);
-                }
+        workspace.register_action(move |workspace, _: &Check, _, cx| {
+            for buffer in workspace.open_files(cx) {
+                check_one(&project, &buffer, &in_flight, cx);
             }
         });
     })
@@ -94,18 +83,21 @@ pub fn init(cx: &mut App) {
 /// checked before there is anything to check it as, and the reader would see
 /// nothing until their first save.
 fn watch_one(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
+    in_flight: &ChecksInFlight,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
+    in_flight.stop_when_closed(buffer, cx);
     cx.subscribe(buffer, {
         let project = project.clone();
+        let in_flight = in_flight.clone();
         move |_: &mut workspace::Workspace, buffer, event, cx| {
             if matches!(
                 event,
                 language::BufferEvent::Saved | language::BufferEvent::LanguageChanged(_)
             ) {
-                check_one(&project, &buffer, cx);
+                check_one(&project, &buffer, &in_flight, cx);
             }
         }
     })
@@ -113,10 +105,14 @@ fn watch_one(
 }
 
 fn check_one(
-    project: &Entity<Project>,
+    project: &WeakEntity<Project>,
     buffer: &Entity<Buffer>,
+    in_flight: &ChecksInFlight,
     cx: &mut gpui::Context<workspace::Workspace>,
 ) {
+    let Some(open_project) = project.upgrade() else {
+        return;
+    };
     // Asked here rather than before subscribing: a buffer's language is often
     // settled after the store reports it added, so a check made once at
     // subscription time misses the first file of a session entirely -- which
@@ -124,10 +120,13 @@ fn check_one(
     if !is_a_shell_script(buffer, cx) {
         return;
     }
-    let Some((path, project_root)) = local_path_and_root(project, buffer, cx) else {
+    let Some((path, project_root)) = local_path_and_root(&open_project, buffer, cx) else {
         return;
     };
-    let lsp_store = project.read(cx).lsp_store();
+    if buffer.read(cx).len() > LARGEST_FILE_CHECKED {
+        return;
+    }
+    let lsp_store = open_project.read(cx).lsp_store();
     // Nested this way round because the check needs the buffer and the
     // application both, and the buffer's own update is what hands over one
     // without holding the other.
@@ -141,15 +140,16 @@ fn check_one(
     if served {
         return;
     }
-    let project = project.downgrade();
-    cx.spawn(async move |_, cx| {
-        let found = match cx
-            .background_spawn({
-                let path = path.clone();
-                async move { ask_shellcheck(&path, &project_root).await }
-            })
-            .await
-        {
+    let file = buffer.entity_id();
+    let project = project.clone();
+    let check = cx.spawn(async move |workspace, cx| {
+        cx.background_executor().timer(SETTLE).await;
+        let asked = {
+            let path = path.clone();
+            let check = async move { ask_shellcheck(&path, &project_root).await };
+            check_in_turn(&workspace, file, check, cx).await
+        };
+        let found = match asked {
             Ok(found) => found,
             Err(error) => {
                 // A machine with no shellcheck anywhere is the ordinary case
@@ -163,8 +163,8 @@ fn check_one(
         if let Err(error) = show(&project, path, found, cx) {
             log::warn!("showing what shellcheck said: {error:#}");
         }
-    })
-    .detach();
+    });
+    in_flight.replace(file, check);
 }
 
 fn is_a_shell_script(buffer: &Entity<Buffer>, cx: &App) -> bool {
@@ -262,6 +262,7 @@ async fn ask_shellcheck(path: &Path, project_root: &Path) -> Result<Vec<lsp::Dia
     .context("shellcheck is not in this project or on PATH")?;
     let asked = smol::process::Command::new(&shellcheck)
         .current_dir(directory)
+        .kill_on_drop(true)
         .args(["--format=json1", named])
         // Kept off the terminal: the reader asked for diagnostics, not for a
         // lint log, and shellcheck's own errors go to stderr.

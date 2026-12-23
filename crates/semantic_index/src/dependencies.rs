@@ -488,7 +488,7 @@ struct HeadersReached {
     is_too_much: bool,
     /// The names already looked for among all of `files`.
     asked: HashSet<String>,
-    readable: HashMap<&'static str, Readable>,
+    readable: HashMap<&'static str, &'static Readable>,
 }
 
 /// The file or the package a name is written in, on the way from package to
@@ -993,7 +993,7 @@ impl Dependencies {
         key: &str,
         store: &Symbols,
         files: &[SourceFile],
-        readable: &mut HashMap<&'static str, Readable>,
+        readable: &mut HashMap<&'static str, &'static Readable>,
     ) -> Result<bool> {
         let not_read_yet = || -> Result<Vec<SourceFile>> {
             let mut found = Vec::new();
@@ -1206,7 +1206,7 @@ impl Dependencies {
         package: &str,
     ) -> Option<PathBuf> {
         let mut archives = Vec::new();
-        for root in &sources.maven {
+        if let Some(root) = &sources.maven {
             // The group is the head of the package for most of what is
             // published, and `com` alone is every company there is.
             let mut group = root.clone();
@@ -1215,7 +1215,7 @@ impl Dependencies {
             }
             source_archives_under(&group, 6, &mut archives);
         }
-        for root in &sources.gradle {
+        if let Some(root) = &sources.gradle {
             let head: Vec<&str> = package.split('.').take(2).collect();
             let head = head.join(".");
             for group in directories_in(root) {
@@ -1559,7 +1559,7 @@ fn read_all(
     root: &Path,
     of_a_package_in: &'static str,
     files: &[SourceFile],
-    readable: &mut HashMap<&'static str, Readable>,
+    readable: &mut HashMap<&'static str, &'static Readable>,
 ) -> Result<Vec<ReadFile>> {
     let mut to_read = Vec::with_capacity(files.len());
     for file in files {

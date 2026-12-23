@@ -694,6 +694,14 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "these tests wait for real threads and have no GPUI executor"
+    )]
+    fn real_time(duration: Duration) -> smol::Timer {
+        smol::Timer::after(duration)
+    }
+
     #[test]
     fn on_runtime_drives_future_without_ambient_tokio() {
         // Plain block_on: no ambient Tokio runtime, mirroring GPUI's executor.
@@ -1119,7 +1127,7 @@ mod tests {
             let slow_down = self.slow_down;
             Box::pin(async move {
                 if let Some(slow_down) = slow_down {
-                    smol::Timer::after(slow_down).await;
+                    real_time(slow_down).await;
                 }
                 Ok(())
             })
@@ -1163,7 +1171,7 @@ mod tests {
         // write is what fits in between.
         futures::executor::block_on(async {
             let stream = provider.execute_query_streaming("db", "SELECT 1", &mut sink);
-            let patience = smol::Timer::after(Duration::from_millis(500));
+            let patience = real_time(Duration::from_millis(500));
             futures::pin_mut!(stream);
             let raced = futures::future::select(stream, patience).await;
             assert!(matches!(raced, futures::future::Either::Right(_)));
@@ -1241,13 +1249,13 @@ mod tests {
             .collect();
         futures::executor::block_on(async {
             for stream in &mut stalled {
-                let patience = smol::Timer::after(Duration::from_millis(200));
+                let patience = real_time(Duration::from_millis(200));
                 let raced = futures::future::select(stream.as_mut(), patience).await;
                 assert!(matches!(raced, futures::future::Either::Right(_)));
             }
             let answer = futures::future::select(
                 Box::pin(provider.ping()),
-                smol::Timer::after(Duration::from_secs(5)),
+                real_time(Duration::from_secs(5)),
             )
             .await;
             assert!(matches!(answer, futures::future::Either::Left((Ok(()), _))));

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 mod fixing;
+mod packages;
 mod watching;
 
 pub use watching::{Check, init};

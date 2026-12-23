@@ -1,5 +1,6 @@
 use crate::db_migration::ConnectionSecrets;
 use crate::query_runs::{CancelReport, QueryCancelled, RunningQueries, RunningQuery};
+use crate::tracked::Tracked;
 use anyhow::{Context as _, Result};
 use credentials_provider::CredentialsProvider;
 use db_client::{
@@ -39,6 +40,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,7 +50,12 @@ const MAX_QUERY_HISTORY: usize = 100;
 const CONNECTIONS_FILE: &str = "db_connections.json";
 const RUN_CONFIGS_FILE: &str = "db_run_configs.json";
 const DDL_CACHE_FILE: &str = "db_ddl_cache.json";
-const SCHEMA_CACHE_FILE: &str = "db_schema_cache.json";
+/// One file per connection, named after its id.
+const SCHEMA_CACHE_DIRECTORY: &str = "db_schema_cache";
+/// The one file older editors keep every connection in. An editor that does not
+/// find it reads the schemas from the servers again, and one that writes it is
+/// caught up with by `load_schema_cache`.
+const SINGLE_SCHEMA_CACHE_FILE: &str = "db_schema_cache.json";
 
 /// Upper bounds for the background full-schema prefetch so a huge server does
 /// not stall the worker or balloon memory. Beyond these the rest stays lazy.
@@ -90,7 +97,7 @@ struct SchemaCache {
     #[serde(default)]
     views: HashMap<String, Vec<String>>,
     #[serde(default)]
-    columns: HashMap<String, HashMap<String, Vec<ColumnInfo>>>,
+    columns: HashMap<String, HashMap<String, Arc<[ColumnInfo]>>>,
     /// Unix-epoch milliseconds when this snapshot was captured, so the panel
     /// can show how stale it is. `None` for a cache written before this field
     /// existed -- the freshness affordance simply stays quiet for those.
@@ -226,7 +233,7 @@ fn redact_password(config: &ConnectionConfig) -> ConnectionConfig {
 /// Whether `text` could change data, read in the connection's own language:
 /// a MongoDB or Redis command is not SQL, and reading it as SQL refuses every
 /// one of them, reads included.
-fn writes(driver: DatabaseDriver, text: &str) -> bool {
+pub(crate) fn writes(driver: DatabaseDriver, text: &str) -> bool {
     match driver {
         DatabaseDriver::MongoDB => db_client::mongo_provider::check_read_only(text).is_err(),
         DatabaseDriver::Redis => db_client::read_only::check_redis(text).is_err(),
@@ -249,6 +256,13 @@ fn writes(driver: DatabaseDriver, text: &str) -> bool {
         | DatabaseDriver::Snowflake
         | DatabaseDriver::BigQuery => crate::db_agent_tools::requires_confirmation(text, driver),
     }
+}
+
+/// Whether running `text` once more could change something once more. Stricter than
+/// [`writes`], which takes `SELECT nextval('s')` for a read: it is asked before the
+/// client repeats a statement that nobody asked it to repeat.
+pub(crate) fn may_change_something(driver: DatabaseDriver, text: &str) -> bool {
+    writes(driver, text) || db_client::read_only::does_more_than_it_says(driver, text)
 }
 
 /// Puts the provider of a read-only connection behind one that does not write.
@@ -374,7 +388,7 @@ pub struct ActiveConnection {
     pub db_procedures: HashMap<String, Vec<ProcedureInfo>>,
     pub db_sequences: HashMap<String, Vec<SequenceInfo>>,
     pub db_events: HashMap<String, Vec<EventInfo>>,
-    pub expanded_tables: HashMap<(String, String), Vec<ColumnInfo>>,
+    pub expanded_tables: HashMap<(String, String), Arc<[ColumnInfo]>>,
     pub table_indexes: HashMap<(String, String), Vec<IndexInfo>>,
     pub table_fks: HashMap<(String, String), Vec<FkInfo>>,
     pub table_triggers: HashMap<(String, String), Vec<TriggerInfo>>,
@@ -448,13 +462,19 @@ enum ActiveTunnel {
 }
 
 pub struct DatabaseStore {
-    pub connections: Vec<ActiveConnection>,
-    pub folders: Vec<Folder>,
+    pub connections: Tracked<Vec<ActiveConnection>>,
+    pub folders: Tracked<Vec<Folder>>,
     pub query_history: Vec<String>,
     pub active_connection_id: Option<ConnectionId>,
     tunnels: HashMap<ConnectionId, ActiveTunnel>,
     ddl_cache: HashMap<ConnectionId, DdlCache>,
-    schema_cache: HashMap<ConnectionId, SchemaCache>,
+    schema_cache: HashMap<ConnectionId, Arc<SchemaCache>>,
+    /// Where the snapshots are kept, or `None` under test, which must not touch
+    /// the reader's own.
+    schema_cache_directory: Option<PathBuf>,
+    /// The last change made to that directory. Each one waits for the one before
+    /// it, so a slow write cannot land after a later one.
+    schema_cache_writes: Task<()>,
     prefetching_schema: HashSet<ConnectionId>,
     /// (tables introspected so far, planned total) for a connection whose
     /// prefetch has reached the column-loading phase -- see
@@ -800,6 +820,9 @@ impl DatabaseStore {
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let schema_cache_directory = (!cfg!(test)).then(schema_cache_directory_path);
+        let mut schema_cache_writes = Task::ready(());
+
         // Skip disk load under test: it would read the user's real config dir
         // (non-hermetic) and auto-connect, which drives Tokio work whose
         // cross-thread wakes trip GPUI's deterministic test scheduler.
@@ -850,7 +873,7 @@ impl DatabaseStore {
                         .collect();
 
                     this.update(cx, |store, cx| {
-                        store.folders = folders;
+                        *store.folders = folders;
                         for config in configs {
                             store.connections.push(ActiveConnection::new(config));
                         }
@@ -883,14 +906,27 @@ impl DatabaseStore {
             })
             .detach();
 
+            // Reading may also write, when it splits up the file older editors
+            // kept, so it takes its place in the queue of writes.
+            let (loaded, when_loaded) = oneshot::channel();
+            if let Some(directory) = schema_cache_directory.clone() {
+                schema_cache_writes = cx.background_executor().spawn(async move {
+                    let single_file = single_schema_cache_file_path();
+                    let (cache, to_split_up) = load_schema_cache(&directory, &single_file);
+                    // Before splitting up, so that nobody waits for the disk.
+                    loaded.send(cache.clone()).ok();
+                    if let Some(ids) = to_split_up {
+                        split_up_single_schema_cache_file(&directory, &single_file, &cache, &ids);
+                    }
+                });
+            }
             cx.spawn(async move |this, cx| {
-                let cache = cx
-                    .background_executor()
-                    .spawn(async { load_schema_cache_from_disk() })
-                    .await;
+                let cache = when_loaded.await.unwrap_or_default();
                 if !cache.is_empty() {
                     this.update(cx, |store, cx| {
-                        store.schema_cache = cache;
+                        for (id, snapshot) in cache {
+                            store.schema_cache.entry(id).or_insert(snapshot);
+                        }
                         // Connections may already be loaded; fill their empty maps
                         // so completion is rich before any connect happens.
                         store.hydrate_schema_caches();
@@ -966,13 +1002,15 @@ impl DatabaseStore {
 
         Self {
             connections_loaded: cfg!(test),
-            connections: Vec::new(),
-            folders: Vec::new(),
+            connections: Tracked::default(),
+            folders: Tracked::default(),
             query_history: Vec::new(),
             active_connection_id: None,
             tunnels: HashMap::new(),
             ddl_cache: HashMap::new(),
             schema_cache: HashMap::new(),
+            schema_cache_directory,
+            schema_cache_writes,
             prefetching_schema: HashSet::new(),
             schema_load_progress: HashMap::new(),
             schema_load_errors: HashMap::new(),
@@ -994,11 +1032,30 @@ impl DatabaseStore {
             .detach();
     }
 
-    fn persist_schema_cache(&self, cx: &mut Context<Self>) {
-        let cache = self.schema_cache.clone();
-        cx.background_executor()
-            .spawn(async move { save_schema_cache_to_disk(&cache).log_err() })
-            .detach();
+    /// Writes the snapshot of one connection, off the UI thread.
+    fn persist_schema_snapshot(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.schema_cache.get(&id).cloned() else {
+            return;
+        };
+        self.change_schema_cache_directory(
+            move |directory| save_schema_snapshot(directory, id, &snapshot),
+            cx,
+        );
+    }
+
+    fn change_schema_cache_directory(
+        &mut self,
+        change: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(directory) = self.schema_cache_directory.clone() else {
+            return;
+        };
+        let earlier = std::mem::replace(&mut self.schema_cache_writes, Task::ready(()));
+        self.schema_cache_writes = cx.background_executor().spawn(async move {
+            earlier.await;
+            change(&directory).log_err();
+        });
     }
 
     fn persist_run_configurations(&self, cx: &mut Context<Self>) {
@@ -1054,12 +1111,11 @@ impl DatabaseStore {
     }
 
     fn hydrate_schema_caches_of(&mut self, only: Option<ConnectionId>) {
-        let cache = std::mem::take(&mut self.schema_cache);
-        for conn in &mut self.connections {
+        for conn in self.connections.iter_mut() {
             if only.is_some_and(|id| id != conn.config.id) {
                 continue;
             }
-            let Some(snapshot) = cache.get(&conn.config.id) else {
+            let Some(snapshot) = self.schema_cache.get(&conn.config.id) else {
                 continue;
             };
             if conn.databases.is_none() && !snapshot.databases.is_empty() {
@@ -1083,7 +1139,6 @@ impl DatabaseStore {
                 }
             }
         }
-        self.schema_cache = cache;
     }
 
     /// Loads the full schema (every database, its tables/views, and the columns
@@ -1234,11 +1289,14 @@ impl DatabaseStore {
                     // three hundred tables is a minute of talking through the one
                     // connection the reader's queries need.
                     while_the_reader_is_busy(&this, id, cx).await;
-                    let columns: HashMap<String, Vec<ColumnInfo>> = provider
+                    let columns: HashMap<String, Arc<[ColumnInfo]>> = provider
                         .describe_database(database, &wanted)
                         .await
                         .log_err()
-                        .unwrap_or_default();
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(table, columns)| (table, columns.into()))
+                        .collect();
                     tables_introspected += wanted.len();
                     if tables_planned > 0 {
                         this.update(cx, |store, cx| {
@@ -1298,8 +1356,8 @@ impl DatabaseStore {
                             }
                         }
                     }
-                    store.schema_cache.insert(id, cache);
-                    store.persist_schema_cache(cx);
+                    store.schema_cache.insert(id, Arc::new(cache));
+                    store.persist_schema_snapshot(id, cx);
                     store.schema_load_errors.remove(&id);
                     cx.emit(DatabaseStoreEvent::SchemaChanged);
                     cx.notify();
@@ -1388,7 +1446,7 @@ impl DatabaseStore {
             }
             if let Some(tables_columns) = cache.columns.get(&db.name) {
                 for (table_name, columns) in tables_columns {
-                    for column in columns {
+                    for column in columns.iter() {
                         objects.push(SchemaObjectRef {
                             kind: SchemaObjectKind::Column,
                             database: db.name.clone(),
@@ -1414,13 +1472,13 @@ impl DatabaseStore {
 
     /// Cached column info for one table, read only from what
     /// `prefetch_full_schema` already loaded -- never issues a query itself.
-    /// Returns an empty vec if the table hasn't been cached yet.
+    /// Returns nothing if the table hasn't been cached yet.
     pub fn cached_table_columns(
         &self,
         id: ConnectionId,
         database: &str,
         table: &str,
-    ) -> Vec<ColumnInfo> {
+    ) -> Arc<[ColumnInfo]> {
         self.schema_cache
             .get(&id)
             .and_then(|cache| cache.columns.get(database))
@@ -2666,7 +2724,7 @@ impl DatabaseStore {
                     return;
                 };
                 let key = (database, table);
-                conn.expanded_tables.insert(key.clone(), columns);
+                conn.expanded_tables.insert(key.clone(), columns.into());
                 conn.table_indexes.insert(key.clone(), indexes);
                 conn.table_fks.insert(key.clone(), fks);
                 conn.table_triggers.insert(key, triggers);
@@ -2804,7 +2862,8 @@ impl DatabaseStore {
                     return;
                 };
                 if let Some(columns) = columns {
-                    conn.expanded_tables.insert((database, table), columns);
+                    conn.expanded_tables
+                        .insert((database, table), columns.into());
                     cx.emit(DatabaseStoreEvent::SchemaChanged);
                     cx.notify();
                 }
@@ -2843,7 +2902,10 @@ impl DatabaseStore {
             self.persist_ddl_cache(cx);
         }
         if self.schema_cache.remove(&id).is_some() {
-            self.persist_schema_cache(cx);
+            self.change_schema_cache_directory(
+                move |directory| remove_schema_snapshot(directory, id),
+                cx,
+            );
         }
         self.prefetch_full_schema(id, cx)
     }
@@ -2851,7 +2913,7 @@ impl DatabaseStore {
     /// Folds every connection's schema by clearing the expanded database/table
     /// sets. The cached metadata is kept so re-expanding is instant.
     pub fn collapse_all_schema(&mut self, cx: &mut Context<Self>) {
-        for conn in &mut self.connections {
+        for conn in self.connections.iter_mut() {
             conn.expanded_database_set.clear();
             conn.expanded_table_set.clear();
         }
@@ -2863,7 +2925,7 @@ impl DatabaseStore {
     /// are not expanded, so this stays bounded by the number of databases.
     pub fn expand_all_databases(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let mut to_fetch: Vec<(ConnectionId, u64, String, Arc<dyn DbProvider>)> = Vec::new();
-        for conn in &mut self.connections {
+        for conn in self.connections.iter_mut() {
             let Some(databases) = conn.databases.clone() else {
                 continue;
             };
@@ -2874,7 +2936,7 @@ impl DatabaseStore {
                 if !conn.expanded_databases.contains_key(&db.name)
                     && let Some(provider) = provider.clone()
                 {
-                    to_fetch.push((conn.config.id, epoch, db.name.clone(), provider));
+                    to_fetch.push((conn.config.id, epoch, db.name, provider));
                 }
             }
         }
@@ -3707,22 +3769,125 @@ fn worth_reading_the_schema_again(held: Option<(Option<i64>, bool)>, now: System
     }
 }
 
-fn schema_cache_file_path() -> std::path::PathBuf {
-    paths::config_dir().join(SCHEMA_CACHE_FILE)
+fn schema_cache_directory_path() -> PathBuf {
+    paths::config_dir().join(SCHEMA_CACHE_DIRECTORY)
 }
 
-/// Loads the persisted schema cache, returning an empty map when the file is
-/// missing or unreadable so a corrupt cache never blocks startup.
-fn load_schema_cache_from_disk() -> HashMap<ConnectionId, SchemaCache> {
-    let Ok(bytes) = std::fs::read(schema_cache_file_path()) else {
-        return HashMap::new();
+fn single_schema_cache_file_path() -> PathBuf {
+    paths::config_dir().join(SINGLE_SCHEMA_CACHE_FILE)
+}
+
+fn schema_snapshot_path(directory: &Path, id: ConnectionId) -> PathBuf {
+    directory.join(format!("{id}.json"))
+}
+
+/// Loads the persisted schema snapshots. One that is missing or unreadable is
+/// left out, so a corrupt cache never blocks startup.
+///
+/// Where `single_file` exists, what it holds is used too unless the connection
+/// has a newer snapshot of its own, and the ids taken from it are returned for
+/// `split_up_single_schema_cache_file`.
+fn load_schema_cache(
+    directory: &Path,
+    single_file: &Path,
+) -> (
+    HashMap<ConnectionId, Arc<SchemaCache>>,
+    Option<Vec<ConnectionId>>,
+) {
+    let mut cache = read_schema_snapshots(directory);
+    let Ok(bytes) = std::fs::read(single_file) else {
+        return (cache, None);
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    let Some(from_single_file) =
+        serde_json::from_slice::<HashMap<ConnectionId, SchemaCache>>(&bytes).log_err()
+    else {
+        return (cache, None);
+    };
+    let mut taken = Vec::new();
+    for (id, snapshot) in from_single_file {
+        let is_held = cache
+            .get(&id)
+            .is_some_and(|held| held.cached_at_unix_ms >= snapshot.cached_at_unix_ms);
+        if !is_held {
+            cache.insert(id, Arc::new(snapshot));
+            taken.push(id);
+        }
+    }
+    (cache, Some(taken))
 }
 
-fn save_schema_cache_to_disk(cache: &HashMap<ConnectionId, SchemaCache>) -> Result<()> {
-    let json = serde_json::to_vec_pretty(cache)?;
-    std::fs::write(schema_cache_file_path(), json)?;
+/// Gives each of `ids` a file of its own and then removes `single_file`. It goes
+/// last, once the rest is safely on disk, so a crash in between leaves it to be
+/// split up again.
+fn split_up_single_schema_cache_file(
+    directory: &Path,
+    single_file: &Path,
+    cache: &HashMap<ConnectionId, Arc<SchemaCache>>,
+    ids: &[ConnectionId],
+) {
+    let mut all_saved = true;
+    for id in ids {
+        if let Some(snapshot) = cache.get(id) {
+            all_saved &= save_schema_snapshot(directory, *id, snapshot)
+                .log_err()
+                .is_some();
+        }
+    }
+    if all_saved && sync_directory(directory).log_err().is_some() {
+        std::fs::remove_file(single_file).log_err();
+    }
+}
+
+fn read_schema_snapshots(directory: &Path) -> HashMap<ConnectionId, Arc<SchemaCache>> {
+    let mut cache = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return cache;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse::<ConnectionId>().ok())
+        else {
+            continue;
+        };
+        let snapshot = std::fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(serde_json::from_slice::<SchemaCache>(&bytes)?));
+        if let Some(snapshot) = snapshot.log_err() {
+            cache.insert(id, Arc::new(snapshot));
+        }
+    }
+    cache
+}
+
+/// Replaces the snapshot of one connection in one step: a crash leaves either
+/// the old one or the new one.
+fn save_schema_snapshot(directory: &Path, id: ConnectionId, snapshot: &SchemaCache) -> Result<()> {
+    std::fs::create_dir_all(directory)?;
+    zed_credentials_provider::replace_file(
+        &schema_snapshot_path(directory, id),
+        &serde_json::to_vec(snapshot)?,
+    )
+}
+
+fn remove_schema_snapshot(directory: &Path, id: ConnectionId) -> Result<()> {
+    match std::fs::remove_file(schema_snapshot_path(directory, id)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Makes the renames in `directory` survive a power cut. Only Unix can open a
+/// directory to ask for that.
+fn sync_directory(directory: &Path) -> Result<()> {
+    if cfg!(unix) && directory.exists() {
+        std::fs::File::open(directory)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -5333,14 +5498,14 @@ mod tests {
         );
         entry.columns.entry("shop".into()).or_default().insert(
             "users".into(),
-            vec![ColumnInfo {
+            Arc::from([ColumnInfo {
                 name: "id".into(),
                 data_type: "int".into(),
                 is_nullable: false,
                 column_key: Some("PRI".into()),
                 default_value: None,
                 extra: String::new(),
-            }],
+            }]),
         );
 
         let bytes = serde_json::to_vec(&cache).expect("serialize");
@@ -5368,6 +5533,201 @@ mod tests {
                 .map(|c| c.name.as_str()),
             Some("id")
         );
+    }
+
+    /// A directory of its own for one test, removed when the test ends.
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("db_schema_cache_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn snapshots(&self) -> PathBuf {
+            self.0.join(SCHEMA_CACHE_DIRECTORY)
+        }
+
+        fn single_file(&self) -> PathBuf {
+            self.0.join(SINGLE_SCHEMA_CACHE_FILE)
+        }
+
+        fn load(&self) -> HashMap<ConnectionId, Arc<SchemaCache>> {
+            let (cache, to_split_up) = load_schema_cache(&self.snapshots(), &self.single_file());
+            if let Some(ids) = to_split_up {
+                split_up_single_schema_cache_file(
+                    &self.snapshots(),
+                    &self.single_file(),
+                    &cache,
+                    &ids,
+                );
+            }
+            cache
+        }
+
+        /// The way an editor from before one file per connection writes it.
+        fn write_single_file(&self, cache: &HashMap<ConnectionId, SchemaCache>) {
+            std::fs::write(
+                self.single_file(),
+                serde_json::to_vec_pretty(cache).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).log_err();
+        }
+    }
+
+    fn snapshot_with_database(name: &str, cached_at_unix_ms: Option<i64>) -> SchemaCache {
+        SchemaCache {
+            databases: vec![DatabaseInfo { name: name.into() }],
+            cached_at_unix_ms,
+            ..Default::default()
+        }
+    }
+
+    fn database_names(cache: &HashMap<ConnectionId, Arc<SchemaCache>>) -> BTreeMap<String, String> {
+        cache
+            .iter()
+            .map(|(id, snapshot)| (id.to_string(), snapshot.databases[0].name.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn the_single_schema_cache_file_is_split_up_once_and_loses_nothing() {
+        let root = TestDirectory::new();
+        let [interrupted, plain, undated] = [(); 3].map(|()| uuid::Uuid::new_v4());
+        root.write_single_file(&HashMap::from([
+            (interrupted, snapshot_with_database("stale", Some(100))),
+            (plain, snapshot_with_database("plain", Some(100))),
+            (undated, snapshot_with_database("undated", None)),
+        ]));
+        // As after a crash halfway, and a schema read since.
+        save_schema_snapshot(
+            &root.snapshots(),
+            interrupted,
+            &snapshot_with_database("fresh", Some(200)),
+        )
+        .unwrap();
+
+        // Loading alone removes nothing: a crash right after it costs nothing.
+        load_schema_cache(&root.snapshots(), &root.single_file());
+        assert!(root.single_file().exists());
+
+        let expected = BTreeMap::from([
+            (interrupted.to_string(), "fresh".to_string()),
+            (plain.to_string(), "plain".to_string()),
+            (undated.to_string(), "undated".to_string()),
+        ]);
+        assert_eq!(database_names(&root.load()), expected);
+        assert!(!root.single_file().exists(), "it is split up only once");
+        assert_eq!(database_names(&root.load()), expected);
+
+        // An older editor run in between leaves the single file again.
+        root.write_single_file(&HashMap::from([
+            (interrupted, snapshot_with_database("older", Some(150))),
+            (plain, snapshot_with_database("newer", Some(300))),
+        ]));
+        let names = database_names(&root.load());
+        assert_eq!(names[&interrupted.to_string()], "fresh");
+        assert_eq!(names[&plain.to_string()], "newer");
+        assert_eq!(names[&undated.to_string()], "undated");
+    }
+
+    #[test]
+    fn a_single_schema_cache_file_that_cannot_be_split_up_is_kept() {
+        let root = TestDirectory::new();
+        let id = uuid::Uuid::new_v4();
+        root.write_single_file(&HashMap::from([(
+            id,
+            snapshot_with_database("shop", Some(100)),
+        )]));
+        std::fs::write(root.snapshots(), b"in the way of the directory").unwrap();
+
+        assert_eq!(root.load().len(), 1, "what it holds is still used");
+        assert!(root.single_file().exists());
+    }
+
+    #[test]
+    fn a_damaged_schema_snapshot_costs_only_its_own_connection() {
+        let root = TestDirectory::new();
+        let [damaged, sound] = [(); 2].map(|()| uuid::Uuid::new_v4());
+        for id in [damaged, sound] {
+            save_schema_snapshot(&root.snapshots(), id, &snapshot_with_database("shop", None))
+                .unwrap();
+        }
+        std::fs::write(schema_snapshot_path(&root.snapshots(), damaged), b"{\"dat").unwrap();
+        std::fs::write(root.snapshots().join("notes.json"), b"{}").unwrap();
+
+        let cache = root.load();
+        assert_eq!(cache.keys().collect::<Vec<_>>(), vec![&sound]);
+    }
+
+    #[gpui::test]
+    fn reading_a_schema_writes_only_the_file_of_its_connection(cx: &mut gpui::TestAppContext) {
+        let root = TestDirectory::new();
+        let store = cx.new(DatabaseStore::new);
+        let [first, second] = [(); 2].map(|()| ConnectionConfig::default());
+        let [first_id, second_id] = [first.id, second.id];
+        store.update(cx, |store, cx| {
+            store.schema_cache_directory = Some(root.snapshots());
+            store.add_connected_for_test(first, Arc::new(SchemaMockProvider), cx);
+            store.add_connected_for_test(second, Arc::new(SchemaMockProvider), cx);
+            store.prefetch_full_schema(first_id, cx).detach();
+        });
+        cx.run_until_parked();
+        let first_path = schema_snapshot_path(&root.snapshots(), first_id);
+        let second_path = schema_snapshot_path(&root.snapshots(), second_id);
+        assert!(first_path.exists());
+        assert!(!second_path.exists());
+
+        std::fs::write(&first_path, b"not to be written over").unwrap();
+        store.update(cx, |store, cx| {
+            store.prefetch_full_schema(second_id, cx).detach();
+        });
+        cx.run_until_parked();
+        assert!(second_path.exists());
+        assert_eq!(
+            std::fs::read(&first_path).unwrap(),
+            b"not to be written over"
+        );
+
+        // A refresh removes the file and then writes it, in that order.
+        store.update(cx, |store, cx| {
+            store.refresh_schema_cache(first_id, cx).detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(root.load().len(), 2);
+    }
+
+    #[gpui::test]
+    fn the_columns_of_a_table_are_held_once(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(DatabaseStore::new);
+        let config = ConnectionConfig::default();
+        let id = config.id;
+        store.update(cx, |store, cx| {
+            store.add_connected_for_test(config, Arc::new(SchemaMockProvider), cx);
+            store.prefetch_full_schema(id, cx).detach();
+        });
+        cx.run_until_parked();
+        // Also after a reset, which fills the connection from the snapshot.
+        for _ in 0..2 {
+            store.update(cx, |store, cx| {
+                let key = ("shop".to_string(), "users".to_string());
+                let shown = &store.connections[0].expanded_tables[&key];
+                assert!(!shown.is_empty());
+                assert!(Arc::ptr_eq(
+                    shown,
+                    &store.cached_table_columns(id, "shop", "users")
+                ));
+                store.disconnect(id, cx);
+            });
+        }
     }
 
     #[gpui::test]
@@ -5464,10 +5824,10 @@ mod tests {
         store.update(cx, |store, _| {
             store.schema_cache.insert(
                 id,
-                SchemaCache {
+                Arc::new(SchemaCache {
                     cached_at_unix_ms: Some(sixty_seconds_ago),
                     ..Default::default()
-                },
+                }),
             );
         });
         store.read_with(cx, |store, _| match store.schema_cache_status(id) {
@@ -5486,7 +5846,7 @@ mod tests {
         let store = cx.new(DatabaseStore::new);
         let id = ConnectionConfig::default().id;
         store.update(cx, |store, _| {
-            store.schema_cache.insert(id, SchemaCache::default());
+            store.schema_cache.insert(id, Arc::default());
         });
         store.read_with(cx, |store, _| {
             assert_eq!(
@@ -5814,6 +6174,51 @@ mod tests {
             DatabaseDriver::SqlServer,
             "SELECT [it's] FROM t"
         ));
+    }
+
+    #[test]
+    fn what_may_change_something_is_not_repeated() {
+        for (driver, text) in [
+            (DatabaseDriver::PostgreSQL, "SELECT nextval('s')"),
+            (DatabaseDriver::PostgreSQL, "SELECT pg_advisory_lock(1)"),
+            (DatabaseDriver::PostgreSQL, "UPDATE t SET a = a + 1"),
+            (
+                DatabaseDriver::PostgreSQL,
+                "WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone",
+            ),
+            (DatabaseDriver::MariaDb, "SELECT NEXT VALUE FOR s"),
+            (DatabaseDriver::SQLite, "DELETE FROM t RETURNING id"),
+            (DatabaseDriver::SqlServer, "SELECT NEXT VALUE FOR dbo.s"),
+            (DatabaseDriver::SqlServer, "SELECT 1 DELETE FROM t"),
+            (DatabaseDriver::MongoDB, "db.users.deleteOne({})"),
+            (DatabaseDriver::Redis, "INCR visits"),
+            (DatabaseDriver::Neo4j, "CREATE (n) RETURN n"),
+            (DatabaseDriver::Elasticsearch, "POST /orders/_doc\n{}"),
+            (DatabaseDriver::OpenSearch, "DELETE /orders"),
+        ] {
+            assert!(
+                super::may_change_something(driver, text),
+                "{driver}: {text}"
+            );
+        }
+        for (driver, text) in [
+            (
+                DatabaseDriver::PostgreSQL,
+                "-- by name\nSELECT name, count(*) FROM t GROUP BY name;",
+            ),
+            (DatabaseDriver::MySQL, "SHOW TABLES"),
+            (DatabaseDriver::SqlServer, "SELECT TOP 5 [update] FROM t"),
+            (DatabaseDriver::MongoDB, "db.users.find({})"),
+            (DatabaseDriver::Redis, "GET greeting"),
+            (DatabaseDriver::Neo4j, "MATCH (n) RETURN n"),
+            (DatabaseDriver::Elasticsearch, "GET /orders/_search"),
+            (DatabaseDriver::OpenSearch, "SELECT * FROM orders"),
+        ] {
+            assert!(
+                !super::may_change_something(driver, text),
+                "{driver}: {text}"
+            );
+        }
     }
 
     /// A read-only connection reads in its own language and still refuses a write,
@@ -6172,7 +6577,7 @@ mod tests {
             store.add_connected_for_test(config, Arc::new(SchemaMockProvider), cx);
             store.schema_cache.insert(
                 id,
-                SchemaCache {
+                Arc::new(SchemaCache {
                     databases: vec![db_client::DatabaseInfo {
                         name: "shop".to_string(),
                     }],
@@ -6180,7 +6585,7 @@ mod tests {
                     views: HashMap::default(),
                     columns: HashMap::default(),
                     cached_at_unix_ms: None,
-                },
+                }),
             );
             store.hydrate_schema_caches();
         });

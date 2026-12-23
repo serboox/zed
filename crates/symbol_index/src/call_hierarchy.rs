@@ -15,7 +15,7 @@ use util::ResultExt as _;
 use crate::index_semantics::{
     MOST_PLACES_WORTH_OPENING, language_of, name_from_line, names_bound_in, point_of, word_at,
 };
-use crate::{Definition, SymbolIndex};
+use crate::{Definition, Related, SymbolIndex};
 
 /// One end of a call the index worked out with no language server asked.
 ///
@@ -103,18 +103,35 @@ pub fn type_under(
     declares_a_type(&language, &called.kind).then_some(called)
 }
 
-/// The types `called` is built on, one step up.
-pub fn supertypes(index: &Entity<SymbolIndex>, called: &Called, cx: &App) -> Option<Vec<Called>> {
-    let index = index.read(cx);
-    let declared = index.declaration_of(called)?;
-    Some(as_called(index.supertypes_of(&declared)))
+/// The types `called` is built on, one step up. `None` where there is no index
+/// to ask, or `called` is no longer declared where it was.
+pub fn supertypes(
+    index: &Entity<SymbolIndex>,
+    called: &Called,
+    cx: &App,
+) -> Task<Option<Vec<Called>>> {
+    related_types(index, called, Related::Supertypes, cx)
 }
 
-/// The types built on `called`, one step down.
-pub fn subtypes(index: &Entity<SymbolIndex>, called: &Called, cx: &App) -> Option<Vec<Called>> {
-    let index = index.read(cx);
-    let declared = index.declaration_of(called)?;
-    Some(as_called(index.subtypes_of(&declared)))
+/// The types built on `called`, one step down. `None` as for [`supertypes`].
+pub fn subtypes(
+    index: &Entity<SymbolIndex>,
+    called: &Called,
+    cx: &App,
+) -> Task<Option<Vec<Called>>> {
+    related_types(index, called, Related::Subtypes, cx)
+}
+
+fn related_types(
+    index: &Entity<SymbolIndex>,
+    called: &Called,
+    related: Related,
+    cx: &App,
+) -> Task<Option<Vec<Called>>> {
+    let Some(looking) = index.read(cx).looking_for_related_types(called, related) else {
+        return Task::ready(None);
+    };
+    cx.background_spawn(async move { looking.found().log_err().flatten().map(as_called) })
 }
 
 fn as_called(found: Vec<(PathBuf, Definition)>) -> Vec<Called> {

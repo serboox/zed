@@ -291,9 +291,78 @@ pub(crate) fn read_over<'a>(
     all_files: &HashSet<String>,
     declared: impl Iterator<Item = (&'a str, &'a str, u32, u32)>,
 ) -> Result<ModuleTree> {
+    let mut files = Files {
+        root,
+        rust,
+        all_files,
+        already_read: HashMap::new(),
+    };
+    read_from(&mut files, declared)
+}
+
+/// The Rust files of a project, and what is known of them so far.
+pub(crate) struct Files<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) rust: &'a Readable,
+    /// Relative to the root.
+    pub(crate) all_files: &'a HashSet<String>,
+    /// A file that is not among these is read from the disk.
+    pub(crate) already_read: HashMap<String, InOneFile>,
+}
+
+impl Files<'_> {
+    fn read(&mut self, file: &str) -> Option<InOneFile> {
+        if let Some(read) = self.already_read.remove(file) {
+            return Some(read);
+        }
+        // A file that cannot be read leaves the tree without its `mod`
+        // declarations and its imports, so names in it and below it go
+        // unanswered. That loses answers rather than inventing them, which is
+        // why the walk goes on -- but it must not do so silently, or a hole in
+        // the tree reads as a decision.
+        let contents = match std::fs::read(self.root.join(file)) {
+            Ok(contents) => contents,
+            Err(error) => {
+                log::warn!(
+                    "the module tree cannot read {file}, so its imports are unknown: {error}"
+                );
+                return None;
+            }
+        };
+        let Some(tree) = parsed(&contents, &self.rust.grammar) else {
+            log::warn!("the module tree cannot parse {file}, so its imports are unknown");
+            return None;
+        };
+        Some(InOneFile::read(tree.root_node(), &contents))
+    }
+}
+
+/// All that a module tree takes from one file.
+#[derive(Debug)]
+pub(crate) struct InOneFile {
+    named: HashMap<String, String>,
+    globs: Vec<String>,
+    modules: Vec<DeclaredModule>,
+}
+
+impl InOneFile {
+    pub(crate) fn read(root: tree_sitter::Node, contents: &[u8]) -> Self {
+        let (named, globs) = imports_in(root, contents, "").settled();
+        Self {
+            named,
+            globs,
+            modules: modules_declared_in(root, contents),
+        }
+    }
+}
+
+pub(crate) fn read_from<'a>(
+    files: &mut Files,
+    declared: impl Iterator<Item = (&'a str, &'a str, u32, u32)>,
+) -> Result<ModuleTree> {
     let mut tree = ModuleTree::default();
-    for (crate_name, root_file) in crate_roots(root) {
-        if !all_files.contains(&root_file) {
+    for (crate_name, root_file) in crate_roots(files.root) {
+        if !files.all_files.contains(&root_file) {
             continue;
         }
         let mut reached = Vec::new();
@@ -305,9 +374,7 @@ pub(crate) fn read_over<'a>(
             .map(|(directory, _)| directory.to_string())
             .unwrap_or_default();
         walk_from(
-            root,
-            rust,
-            all_files,
+            files,
             &crate_name,
             "crate",
             &base,
@@ -328,9 +395,7 @@ pub(crate) fn read_over<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn walk_from(
-    root: &Path,
-    rust: &Readable,
-    all_files: &std::collections::HashSet<String>,
+    files: &mut Files,
     crate_name: &str,
     module_path: &str,
     // `base` is the directory a child module of this one is looked for in.
@@ -356,43 +421,24 @@ fn walk_from(
     );
     reached.push(file.to_string());
 
-    // A file that cannot be read leaves the tree without its `mod`
-    // declarations and its imports, so names in it and below it go
-    // unanswered. That loses answers rather than inventing them, which is
-    // why the walk goes on -- but it must not do so silently, or a hole in
-    // the tree reads as a decision.
-    let contents = match std::fs::read(root.join(file)) {
-        Ok(contents) => contents,
-        Err(error) => {
-            log::warn!("the module tree cannot read {file}, so its imports are unknown: {error}");
-            return;
-        }
-    };
-    let mut parser = tree_sitter::Parser::new();
-    if let Err(error) = parser.set_language(&rust.grammar) {
-        log::warn!("the module tree cannot use the Rust grammar: {error}");
+    let Some(InOneFile {
+        named,
+        globs,
+        modules,
+    }) = files.read(file)
+    else {
         return;
+    };
+    if !named.is_empty() {
+        tree.imports.insert(file.to_string(), named);
     }
-    let Some(tree_of_file) = parser.parse(&contents, None) else {
-        log::warn!("the module tree cannot parse {file}, so its imports are unknown");
-        return;
-    };
-    let brought_in = imports_in(tree_of_file.root_node(), &contents, "");
-    if !brought_in.is_empty() {
-        let (named, globs) = brought_in.settled();
-        if !named.is_empty() {
-            tree.imports.insert(file.to_string(), named);
-        }
-        if !globs.is_empty() {
-            tree.globs.insert(file.to_string(), globs);
-        }
+    if !globs.is_empty() {
+        tree.globs.insert(file.to_string(), globs);
     }
 
-    for declared in modules_declared_in(tree_of_file.root_node(), &contents) {
+    for declared in modules {
         walk_declared(
-            root,
-            rust,
-            all_files,
+            files,
             crate_name,
             module_path,
             base,
@@ -462,10 +508,6 @@ impl Brought {
             self.named.remove(name);
         }
         (self.named, self.globs)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.named.is_empty() && self.globs.is_empty()
     }
 }
 
@@ -640,9 +682,7 @@ fn one_use(node: tree_sitter::Node, contents: &[u8], prefix: &str) -> Brought {
 
 #[allow(clippy::too_many_arguments)]
 fn walk_declared(
-    root: &Path,
-    rust: &Readable,
-    all_files: &std::collections::HashSet<String>,
+    files: &mut Files,
     crate_name: &str,
     module_path: &str,
     base: &str,
@@ -657,18 +697,14 @@ fn walk_declared(
         // it declares in turn is looked for one directory further down.
         Some(nested) => {
             for one in nested {
-                walk_declared(
-                    root, rust, all_files, crate_name, &inside, &below, one, tree, reached,
-                );
+                walk_declared(files, crate_name, &inside, &below, one, tree, reached);
             }
         }
         // `mod name;` -- the module is another file, and its own children are
         // looked for in the directory named after it.
         None => {
-            if let Some(at) = a_module_file(base, &declared.name, all_files) {
-                walk_from(
-                    root, rust, all_files, crate_name, &inside, &below, &at, tree, reached,
-                );
+            if let Some(at) = a_module_file(base, &declared.name, files.all_files) {
+                walk_from(files, crate_name, &inside, &below, &at, tree, reached);
             }
         }
     }
@@ -683,6 +719,7 @@ fn join(base: &str, name: &str) -> String {
 
 /// One `mod` declaration: what it is called, and whether its body is written
 /// here or is another file.
+#[derive(Debug)]
 struct DeclaredModule {
     name: String,
     /// What its body declares, where the body is written here. `None` for
@@ -810,21 +847,24 @@ pub fn library_path(manifest: &str) -> Option<String> {
     None
 }
 
-fn rust_files_under(root: &Path, rust: &Readable) -> std::collections::HashSet<String> {
-    let claimed = crate::languages::by_suffix();
-    walk::files_under(root)
-        .into_iter()
+fn rust_files_under(root: &Path, rust: &Readable) -> HashSet<String> {
+    rust_files_among(root, &walk::files_under(root), rust)
+}
+
+pub(crate) fn rust_files_among(
+    root: &Path,
+    files: &[std::path::PathBuf],
+    rust: &Readable,
+) -> HashSet<String> {
+    files
+        .iter()
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .and_then(|name| crate::languages::of_file(name, &claimed))
+                .and_then(crate::languages::claiming)
                 .is_some_and(|owner| owner == rust.name)
         })
-        .filter_map(|path| {
-            path.strip_prefix(root)
-                .ok()
-                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-        })
+        .filter_map(|path| walk::relative_to(root, path))
         .collect()
 }
 

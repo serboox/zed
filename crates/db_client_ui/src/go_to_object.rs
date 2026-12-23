@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use db_client::{ConnectionId, DEFAULT_PAGE_SIZE, DatabaseDriver, TableName};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
@@ -32,16 +33,14 @@ impl GoToObjectPalette {
         cx: &mut Context<Self>,
     ) -> Self {
         let objects = store.read(cx).schema_objects(connection_id);
-        let delegate = GoToObjectDelegate {
+        let delegate = GoToObjectDelegate::new(
             store,
             workspace,
             connection_id,
             connection_label,
             driver,
             objects,
-            matches: Vec::new(),
-            selected_index: 0,
-        };
+        );
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
         // The picker emits DismissEvent on confirm/escape; forward it so the
         // workspace's modal layer (which watches THIS view, not the inner
@@ -79,11 +78,43 @@ pub struct GoToObjectDelegate {
     connection_label: SharedString,
     driver: DatabaseDriver,
     objects: Vec<SchemaObjectRef>,
+    // The label of each object, in the same order. Made once, when the palette
+    // opens: neither changes while it is open.
+    candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<StringMatch>,
     selected_index: usize,
+    // Tells the search for an earlier query to stop.
+    cancel_search: Arc<AtomicBool>,
 }
 
 impl GoToObjectDelegate {
+    fn new(
+        store: Entity<DatabaseStore>,
+        workspace: WeakEntity<Workspace>,
+        connection_id: ConnectionId,
+        connection_label: SharedString,
+        driver: DatabaseDriver,
+        objects: Vec<SchemaObjectRef>,
+    ) -> Self {
+        let candidates = objects
+            .iter()
+            .enumerate()
+            .map(|(id, object)| StringMatchCandidate::new(id, &object.display_label()))
+            .collect();
+        Self {
+            store,
+            workspace,
+            connection_id,
+            connection_label,
+            driver,
+            objects,
+            candidates: Arc::new(candidates),
+            matches: Vec::new(),
+            selected_index: 0,
+            cancel_search: Arc::default(),
+        }
+    }
+
     fn icon_for(kind: SchemaObjectKind) -> IconName {
         match kind {
             SchemaObjectKind::Database => IconName::DatabaseZap,
@@ -170,39 +201,50 @@ impl PickerDelegate for GoToObjectDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        let candidates: Vec<StringMatchCandidate> = self
-            .objects
-            .iter()
-            .enumerate()
-            .map(|(id, object)| StringMatchCandidate::new(id, &object.display_label()))
-            .collect();
+        self.cancel_search.store(true, Ordering::Relaxed);
+        self.cancel_search = Arc::default();
 
-        let matches = if query.is_empty() {
-            (0..self.objects.len())
-                .map(|id| StringMatch {
-                    candidate_id: id,
+        if query.is_empty() {
+            self.matches = self
+                .candidates
+                .iter()
+                .map(|candidate| StringMatch {
+                    candidate_id: candidate.id,
                     score: 0.,
                     positions: Vec::new(),
-                    string: self.objects[id].display_label(),
+                    string: candidate.string.clone(),
                 })
-                .collect()
-        } else {
-            cx.foreground_executor().block_on(match_strings(
-                Arc::new(candidates),
+                .collect();
+            self.selected_index = 0;
+            cx.notify();
+            return Task::ready(());
+        }
+
+        let candidates = self.candidates.clone();
+        let cancel_search = self.cancel_search.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |picker, cx| {
+            let matches = match_strings(
+                candidates,
                 &query,
                 true,
                 true,
                 200,
-                Default::default(),
-                cx.background_executor().clone(),
-            ))
-        };
-
-        self.matches = matches;
-        self.selected_index = 0;
-        cx.notify();
-        let _ = window;
-        Task::ready(())
+                cancel_search.clone(),
+                executor,
+            )
+            .await;
+            if cancel_search.load(Ordering::Relaxed) {
+                return;
+            }
+            picker
+                .update(cx, |picker, cx| {
+                    picker.delegate.matches = matches;
+                    picker.delegate.selected_index = 0;
+                    cx.notify();
+                })
+                .ok();
+        })
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -237,5 +279,82 @@ impl PickerDelegate for GoToObjectDelegate {
                 .start_slot(Icon::new(Self::icon_for(object.kind)))
                 .child(Label::new(object.display_label())),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(table: &str, column: &str) -> SchemaObjectRef {
+        SchemaObjectRef {
+            kind: SchemaObjectKind::Column,
+            database: "shop".to_string(),
+            table: Some(table.to_string()),
+            column: Some(column.to_string()),
+        }
+    }
+
+    #[gpui::test]
+    fn typing_searches_in_the_background_and_only_the_last_query_counts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let store = cx.new(DatabaseStore::new);
+        let objects = vec![
+            column("users", "id"),
+            column("users", "name"),
+            column("orders", "total"),
+        ];
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            let delegate = GoToObjectDelegate::new(
+                store,
+                WeakEntity::new_invalid(),
+                ConnectionId::nil(),
+                "shop".into(),
+                DatabaseDriver::MySQL,
+                objects,
+            );
+            Picker::uniform_list(delegate, window, cx)
+        });
+        cx.run_until_parked();
+        let labels = |picker: &Picker<GoToObjectDelegate>| {
+            picker
+                .delegate
+                .matches
+                .iter()
+                .map(|found| found.string.clone())
+                .collect::<Vec<_>>()
+        };
+        let candidates = picker.read_with(cx, |picker, _| {
+            assert_eq!(labels(picker).len(), 3, "an empty query lists everything");
+            picker.delegate.candidates.clone()
+        });
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.update_matches("total".to_string(), window, cx);
+            let earlier_search = picker.delegate.cancel_search.clone();
+            assert_eq!(
+                labels(picker).len(),
+                3,
+                "the search must not run before the keystroke is handled"
+            );
+            picker.update_matches("name".to_string(), window, cx);
+            assert!(earlier_search.load(Ordering::Relaxed));
+        });
+        cx.run_until_parked();
+
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(labels(picker), vec!["shop.users.name".to_string()]);
+            assert!(
+                Arc::ptr_eq(&picker.delegate.candidates, &candidates),
+                "the labels are made once"
+            );
+        });
     }
 }
