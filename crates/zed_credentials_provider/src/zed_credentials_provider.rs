@@ -58,6 +58,18 @@ pub fn start_write(url: String, username: String, password: Vec<u8>, cx: &App) -
     }
 }
 
+/// The same for taking a credential away.
+pub fn start_delete(url: String, cx: &App) -> Task<Result<()>> {
+    if uses_development_provider(cx) {
+        let file = DEVELOPMENT_CREDENTIALS.clone();
+        let turn = file.next_turn();
+        cx.background_executor()
+            .spawn(async move { file.delete_in_turn(turn, &url) })
+    } else {
+        cx.delete_credentials(&url)
+    }
+}
+
 fn uses_development_provider(cx: &App) -> bool {
     match ReleaseChannel::try_global(cx) {
         Some(ReleaseChannel::Dev) => {
@@ -238,10 +250,25 @@ impl DevelopmentCredentialsFile {
     }
 
     fn delete(&self, url: &str) -> Result<()> {
+        self.delete_in_turn(self.next_turn(), url)
+    }
+
+    fn delete_in_turn(&self, turn: u64, url: &str) -> Result<()> {
         let mut last_read = self
             .last_read
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut written_in = self
+            .written_in
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if written_in.get(url).is_some_and(|latest| *latest > turn) {
+            return Ok(());
+        }
+        written_in.insert(url.to_string(), turn);
+        if !self.path.exists() {
+            return Ok(());
+        }
         let mut credentials = self.load()?;
         if credentials.remove(url).is_some() {
             *last_read = None;

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use util::ResultExt;
 use uuid::Uuid;
 
-use crate::saving::{ConfigDirectory, RequestSecret, Saving, StoreFile};
+use crate::saving::{ConfigDirectory, Kept, RequestSecret, Saving, StoreFile};
 
 /// History is a flat log, not a database -- cap it so a heavily used client
 /// doesn't grow the JSON file without bound. Oldest entries are dropped
@@ -112,7 +112,8 @@ fn load_from_disk<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Loaded
 /// One file as it stands at the moment of saving, turned into its text away
 /// from the thread that draws the windows.
 enum Snapshot {
-    Collections(StoredCollections),
+    /// With the requests whose secret has no other place yet.
+    Collections(StoredCollections, HashSet<RequestId>),
     Environments(StoredEnvironments),
     History(Vec<HistoryEntry>),
 }
@@ -120,9 +121,11 @@ enum Snapshot {
 impl Snapshot {
     fn into_contents(self) -> Result<Vec<u8>> {
         Ok(match self {
-            Snapshot::Collections(mut stored) => {
+            Snapshot::Collections(mut stored, only_in_the_file) => {
                 for request in &mut stored.requests {
-                    redact_auth_secret(request);
+                    if !only_in_the_file.contains(&request.id) {
+                        redact_auth_secret(request);
+                    }
                 }
                 serde_json::to_vec_pretty(&stored)?
             }
@@ -157,7 +160,8 @@ fn redact_auth_secret(request: &mut Request) {
             aws.secret_key.clear();
             aws.session_token.clear();
         }
-        _ => {}
+        AuthConfig::Jwt(jwt) => jwt.secret.clear(),
+        AuthConfig::Inherit | AuthConfig::None => {}
     }
 }
 
@@ -215,8 +219,21 @@ fn request_secret(request: &Request) -> Option<RequestSecret> {
             };
             Some((String::new(), serde_json::to_vec(&secrets).log_err()?))
         }
+        AuthConfig::Jwt(jwt) if !jwt.secret.is_empty() => {
+            Some((String::new(), jwt.secret.as_bytes().to_vec()))
+        }
         _ => None,
     }
+}
+
+/// The requests that come from the file with their secret in it: the key of a JWT was
+/// kept there by earlier versions.
+fn requests_with_a_plain_secret(requests: &[Request]) -> HashSet<RequestId> {
+    requests
+        .iter()
+        .filter(|request| request_secret(request).is_some())
+        .map(|request| request.id)
+        .collect()
 }
 
 /// Reads back a request's auth secret and fills it into whichever `AuthConfig`
@@ -229,10 +246,7 @@ async fn read_request_secret(
     cx: &AsyncApp,
 ) -> Result<Option<RequestSecret>> {
     use api_client::AuthConfig;
-    if matches!(
-        request.auth,
-        AuthConfig::Inherit | AuthConfig::None | AuthConfig::Jwt(_)
-    ) {
+    if matches!(request.auth, AuthConfig::Inherit | AuthConfig::None) {
         return Ok(None);
     }
     let Some((username, secret)) = provider
@@ -270,6 +284,9 @@ async fn read_request_secret(
                 aws.secret_key = secrets.secret_key;
                 aws.session_token = secrets.session_token;
             }
+        }
+        AuthConfig::Jwt(jwt) if jwt.secret.is_empty() => {
+            jwt.secret = String::from_utf8_lossy(&secret).into_owned();
         }
         _ => {}
     }
@@ -408,10 +425,11 @@ impl ApiClientStore {
                 let history = history.value;
                 let provider = cx.update(|cx| zed_credentials_provider::global(cx));
                 let mut stored_secrets = std::collections::HashMap::new();
+                let secrets_in_the_file = requests_with_a_plain_secret(&requests);
                 for request in &mut requests {
                     let stored = read_request_secret(&provider, request, cx).await.log_err();
                     if let Some(stored) = stored.flatten() {
-                        stored_secrets.insert(request.id, stored);
+                        stored_secrets.insert(request.id, Kept::This(stored));
                     }
                 }
                 this.update(cx, |store, cx| {
@@ -426,6 +444,7 @@ impl ApiClientStore {
                     store.history.extend(history);
                     store.history.truncate(MAX_HISTORY_ENTRIES);
                     store.saving.stored_secrets = stored_secrets;
+                    store.take_secrets_out_of_the_file(secrets_in_the_file, cx);
                     for file in unwritable {
                         store.saving.leave_alone(file);
                     }
@@ -613,12 +632,15 @@ impl ApiClientStore {
 
     fn snapshot(&self, file: StoreFile) -> Snapshot {
         match file {
-            StoreFile::Collections => Snapshot::Collections(StoredCollections {
-                collections: self.collections.clone(),
-                folders: self.folders.clone(),
-                requests: self.requests.clone(),
-                tree_order: self.tree_order,
-            }),
+            StoreFile::Collections => Snapshot::Collections(
+                StoredCollections {
+                    collections: self.collections.clone(),
+                    folders: self.folders.clone(),
+                    requests: self.requests.clone(),
+                    tree_order: self.tree_order,
+                },
+                self.saving.secrets_only_in_the_file.clone(),
+            ),
             StoreFile::Environments => Snapshot::Environments(StoredEnvironments {
                 environments: self.environments.clone(),
                 global: self.global_environment.clone(),
@@ -627,14 +649,49 @@ impl ApiClientStore {
         }
     }
 
-    fn changed_secrets(&self) -> Vec<(RequestId, RequestSecret)> {
-        self.requests
+    /// Has the file written again without the secrets it came with. Those the keychain
+    /// does not have yet leave it once they are there.
+    fn take_secrets_out_of_the_file(
+        &mut self,
+        in_the_file: HashSet<RequestId>,
+        cx: &mut Context<Self>,
+    ) {
+        if in_the_file.is_empty() {
+            return;
+        }
+        self.saving.secrets_only_in_the_file = self
+            .requests
             .iter()
-            .filter_map(|request| {
-                let secret = request_secret(request)?;
-                let is_stored = self.saving.stored_secrets.get(&request.id) == Some(&secret);
-                (!is_stored).then_some((request.id, secret))
+            .filter(|request| in_the_file.contains(&request.id))
+            .filter(|request| {
+                !self
+                    .saving
+                    .keeps(request.id, request_secret(request).as_ref())
             })
+            .map(|request| request.id)
+            .collect();
+        self.persist_collections(cx);
+    }
+
+    /// The secrets the keychain does not hold as they are, an empty one for each that
+    /// it holds and that is gone from its request, or whose request is gone.
+    fn changed_secrets(&self) -> Vec<(RequestId, RequestSecret)> {
+        let current: std::collections::HashMap<RequestId, RequestSecret> = self
+            .requests
+            .iter()
+            .filter_map(|request| Some((request.id, request_secret(request)?)))
+            .collect();
+        let gone = self
+            .saving
+            .stored_secrets
+            .keys()
+            .filter(|id| !current.contains_key(id))
+            .map(|id| (*id, RequestSecret::default()))
+            .collect::<Vec<_>>();
+        current
+            .into_iter()
+            .filter(|(id, secret)| !self.saving.keeps(*id, Some(secret)))
+            .chain(gone)
             .collect()
     }
 
@@ -650,12 +707,26 @@ impl ApiClientStore {
             while let Ok(Some((id, secret, write))) =
                 this.update(cx, |store, cx| store.start_next_secret(cx))
             {
-                if write.await.log_err().is_some() {
-                    this.update(cx, |store, _| {
-                        store.saving.stored_secrets.insert(id, secret);
-                    })
-                    .ok();
+                if write.await.log_err().is_none() {
+                    continue;
                 }
+                this.update(cx, |store, cx| {
+                    match secret.1.is_empty() {
+                        true => store.saving.stored_secrets.remove(&id),
+                        false => store.saving.stored_secrets.insert(id, Kept::This(secret)),
+                    };
+                    let is_the_current_one = store
+                        .requests
+                        .iter()
+                        .find(|request| request.id == id)
+                        .is_none_or(|request| {
+                            store.saving.keeps(id, request_secret(request).as_ref())
+                        });
+                    if is_the_current_one && store.saving.secrets_only_in_the_file.remove(&id) {
+                        store.persist_collections(cx);
+                    }
+                })
+                .ok();
             }
         })
         .detach();
@@ -667,12 +738,13 @@ impl ApiClientStore {
     ) -> Option<(RequestId, RequestSecret, Task<Result<()>>)> {
         let writer = self.saving.writer()?;
         while let Some((id, secret)) = self.saving.secrets_to_write.pop_front() {
-            if self.saving.stored_secrets.get(&id) == Some(&secret) {
+            let wanted = (!secret.1.is_empty()).then_some(&secret);
+            if self.saving.keeps(id, wanted) {
                 continue;
             }
-            // Unknown until the write ends: a secret put back to what it was
-            // meanwhile has to be written again.
-            self.saving.stored_secrets.remove(&id);
+            // Not known until the write ends: a secret put back to what it was
+            // meanwhile has to be written again, and one that is cleared has to go.
+            self.saving.stored_secrets.insert(id, Kept::OneOrAnother);
             let write = writer.write_secret(request_credentials_url(id), secret.clone(), cx);
             return Some((id, secret, write));
         }
@@ -1999,6 +2071,177 @@ mod tests {
                 request_credentials_url(second),
                 (String::new(), b"three".to_vec())
             )]
+        );
+    }
+
+    #[gpui::test]
+    fn a_cleared_secret_and_that_of_a_deleted_request_are_taken_away(cx: &mut TestAppContext) {
+        let (store, first, saves) = saving_store(cx);
+        let second = store.update(cx, |store, cx| {
+            let collection_id = store.collections[0].id;
+            store.create_request(collection_id, "Second".into(), None, cx)
+        });
+        set_token(&store, first, "one", cx);
+        set_token(&store, second, "two", cx);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(saves.secrets().len(), 2);
+
+        set_token(&store, first, "", cx);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(
+            saves.secrets()[2..],
+            [(request_credentials_url(first), RequestSecret::default())]
+        );
+        store.update(cx, |store, cx| store.delete_request(second, cx));
+        pause(SAVE_AFTER, cx);
+        assert_eq!(
+            saves.secrets()[3..],
+            [(request_credentials_url(second), RequestSecret::default())]
+        );
+        type_url(&store, first, "https://example.com", cx);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(saves.secrets().len(), 4, "and not a second time");
+    }
+
+    #[gpui::test]
+    fn a_secret_cleared_while_it_is_written_or_after_that_failed_is_taken_away(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, request_id, saves) = saving_store(cx);
+        set_token(&store, request_id, "one", cx);
+        pause(SAVE_AFTER, cx);
+        let nothing = (
+            request_credentials_url(request_id),
+            RequestSecret::default(),
+        );
+
+        // The keychain refuses the second value, so it still has the first.
+        saves.refuse_secrets(true);
+        set_token(&store, request_id, "two", cx);
+        pause(SAVE_AFTER, cx);
+        saves.refuse_secrets(false);
+        set_token(&store, request_id, "", cx);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(saves.secrets().last(), Some(&nothing));
+
+        let takes = SAVE_AFTER * 4;
+        saves.take_for_a_secret(takes);
+        set_token(&store, request_id, "three", cx);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(
+            saves
+                .secrets()
+                .last()
+                .map(|(_, secret)| secret.1.as_slice()),
+            Some(b"three".as_slice()),
+            "it is being written"
+        );
+        set_token(&store, request_id, "", cx);
+        pause(SAVE_AFTER, cx);
+        pause(takes, cx);
+        let written = saves.secrets();
+        assert_eq!(written.last(), Some(&nothing), "{written:?}");
+    }
+
+    #[gpui::test]
+    fn a_key_the_keychain_already_has_leaves_the_file_at_the_next_start(cx: &mut TestAppContext) {
+        let (store, request_id, saves) = saving_store(cx);
+        store.update(cx, |store, cx| {
+            store.update_request(request_id, cx, |request| {
+                request.auth = api_client::AuthConfig::Jwt(api_client::JwtAuthConfig {
+                    secret: "a key".into(),
+                    ..Default::default()
+                });
+            });
+            // As it is read at the start, after a session that ended between the two
+            // writes.
+            store
+                .saving
+                .stored_secrets
+                .insert(request_id, Kept::This((String::new(), b"a key".to_vec())));
+            let in_the_file = requests_with_a_plain_secret(&store.requests);
+            assert_eq!(in_the_file.len(), 1);
+            store.take_secrets_out_of_the_file(in_the_file, cx);
+        });
+        pause(SAVE_AFTER, cx);
+        let written = saves.writes_of(StoreFile::Collections);
+        assert!(!written.is_empty());
+        assert!(
+            written.iter().all(|file| !file.contains("a key")),
+            "{written:?}"
+        );
+        assert!(saves.secrets().is_empty(), "it is there already");
+    }
+
+    #[gpui::test]
+    fn a_key_changed_while_the_old_one_is_written_stays_in_the_file(cx: &mut TestAppContext) {
+        let (store, request_id, saves) = saving_store(cx);
+        let set_key = |key: &str, cx: &mut TestAppContext| {
+            store.update(cx, |store, cx| {
+                store.update_request(request_id, cx, |request| {
+                    request.auth = api_client::AuthConfig::Jwt(api_client::JwtAuthConfig {
+                        secret: key.into(),
+                        ..Default::default()
+                    });
+                });
+            });
+        };
+        set_key("first key", cx);
+        store.update(cx, |store, cx| {
+            let in_the_file = requests_with_a_plain_secret(&store.requests);
+            store.take_secrets_out_of_the_file(in_the_file, cx);
+        });
+        let takes = SAVE_AFTER * 4;
+        saves.take_for_a_secret(takes);
+        pause(SAVE_AFTER, cx);
+        assert_eq!(saves.secrets().len(), 1, "it is being written");
+
+        set_key("second key", cx);
+        saves.refuse_secrets(true);
+        pause(SAVE_AFTER, cx);
+        pause(takes, cx);
+        pause(SAVE_AFTER, cx);
+        let written = saves.writes_of(StoreFile::Collections);
+        assert!(
+            written
+                .last()
+                .is_some_and(|file| file.contains("second key")),
+            "the keychain has only the first one: {written:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_key_of_a_jwt_leaves_the_file_once_the_keychain_has_it(cx: &mut TestAppContext) {
+        let (store, request_id, saves) = saving_store(cx);
+        store.update(cx, |store, cx| {
+            store.update_request(request_id, cx, |request| {
+                request.auth = api_client::AuthConfig::Jwt(api_client::JwtAuthConfig {
+                    secret: "a key".into(),
+                    ..Default::default()
+                });
+            });
+            let in_the_file = requests_with_a_plain_secret(&store.requests);
+            store.take_secrets_out_of_the_file(in_the_file, cx);
+        });
+        pause(SAVE_AFTER, cx);
+        let written = saves.writes_of(StoreFile::Collections);
+        assert!(
+            written.first().is_some_and(|file| file.contains("a key")),
+            "it is nowhere else yet"
+        );
+        assert_eq!(
+            saves.secrets(),
+            [(
+                request_credentials_url(request_id),
+                (String::new(), b"a key".to_vec())
+            )]
+        );
+        pause(SAVE_AFTER, cx);
+        let written = saves.writes_of(StoreFile::Collections);
+        assert!(written.len() > 1);
+        assert!(
+            written.last().is_some_and(|file| !file.contains("a key")),
+            "{written:?}"
         );
     }
 
