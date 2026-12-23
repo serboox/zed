@@ -28,6 +28,7 @@ mod postgres_family;
 pub mod provider;
 pub mod read_only;
 pub mod redis_provider;
+pub mod row_type;
 mod rsa_token;
 pub mod runtime;
 pub mod sap_hana;

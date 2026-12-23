@@ -4,7 +4,7 @@ use gpui::{
     Anchor, AnyElement, App, Bounds, DismissEvent, DispatchPhase, Element, ElementId, Entity,
     Focusable as _, GlobalElementId, Hitbox, HitboxBehavior, InteractiveElement, IntoElement,
     LayoutId, ManagedView, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Window,
-    anchored, deferred, div, px,
+    anchored, deferred, div, point, px,
 };
 
 pub struct RightClickMenu<M: ManagedView> {
@@ -238,6 +238,12 @@ impl<M: ManagedView> Element for RightClickMenu<M> {
                 };
 
                 let attach = this.attach;
+                // The menu is moved to whole pixels, and the pointer has to stay over it and
+                // not over what is under its corner.
+                let inwards = match this.anchor {
+                    None | Some(Anchor::TopLeft) => point(px(1.), px(1.)),
+                    Some(_) => Point::default(),
+                };
                 let menu = element_state.menu.clone();
                 let position = element_state.position.clone();
                 let child_bounds = prepaint_state.child_bounds;
@@ -283,14 +289,15 @@ impl<M: ManagedView> Element for RightClickMenu<M> {
                             });
                         });
                         *menu.borrow_mut() = Some(new_menu);
+                        let at_the_pointer = window.mouse_position() - inwards;
                         *position.borrow_mut() = if let Some(child_bounds) = child_bounds {
                             if let Some(attach) = attach {
                                 child_bounds.corner(attach)
                             } else {
-                                window.mouse_position()
+                                at_the_pointer
                             }
                         } else {
-                            window.mouse_position()
+                            at_the_pointer
                         };
                         window.refresh();
                     }

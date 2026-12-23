@@ -36,6 +36,7 @@ use util::ResultExt as _;
 use crate::tracked::Tracked;
 use crate::whole_table_question::{OnAnswer, WholeTableQuestion, changes_to_ask_about};
 use crate::widgets::popup_surface;
+use db_client::whole_table::{Operation, WholeTableChange};
 use workspace::{Item, Workspace};
 
 /// One in-flight `describe_table` + `list_foreign_keys` round-trip, shared so a
@@ -1188,7 +1189,7 @@ fn one_line_sql(sql: &str) -> String {
 /// The statement as upper-case words separated by one space, with leading
 /// comments and trailing semicolons gone, so a keyword can be matched as a
 /// whole word. The same normalisation MySQL's own classifier does.
-fn statement_words(sql: &str) -> String {
+pub(crate) fn statement_words(sql: &str) -> String {
     sql_effective_start(sql)
         .trim()
         .trim_end_matches(';')
@@ -1764,6 +1765,9 @@ pub struct ResultView {
     // In Manual mode, the SQL staged by Submit and run as one transaction on
     // Commit. Empty in Auto mode.
     staged_statements: Vec<String>,
+    /// Counts what an edit would reach before it is written. A later submit takes the
+    /// place of the one that is still counting.
+    counting_rows: Option<Task<()>>,
     // Whether the pending-changes preview popup is open.
     preview_open: bool,
     // Go-to-row bar state: None = hidden, Some = open. The editor is created
@@ -2180,6 +2184,7 @@ impl ResultView {
             limit_editor: None,
             transaction_mode: TransactionMode::Auto,
             staged_statements: Vec::new(),
+            counting_rows: None,
             preview_open: false,
             goto_row_visible: false,
             goto_row_editor: None,
@@ -5774,7 +5779,10 @@ impl ResultView {
         }
 
         if self.transaction_mode == TransactionMode::Manual
-            && matches!(driver, DatabaseDriver::StarRocks | DatabaseDriver::Doris)
+            && matches!(
+                driver,
+                DatabaseDriver::StarRocks | DatabaseDriver::Doris | DatabaseDriver::ClickHouse
+            )
         {
             self.status_message = Some(format!(
                 "{driver} does not keep changes of rows in a transaction, so they cannot be staged: choose Auto to write them."
@@ -5823,6 +5831,184 @@ impl ResultView {
             || has_default_edit
             || driver == DatabaseDriver::Etcd;
 
+        // The primary key of ClickHouse says how rows are sorted and not that there is
+        // one of each, so what an edit of a row would really change is counted first.
+        let counts = match driver {
+            DatabaseDriver::ClickHouse => self.rows_with_the_keys_written_to(cx),
+            _ => Vec::new(),
+        };
+        if counts.is_empty() {
+            self.write_statements(store, conn_id, db, statements, refresh, window, cx);
+            return;
+        }
+        let provider = store.upgrade().and_then(|store| {
+            store
+                .read(cx)
+                .connections()
+                .iter()
+                .find(|connection| connection.config.id == conn_id)
+                .and_then(|connection| connection.provider.clone())
+        });
+        let Some(provider) = provider else {
+            self.status_message =
+                Some("Edit kept in grid: the connection is not open.".to_string());
+            cx.notify();
+            return;
+        };
+        self.status_message = Some("Counting the rows this would change…".to_string());
+        cx.notify();
+        self.counting_rows = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut changes = Vec::new();
+            for (predicate, count) in counts {
+                let counted = provider
+                    .execute_query(&db, &count)
+                    .await
+                    .ok()
+                    .and_then(|result| result.rows.first()?.first()?.clone()?.parse::<u64>().ok());
+                if counted == Some(1) {
+                    continue;
+                }
+                let how_many = match counted {
+                    Some(rows) => format!("{rows} rows have this key"),
+                    None => "The rows with this key could not be counted".to_string(),
+                };
+                let ending = format!(" WHERE {predicate}");
+                changes.extend(
+                    statements
+                        .iter()
+                        .filter(|statement| {
+                            statement
+                                .strip_suffix(CLICKHOUSE_WAITS_FOR_THE_CHANGE)
+                                .unwrap_or(statement)
+                                .ends_with(&ending)
+                        })
+                        .map(|statement| WholeTableChange {
+                            operation: Operation::Update,
+                            headline: how_many.clone(),
+                            target: None,
+                            statement: statement.clone(),
+                        }),
+                );
+            }
+            this.update_in(cx, |this, window, cx| {
+                if this.build_pending_statements(cx).as_ref() != Ok(&statements) {
+                    this.status_message = Some(
+                        "Edit kept in grid: it changed while the rows were being counted."
+                            .to_string(),
+                    );
+                    cx.notify();
+                } else if changes.is_empty() {
+                    this.status_message = None;
+                    this.write_statements(store, conn_id, db, statements, refresh, window, cx);
+                } else {
+                    this.ask_about_rows_with_one_key(
+                        store, conn_id, db, statements, refresh, changes, window, cx,
+                    );
+                }
+            })
+            .log_err();
+        }));
+    }
+
+    /// For each row with changes the condition that finds it, and the query that counts
+    /// what this condition finds.
+    fn rows_with_the_keys_written_to(&self, cx: &App) -> Vec<(String, String)> {
+        let (Some(table), Some(result)) = (self.table_name.as_ref(), self.result.as_ref()) else {
+            return Vec::new();
+        };
+        let driver = self.driver(cx);
+        let table = TableName::new(self.database.as_deref().unwrap_or_default(), table);
+        let key_columns = self.primary_key_columns.clone().unwrap_or_default();
+        let changed: std::collections::BTreeSet<usize> = self
+            .pending_edits
+            .keys()
+            .map(|(row, _)| *row)
+            .chain(self.deleted_rows.iter().copied())
+            .collect();
+        changed
+            .into_iter()
+            .filter_map(|row| {
+                let row = result.rows.get(row)?;
+                let key = build_key_predicate(&result.columns, &key_columns, row).ok()?;
+                let predicate = key_condition(driver, &key);
+                let count = format!(
+                    "-- name: CountRowsWithKey :one\nSELECT count(*) FROM {} WHERE {predicate}",
+                    driver.quote_table(table)
+                );
+                Some((predicate, count))
+            })
+            .collect()
+    }
+
+    fn ask_about_rows_with_one_key(
+        &mut self,
+        store: WeakEntity<DatabaseStore>,
+        connection_id: ConnectionId,
+        database: String,
+        statements: Vec<String>,
+        refresh: bool,
+        changes: Vec<WholeTableChange>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_message = Some(format!(
+            "Edit kept in grid: {}.",
+            changes
+                .first()
+                .map(|change| change.headline.clone())
+                .unwrap_or_default()
+        ));
+        cx.notify();
+        let (Some(open_store), Some(workspace)) =
+            (store.upgrade(), Workspace::for_window(window, cx))
+        else {
+            return;
+        };
+        let view = cx.weak_entity();
+        let on_confirm: OnAnswer = Box::new(move |window, cx| {
+            view.update(cx, |view, cx| {
+                view.status_message = None;
+                view.write_statements(
+                    store,
+                    connection_id,
+                    database,
+                    statements,
+                    refresh,
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+        });
+        workspace.update(cx, |workspace, cx| {
+            WholeTableQuestion::open(
+                workspace,
+                &open_store,
+                connection_id,
+                changes,
+                on_confirm,
+                None,
+                window,
+                cx,
+            );
+            if let Some(question) = workspace.active_modal::<WholeTableQuestion>(cx) {
+                question.update(cx, |question, cx| {
+                    question.set_title("This Changes More Than One Row", cx)
+                });
+            }
+        });
+    }
+
+    fn write_statements(
+        &mut self,
+        store: WeakEntity<DatabaseStore>,
+        conn_id: ConnectionId,
+        db: String,
+        statements: Vec<String>,
+        refresh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             for sql in statements {
                 let Some(task) = store.upgrade().map(|s| {
@@ -12494,7 +12680,35 @@ fn build_update_sql<'a>(
         };
         return format!("-- name: UpdateResultCell :exec\n{statement}");
     }
-    let predicate: Vec<String> = key_columns
+    if driver == DatabaseDriver::ClickHouse {
+        return format!(
+            "-- name: UpdateResultCell :exec\nALTER TABLE {} UPDATE {} = {} WHERE {}{CLICKHOUSE_WAITS_FOR_THE_CHANGE}",
+            driver.quote_table(table),
+            driver.quote_identifier(set_column),
+            sql_value_literal(new_value, driver),
+            key_condition(driver, key_columns),
+        );
+    }
+    format!(
+        "-- name: UpdateResultCell :exec\nUPDATE {table} SET {col} = {value} WHERE {predicate}",
+        table = driver.quote_table(table),
+        col = driver.quote_identifier(set_column),
+        value = sql_value_literal(new_value, driver),
+        predicate = key_condition(driver, key_columns),
+    )
+}
+
+// Builds the (column, value) pairs of a PK-based WHERE predicate for one row.
+// Pure and testable. Returns Err with a human note when the row cannot be safely
+// targeted: a missing key column. The caller must already have rejected an
+// empty primary key.
+/// Without it the statement returns before the rows are changed. A plain `UPDATE` works
+/// in ClickHouse only on tables made with a setting for it.
+const CLICKHOUSE_WAITS_FOR_THE_CHANGE: &str = " SETTINGS mutations_sync = 1";
+
+/// The key of one row as the condition of a statement.
+fn key_condition(driver: DatabaseDriver, key_columns: &[(String, Option<String>)]) -> String {
+    key_columns
         .iter()
         .map(|(col, value)| match value {
             Some(_) => format!(
@@ -12504,20 +12718,10 @@ fn build_update_sql<'a>(
             ),
             None => format!("{} IS NULL", driver.quote_identifier(col)),
         })
-        .collect();
-    format!(
-        "-- name: UpdateResultCell :exec\nUPDATE {table} SET {col} = {value} WHERE {predicate}",
-        table = driver.quote_table(table),
-        col = driver.quote_identifier(set_column),
-        value = sql_value_literal(new_value, driver),
-        predicate = predicate.join(" AND "),
-    )
+        .collect::<Vec<_>>()
+        .join(" AND ")
 }
 
-// Builds the (column, value) pairs of a PK-based WHERE predicate for one row.
-// Pure and testable. Returns Err with a human note when the row cannot be safely
-// targeted: a missing key column. The caller must already have rejected an
-// empty primary key.
 fn build_key_predicate(
     columns: &[String],
     primary_key_columns: &[String],
@@ -12588,21 +12792,10 @@ fn build_delete_sql<'a>(
         let statement = couchbase::delete_statement(&driver.quote_table(table), key);
         return format!("-- name: DeleteResultRow :exec\n{statement}");
     }
-    let predicate: Vec<String> = key_columns
-        .iter()
-        .map(|(col, value)| match value {
-            Some(_) => format!(
-                "{} = {}",
-                driver.quote_identifier(col),
-                sql_literal(value.as_deref(), driver)
-            ),
-            None => format!("{} IS NULL", driver.quote_identifier(col)),
-        })
-        .collect();
     format!(
         "-- name: DeleteResultRow :exec\nDELETE FROM {table} WHERE {predicate}",
         table = driver.quote_table(table),
-        predicate = predicate.join(" AND "),
+        predicate = key_condition(driver, key_columns),
     )
 }
 
@@ -19987,6 +20180,132 @@ mod tests {
             assert_eq!(view.staged_statements.len(), 1);
             assert!(view.pending_edits.contains_key(&(0, 1)));
         });
+    }
+
+    /// Three rows for every key, and a note of what was asked and written.
+    #[derive(Default)]
+    struct SortedTableProvider(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl db_client::provider::DbProvider for SortedTableProvider {
+        async fn ping(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> anyhow::Result<Vec<db_client::schema::DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(
+            &self,
+            _database: &str,
+        ) -> anyhow::Result<Vec<db_client::schema::TableInfo>> {
+            Ok(Vec::new())
+        }
+        async fn describe_table(
+            &self,
+            _database: &str,
+            _table: &str,
+        ) -> anyhow::Result<Vec<ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn execute_query(&self, _database: &str, sql: &str) -> anyhow::Result<QueryResult> {
+            self.0.lock().unwrap().push(sql.to_string());
+            let rows = if sql.contains("count(*)") {
+                let rows = if sql.contains("'9'") || sql.ends_with("= 9") {
+                    "1"
+                } else {
+                    "3"
+                };
+                vec![vec![Some(rows.to_string())]]
+            } else {
+                Vec::new()
+            };
+            Ok(QueryResult {
+                columns: vec!["n".to_string()],
+                rows,
+                rows_affected: 0,
+                execution_time_ms: 0,
+                timing: None,
+                raw_documents: None,
+            })
+        }
+        async fn get_table_ddl(&self, _database: &str, _table: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[gpui::test]
+    fn an_edit_in_clickhouse_that_would_reach_other_rows_is_not_written_unasked(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_result_view_test(cx);
+        for (id, writes) in [("5", 0), ("9", 1)] {
+            let provider = Arc::new(SortedTableProvider::default());
+            let conn_id = uuid::Uuid::new_v4();
+            let store = cx.new(DatabaseStore::new);
+            store.update(cx, |store, cx| {
+                let mut config = db_client::ConnectionConfig::default();
+                config.id = conn_id;
+                config.driver = DatabaseDriver::ClickHouse;
+                store.add_connected_for_test(config, provider.clone(), cx);
+            });
+            let window = cx.add_window({
+                let store = store.downgrade();
+                move |window, cx| {
+                    let mut view = ResultView::new("events", cx).with_table_context(
+                        store,
+                        conn_id,
+                        "logs".to_string(),
+                        "events".to_string(),
+                        window,
+                        cx,
+                    );
+                    view.set_result(
+                        QueryResult {
+                            columns: vec!["id".to_string(), "note".to_string()],
+                            rows: vec![vec![Some(id.to_string()), Some("old".to_string())]],
+                            rows_affected: 0,
+                            execution_time_ms: 0,
+                            timing: None,
+                            raw_documents: None,
+                        },
+                        cx,
+                    );
+                    view
+                }
+            });
+            cx.run_until_parked();
+            provider.0.lock().unwrap().clear();
+            window
+                .update(cx, |view, window, cx| {
+                    view.primary_key_columns = Some(vec!["id".to_string()]);
+                    view.write_cell_value(0, 1, CellValue::Text("new".to_string()), cx);
+                    view.submit_pending_edits(window, cx);
+                })
+                .expect("the window is open");
+            cx.run_until_parked();
+            let asked = provider.0.lock().unwrap().clone();
+            assert!(asked[0].contains("SELECT count(*) FROM"), "{asked:?}");
+            let written = asked
+                .iter()
+                .filter(|sql| sql.contains("ALTER TABLE"))
+                .count();
+            assert_eq!(written, writes, "{asked:?}");
+            if writes == 1 {
+                assert!(
+                    asked.iter().any(|sql| sql.ends_with(
+                        r#"ALTER TABLE "events" UPDATE "note" = 'new' WHERE "id" = 9 SETTINGS mutations_sync = 1"#
+                    )),
+                    "{asked:?}"
+                );
+            }
+            let message = window
+                .read_with(cx, |view, _| view.status_message.clone())
+                .expect("the window is open");
+            assert_eq!(
+                message.is_some_and(|message| message.contains("3 rows have this key")),
+                writes == 0
+            );
+        }
     }
 
     struct ReadOnlyProbeProvider;

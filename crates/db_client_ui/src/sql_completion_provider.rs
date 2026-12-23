@@ -999,11 +999,11 @@ fn dedup_sorted(mut items: Vec<CandidateItem>) -> Vec<CandidateItem> {
 
 pub struct SqlCompletionProvider {
     store: WeakEntity<DatabaseStore>,
-    connection_id: Option<ConnectionId>,
+    connection_id: ConnectionId,
 }
 
 impl SqlCompletionProvider {
-    pub fn new(store: WeakEntity<DatabaseStore>, connection_id: Option<ConnectionId>) -> Self {
+    pub fn new(store: WeakEntity<DatabaseStore>, connection_id: ConnectionId) -> Self {
         Self {
             store,
             connection_id,
@@ -1086,6 +1086,15 @@ fn parameter_completions(
     Some(dedup_sorted(items.collect()))
 }
 
+/// The quote that the name being written at the end of `text_before` starts with.
+fn open_quote(text_before: &str) -> Option<char> {
+    text_before
+        .trim_end_matches(is_identifier_char)
+        .chars()
+        .next_back()
+        .filter(|character| matches!(character, '"' | '`'))
+}
+
 /// What accepting `item` writes. A name from the catalogue is put in quotes where the
 /// database would not find it without them, unless the quote is typed already; a name
 /// that the query itself gives, listed in `as_typed`, stays as it is.
@@ -1099,10 +1108,7 @@ fn text_to_write(
         item.kind,
         ItemKind::Schema | ItemKind::Table | ItemKind::View | ItemKind::Column | ItemKind::Trigger
     ) && !as_typed.contains(&item.text);
-    let is_in_quotes = text_before
-        .trim_end_matches(is_identifier_char)
-        .ends_with('"');
-    if is_from_the_catalogue && !is_in_quotes {
+    if is_from_the_catalogue && open_quote(text_before).is_none() {
         driver.write_identifier(&item.text)
     } else {
         item.text.clone()
@@ -1124,7 +1130,11 @@ fn make_completion(
         new_text,
         label: CodeLabel::plain(item.text.clone(), None),
         documentation: Some(CompletionDocumentation::SingleLine(detail.into())),
-        source: CompletionSource::Custom,
+        // The one source of no language server that says how the menu sorts it. By name
+        // alone every keyword would stand before `orders`.
+        source: CompletionSource::Dap {
+            sort_text: item.kind.rank().to_string(),
+        },
         icon_path: icon_for(item.kind).map(|icon| icon.path().into()),
         icon_color: icon_color_for(item.kind, colors),
         match_start: None,
@@ -1138,7 +1148,7 @@ fn make_completion(
 /// Connection used for completion: the editor's bound connection when it is
 /// connected, otherwise the store's active connection. Returns its id, dialect,
 /// and the database to complete against.
-fn resolve_connection(
+pub(crate) fn resolve_connection(
     store: &DatabaseStore,
     preferred: Option<ConnectionId>,
 ) -> Option<(ConnectionId, DatabaseDriver, String)> {
@@ -1235,6 +1245,135 @@ fn read_schema_snapshot(
     snapshot
 }
 
+/// What can be written at the end of `text_before`, the beginning of `full_text`, as far
+/// as the schema is known. Nothing is asked of the server, unless nothing at all is known.
+pub(crate) fn complete_sql(
+    store: &Entity<DatabaseStore>,
+    (connection_id, driver, database): (ConnectionId, DatabaseDriver, String),
+    text_before: &str,
+    full_text: &str,
+    replace_range: Range<Anchor>,
+    cx: &mut App,
+) -> Vec<Completion> {
+    // Try the AST binder first: it scopes tables through subqueries,
+    // derived tables, and CTEs exactly like real SQL rather than by
+    // offset heuristics. It only succeeds when the whole statement fully
+    // parses, which a dangling `alias.` mid-keystroke never does — the
+    // heuristic context below is then what actually drives completion,
+    // not a fallback bolted on as an afterthought.
+    let cursor_offset = text_before.len();
+    let dialect = dialect_for_driver(driver);
+    let heuristic_context = parse_context(text_before, dialect.as_deref());
+    let in_scope = ast_tables_in_scope(full_text, driver, cursor_offset).or_else(|| {
+        // In `SELECT o. FROM orders o` the only thing missing is the name that is about to
+        // be written, and in `SELECT "to FROM orders` the quote that ends it. With any name
+        // and that quote in place the tables after the cursor count too.
+        let after = full_text.get(cursor_offset..)?;
+        let name = match text_before.ends_with(is_identifier_char) {
+            true => "",
+            false => "x",
+        };
+        let quote = open_quote(text_before).map(String::from);
+        [quote.as_deref(), Some("")]
+            .into_iter()
+            .flatten()
+            .map(|quote| format!("{name}{quote}"))
+            .filter(|missing| !missing.is_empty())
+            .find_map(|missing| {
+                let text = format!("{text_before}{missing}{after}");
+                ast_tables_in_scope(&text, driver, cursor_offset)
+            })
+    });
+    let (context, extra_columns) = match in_scope {
+        Some((tables_in_scope, extra_columns)) => (
+            ParsedContext {
+                qualifier: heuristic_context.qualifier,
+                kind: heuristic_context.kind,
+                tables_in_scope,
+                cte_names: heuristic_context.cte_names,
+            },
+            extra_columns,
+        ),
+        None => (heuristic_context, HashMap::new()),
+    };
+
+    let icon_colors = {
+        let colors = cx.theme().colors();
+        IconColors {
+            accent: colors.text_accent,
+            muted: colors.text_muted,
+            default: colors.text,
+        }
+    };
+
+    // Read the cached schema synchronously so completion is instant — no
+    // per-keystroke database round-trip. A full prefetch fills the index in
+    // the background on connect; if it has not landed for this connection
+    // yet, trigger it once here and answer with whatever is cached now.
+    let qualifier_schema = context.qualifier.as_ref().and_then(|qualifier| {
+        let databases = store
+            .read(cx)
+            .connections()
+            .iter()
+            .find(|c| c.config.id == connection_id)
+            .and_then(|c| c.databases.as_ref())?;
+        databases
+            .iter()
+            .find(|database| database.name == *qualifier)
+            .or_else(|| {
+                databases
+                    .iter()
+                    .find(|database| database.name.eq_ignore_ascii_case(qualifier))
+            })
+            .map(|database| database.name.clone())
+    });
+
+    let mut snapshot = read_schema_snapshot(
+        store.read(cx),
+        connection_id,
+        &database,
+        qualifier_schema.as_deref(),
+        &context,
+    );
+    let has_columns = store
+        .read(cx)
+        .connections()
+        .iter()
+        .any(|conn| conn.config.id == connection_id && !conn.expanded_tables.is_empty());
+    if snapshot.tables.is_empty() && snapshot.databases.is_empty() && !has_columns {
+        store
+            .update(cx, |store, cx| {
+                store.prefetch_full_schema(connection_id, cx)
+            })
+            .detach();
+    }
+    // A derived-table/CTE alias has no real table to look up columns
+    // from, so its own projected names are injected as a synthetic
+    // entry keyed by the alias — the data type is unknowable for a
+    // computed projection, so it is left blank rather than guessed.
+    let mut as_typed: HashSet<String> = context.cte_names.iter().cloned().collect();
+    for (alias, columns) in extra_columns {
+        as_typed.extend(columns.iter().cloned());
+        snapshot.columns_by_table.insert(
+            alias.to_lowercase(),
+            columns
+                .into_iter()
+                .map(|name| (name, String::new()))
+                .collect(),
+        );
+    }
+
+    let candidates = parameter_completions(text_before, full_text, driver)
+        .unwrap_or_else(|| build_candidates(&context, &snapshot, driver, text_before));
+    candidates
+        .iter()
+        .map(|item| {
+            let new_text = text_to_write(item, driver, text_before, &as_typed);
+            make_completion(item, new_text, replace_range.clone(), &icon_colors)
+        })
+        .collect()
+}
+
 impl CompletionProvider for SqlCompletionProvider {
     fn completions(
         &self,
@@ -1252,110 +1391,20 @@ impl CompletionProvider for SqlCompletionProvider {
         let replace_range = Self::compute_replace_range(buffer, buffer_position, cx);
 
         let Some((connection_id, driver, database)) =
-            resolve_connection(store.read(cx), self.connection_id)
+            resolve_connection(store.read(cx), Some(self.connection_id))
         else {
             return Task::ready(Ok(vec![]));
         };
 
-        // Try the AST binder first: it scopes tables through subqueries,
-        // derived tables, and CTEs exactly like real SQL rather than by
-        // offset heuristics. It only succeeds when the whole statement fully
-        // parses, which a dangling `alias.` mid-keystroke never does — the
-        // heuristic context below is then what actually drives completion,
-        // not a fallback bolted on as an afterthought.
         let full_text: String = buffer.read(cx).snapshot().text();
-        let cursor_offset = text_before.len();
-        let dialect = dialect_for_driver(driver);
-        let heuristic_context = parse_context(&text_before, dialect.as_deref());
-        let (context, extra_columns) = match ast_tables_in_scope(&full_text, driver, cursor_offset)
-        {
-            Some((tables_in_scope, extra_columns)) => (
-                ParsedContext {
-                    qualifier: heuristic_context.qualifier,
-                    kind: heuristic_context.kind,
-                    tables_in_scope,
-                    cte_names: heuristic_context.cte_names,
-                },
-                extra_columns,
-            ),
-            None => (heuristic_context, HashMap::new()),
-        };
-
-        let icon_colors = {
-            let colors = cx.theme().colors();
-            IconColors {
-                accent: colors.text_accent,
-                muted: colors.text_muted,
-                default: colors.text,
-            }
-        };
-
-        // Read the cached schema synchronously so completion is instant — no
-        // per-keystroke database round-trip. A full prefetch fills the index in
-        // the background on connect; if it has not landed for this connection
-        // yet, trigger it once here and answer with whatever is cached now.
-        let qualifier_schema = context.qualifier.as_ref().and_then(|qualifier| {
-            let databases = store
-                .read(cx)
-                .connections()
-                .iter()
-                .find(|c| c.config.id == connection_id)
-                .and_then(|c| c.databases.as_ref())?;
-            databases
-                .iter()
-                .find(|database| database.name == *qualifier)
-                .or_else(|| {
-                    databases
-                        .iter()
-                        .find(|database| database.name.eq_ignore_ascii_case(qualifier))
-                })
-                .map(|database| database.name.clone())
-        });
-
-        let mut snapshot = read_schema_snapshot(
-            store.read(cx),
-            connection_id,
-            &database,
-            qualifier_schema.as_deref(),
-            &context,
+        let completions = complete_sql(
+            &store,
+            (connection_id, driver, database),
+            &text_before,
+            &full_text,
+            replace_range,
+            cx,
         );
-        let has_columns = store
-            .read(cx)
-            .connections()
-            .iter()
-            .any(|conn| conn.config.id == connection_id && !conn.expanded_tables.is_empty());
-        if snapshot.tables.is_empty() && snapshot.databases.is_empty() && !has_columns {
-            store
-                .update(cx, |store, cx| {
-                    store.prefetch_full_schema(connection_id, cx)
-                })
-                .detach();
-        }
-        // A derived-table/CTE alias has no real table to look up columns
-        // from, so its own projected names are injected as a synthetic
-        // entry keyed by the alias — the data type is unknowable for a
-        // computed projection, so it is left blank rather than guessed.
-        let mut as_typed: HashSet<String> = context.cte_names.iter().cloned().collect();
-        for (alias, columns) in extra_columns {
-            as_typed.extend(columns.iter().cloned());
-            snapshot.columns_by_table.insert(
-                alias.to_lowercase(),
-                columns
-                    .into_iter()
-                    .map(|name| (name, String::new()))
-                    .collect(),
-            );
-        }
-
-        let candidates = parameter_completions(&text_before, &full_text, driver)
-            .unwrap_or_else(|| build_candidates(&context, &snapshot, driver, &text_before));
-        let completions = candidates
-            .iter()
-            .map(|item| {
-                let new_text = text_to_write(item, driver, &text_before, &as_typed);
-                make_completion(item, new_text, replace_range.clone(), &icon_colors)
-            })
-            .collect();
 
         Task::ready(Ok(vec![CompletionResponse {
             completions,
@@ -1408,7 +1457,7 @@ fn trailing_identifier_byte_len(text: &str) -> usize {
 pub fn install_on_editor(
     editor: Entity<Editor>,
     store: WeakEntity<DatabaseStore>,
-    connection_id: Option<ConnectionId>,
+    connection_id: ConnectionId,
     cx: &mut App,
 ) {
     editor.update(cx, |editor, _cx| {

@@ -80,6 +80,7 @@ pub(crate) struct WholeTableQuestion {
     cancel_focus: FocusHandle,
     confirm_focus: FocusHandle,
     scroll_handle: ScrollHandle,
+    title: &'static str,
     connection_label: SharedString,
     driver: DatabaseDriver,
     env_color: Option<gpui::Hsla>,
@@ -89,6 +90,11 @@ pub(crate) struct WholeTableQuestion {
 }
 
 impl WholeTableQuestion {
+    pub(crate) fn set_title(&mut self, title: &'static str, cx: &mut Context<Self>) {
+        self.title = title;
+        cx.notify();
+    }
+
     pub(crate) fn open(
         workspace: &mut Workspace,
         store: &Entity<DatabaseStore>,
@@ -114,6 +120,7 @@ impl WholeTableQuestion {
             cancel_focus: cx.focus_handle(),
             confirm_focus: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
+            title: "This Changes a Whole Table",
             connection_label: connection_label.into(),
             driver,
             env_color,
@@ -260,7 +267,7 @@ impl Render for WholeTableQuestion {
                 this.focus_the_other_button(window, cx);
             }))
             .child(crate::widgets::dialog_header(
-                "This Changes a Whole Table",
+                self.title,
                 "whole-table-close",
                 cx.listener(|_, _, _, cx| cx.emit(DismissEvent)),
                 cx,

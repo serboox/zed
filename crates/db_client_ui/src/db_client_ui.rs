@@ -27,6 +27,7 @@ mod sql_binder;
 mod sql_completion_provider;
 pub mod sql_exec;
 mod sql_highlight;
+mod sql_in_code;
 mod sql_validator;
 mod statement_chooser;
 mod store;
@@ -50,4 +51,5 @@ use gpui::App;
 pub fn init(cx: &mut App) {
     panel::init(cx);
     db_agent_tools::init();
+    sql_in_code::init(cx);
 }

@@ -731,6 +731,7 @@ pub(crate) struct TooltipBounds {
 pub(crate) struct TooltipRequest {
     id: TooltipId,
     tooltip: AnyTooltip,
+    source: Option<HitboxId>,
 }
 
 /// The ids of the elements being drawn, root first, with the hash of every
@@ -4505,6 +4506,43 @@ impl Window {
         }
     }
 
+    /// Says what the tooltip is about, which keeps it from being shown over whatever covers
+    /// that at the pointer.
+    pub(crate) fn set_tooltip_source(&mut self, id: TooltipId, source: HitboxId) {
+        let request = self
+            .next_frame
+            .tooltip_requests
+            .iter_mut()
+            .flatten()
+            .rev()
+            .find(|request| request.id == id);
+        if let Some(request) = request {
+            request.source = Some(source);
+        }
+    }
+
+    fn is_covered_at_the_pointer(&self, hitbox: HitboxId) -> bool {
+        let position = self.mouse_position;
+        let is_under_the_pointer = self
+            .next_frame
+            .hitboxes
+            .iter()
+            .find(|known| known.id == hitbox)
+            .is_some_and(|known| {
+                known
+                    .bounds
+                    .intersect(&known.content_mask.bounds)
+                    .contains(&position)
+            });
+        let hit_test = self.next_frame.hit_test(position);
+        is_under_the_pointer
+            && !hit_test
+                .ids
+                .iter()
+                .take(hit_test.hover_hitbox_count)
+                .any(|id| *id == hitbox)
+    }
+
     fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
         // Use indexing instead of iteration to avoid borrowing self for the duration of the loop.
         for tooltip_request_index in (0..self.next_frame.tooltip_requests.len()).rev() {
@@ -4517,6 +4555,14 @@ impl Window {
                 log::error!("Unexpectedly absent TooltipRequest");
                 continue;
             };
+            // The delay is over by the bounds of the source alone, and a menu may have opened
+            // over it meanwhile.
+            if tooltip_request
+                .source
+                .is_some_and(|source| self.is_covered_at_the_pointer(source))
+            {
+                continue;
+            }
             let mut element = tooltip_request.tooltip.view.clone().into_any_element();
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
@@ -4899,9 +4945,11 @@ impl Window {
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
-        self.next_frame
-            .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+        self.next_frame.tooltip_requests.push(Some(TooltipRequest {
+            id,
+            tooltip,
+            source: None,
+        }));
         id
     }
 

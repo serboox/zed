@@ -226,6 +226,7 @@ where
             .text_ui(app)
             .py_1()
             .px_2()
+            .debug_selector(|| "TOOLTIP".to_string())
             .map(|el| f(el, cx)),
     )
 }

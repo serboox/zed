@@ -238,6 +238,56 @@ fn redact_password(config: &ConnectionConfig) -> ConnectionConfig {
     redacted
 }
 
+/// How long after a statement that changed a schema it is read again. A script of many
+/// such statements is followed by one reading.
+const REREAD_THE_SCHEMA_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn changes_the_schema(driver: DatabaseDriver, sql: &str) -> bool {
+    use db_client::QueryLanguage;
+    let words = crate::result_view::statement_words(sql);
+    let first = words.split(' ').next().unwrap_or_default();
+    matches!(
+        driver.query_language(),
+        QueryLanguage::Sql | QueryLanguage::Cql | QueryLanguage::PartiQl
+    ) && matches!(first, "CREATE" | "ALTER" | "DROP" | "RENAME")
+}
+
+/// What statements have changed in a schema since it was last read.
+struct SchemaToReread {
+    /// The words of these statements, the names of the changed tables among them.
+    words: HashSet<String>,
+    _waiting: Task<()>,
+}
+
+/// The parts of a text that a name can be made of, in lower case.
+fn words_of(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|character: char| {
+        !(character.is_alphanumeric() || character == '_' || character == '$')
+    })
+    .filter(|word| !word.is_empty())
+    .map(str::to_lowercase)
+}
+
+/// Whether statements of these words may name a table. One with a space in its name is
+/// told by its parts, and is then read once more than it has to be at worst.
+fn is_made_of(name: &str, words: &HashSet<String>) -> bool {
+    words_of(name).all(|word| words.contains(&word))
+}
+
+/// Whether `sql` names the database `known`, as a word of its own.
+fn names(sql: &str, known: &str) -> bool {
+    let is_part_of_a_name =
+        |character: char| character.is_alphanumeric() || character == '_' || character == '$';
+    sql.match_indices(known).any(|(at, found)| {
+        !known.is_empty()
+            && !sql[..at].chars().next_back().is_some_and(is_part_of_a_name)
+            && !sql[at + found.len()..]
+                .chars()
+                .next()
+                .is_some_and(is_part_of_a_name)
+    })
+}
+
 /// Whether `text` could change data, read in the connection's own language:
 /// a MongoDB or Redis command is not SQL, and reading it as SQL refuses every
 /// one of them, reads included.
@@ -525,6 +575,9 @@ pub struct DatabaseStore {
     /// them. Kept apart from the counter above, which only has to say whether
     /// anything is running.
     running_queries: Arc<RunningQueries>,
+    /// The schemas a statement has just changed, waiting to be read again once no
+    /// other statement follows it.
+    schemas_to_reread: HashMap<(ConnectionId, String), SchemaToReread>,
     /// How many times a stop was asked for on each connection. A script that
     /// runs statement after statement compares this with what it saw when it
     /// began, so a stop that comes between two statements still stops it.
@@ -1047,6 +1100,7 @@ impl DatabaseStore {
             schema_load_errors: HashMap::new(),
             queries_in_flight: HashMap::new(),
             running_queries: Arc::new(RunningQueries::default()),
+            schemas_to_reread: HashMap::new(),
             stop_requests: HashMap::new(),
             stops_in_progress: HashMap::new(),
             last_stops: HashMap::new(),
@@ -2881,6 +2935,169 @@ impl DatabaseStore {
         })
     }
 
+    /// Reads the schema again after a statement that changed it, so that the tree, the
+    /// completion and the checks know of the table it made. Only what was read before
+    /// is read again.
+    fn reread_what_was_changed(
+        &mut self,
+        id: ConnectionId,
+        database: &str,
+        sql: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.connections.iter().find(|c| c.config.id == id) else {
+            return;
+        };
+        if !changes_the_schema(conn.config.driver, sql) {
+            return;
+        }
+        let changed: Vec<String> = conn
+            .expanded_databases
+            .keys()
+            .filter(|known| *known == database || names(sql, known))
+            .cloned()
+            .collect();
+        for database in changed {
+            let key = (id, database);
+            let mut words = self
+                .schemas_to_reread
+                .remove(&key)
+                .map(|waiting| waiting.words)
+                .unwrap_or_default();
+            words.extend(words_of(sql));
+            let waiting = cx.spawn({
+                let key = key.clone();
+                async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(REREAD_THE_SCHEMA_AFTER)
+                            .await;
+                        let is_started = this.update(cx, |store, cx| {
+                            // It would put back what it read before the change.
+                            if store.prefetching_schema.contains(&id) {
+                                return false;
+                            }
+                            // This lets go of the very task that is running, so the
+                            // reading has to be one of its own.
+                            if let Some(changed) = store.schemas_to_reread.remove(&key) {
+                                store
+                                    .reread_schema(id, key.1.clone(), changed.words, cx)
+                                    .detach_and_log_err(cx);
+                            }
+                            true
+                        });
+                        if is_started.unwrap_or(true) {
+                            break;
+                        }
+                    }
+                }
+            });
+            self.schemas_to_reread.insert(
+                key,
+                SchemaToReread {
+                    words,
+                    _waiting: waiting,
+                },
+            );
+        }
+    }
+
+    /// Reads which tables and views there are, and the columns of those that are new or
+    /// that `words` name. What is known of the others stays.
+    fn reread_schema(
+        &mut self,
+        id: ConnectionId,
+        database: String,
+        words: HashSet<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let Some(conn) = self.connections.iter().find(|c| c.config.id == id) else {
+            return Task::ready(Ok(()));
+        };
+        let Some(provider) = conn.provider.clone() else {
+            return Task::ready(Ok(()));
+        };
+        let epoch = conn.epoch;
+        let known: HashSet<String> = conn
+            .expanded_databases
+            .get(&database)
+            .into_iter()
+            .flatten()
+            .map(|table| table.name.clone())
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let tables = provider.list_tables(&database).await?;
+            let views = provider.list_views(&database).await.unwrap_or_default();
+            let changed: Vec<String> = tables
+                .iter()
+                .map(|table| &table.name)
+                .filter(|name| !known.contains(*name) || is_made_of(name, &words))
+                .take(MAX_PREFETCH_TABLES_PER_DATABASE)
+                .cloned()
+                .collect();
+            let columns: HashMap<String, Arc<[ColumnInfo]>> = match changed.is_empty() {
+                true => HashMap::new(),
+                false => provider
+                    .describe_database(&database, &changed)
+                    .await
+                    .log_err()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(table, columns)| (table, columns.into()))
+                    .collect(),
+            };
+            this.update(cx, |this, cx| {
+                let Some(conn) = this.connection_at_epoch(id, epoch) else {
+                    return;
+                };
+                // A changed table that could not be described is one of unknown columns, so
+                // that whoever needs them asks again.
+                let is_as_before: HashSet<&str> = tables
+                    .iter()
+                    .map(|table| table.name.as_str())
+                    .chain(views.iter().map(String::as_str))
+                    .filter(|name| !changed.iter().any(|table| table == name))
+                    .collect();
+                conn.expanded_tables.retain(|(in_database, table), _| {
+                    *in_database != database || is_as_before.contains(table.as_str())
+                });
+                for (table, columns) in &columns {
+                    conn.expanded_tables
+                        .insert((database.clone(), table.clone()), columns.clone());
+                }
+                conn.expanded_databases
+                    .insert(database.clone(), tables.clone());
+                conn.db_views.insert(database.clone(), views.clone());
+
+                // What the next start of the editor shows before it asks the server.
+                if let Some(snapshot) = this.schema_cache.get_mut(&id) {
+                    let snapshot = Arc::make_mut(snapshot);
+                    let kept = snapshot.columns.entry(database.clone()).or_default();
+                    kept.retain(|table, _| is_as_before.contains(table.as_str()));
+                    kept.extend(columns);
+                    snapshot.tables.insert(database.clone(), tables.clone());
+                    snapshot.views.insert(database.clone(), views.clone());
+                    this.persist_schema_snapshot(id, cx);
+                }
+                if let Some(texts) = this
+                    .ddl_cache
+                    .get_mut(&id)
+                    .and_then(|cache| cache.tables.get_mut(&database))
+                {
+                    let before = texts.len();
+                    texts.retain(|table, _| {
+                        is_as_before.contains(table.as_str()) && !is_made_of(table, &words)
+                    });
+                    if texts.len() != before {
+                        this.persist_ddl_cache(cx);
+                    }
+                }
+                cx.emit(DatabaseStoreEvent::SchemaChanged);
+                cx.notify();
+            })
+        })
+    }
+
     /// Loads a table's columns into the schema cache for autocomplete, without
     /// marking the tree node expanded. No-op when already cached.
     pub fn ensure_columns_for_completion(
@@ -3083,6 +3300,7 @@ impl DatabaseStore {
                                     cx.notify();
                                 }
                             }
+                            store.reread_what_was_changed(id, &database, &sql, cx);
                         })
                         .ok();
                     }
@@ -4730,6 +4948,321 @@ mod tests {
                 definition: Some("DELETE FROM sessions WHERE expired = 1".into()),
             }])
         }
+    }
+
+    /// Tables with their columns, changed by the statements it is given.
+    #[derive(Default)]
+    struct ChangingProvider {
+        tables: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>,
+        listings: std::sync::atomic::AtomicUsize,
+        described: std::sync::Mutex<Vec<String>>,
+        is_failing: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DbProvider for ChangingProvider {
+        async fn ping(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> Result<Vec<DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(&self, _database: &str) -> Result<Vec<TableInfo>> {
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let tables = self.tables.lock().expect("nobody panicked");
+            Ok(tables
+                .keys()
+                .map(|name| TableInfo {
+                    name: name.clone(),
+                    kind: db_client::TableKind::Table,
+                })
+                .collect())
+        }
+        async fn describe_table(&self, _database: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+            self.described
+                .lock()
+                .expect("nobody panicked")
+                .push(table.to_string());
+            anyhow::ensure!(
+                !self.is_failing.load(std::sync::atomic::Ordering::SeqCst),
+                "the server does not answer"
+            );
+            let tables = self.tables.lock().expect("nobody panicked");
+            Ok(tables
+                .get(table)
+                .into_iter()
+                .flatten()
+                .map(|name| ColumnInfo {
+                    name: name.clone(),
+                    data_type: "int".to_string(),
+                    is_nullable: false,
+                    column_key: None,
+                    default_value: None,
+                    extra: String::new(),
+                })
+                .collect())
+        }
+        async fn execute_query(
+            &self,
+            _database: &str,
+            sql: &str,
+        ) -> Result<db_client::schema::QueryResult> {
+            let mut tables = self.tables.lock().expect("nobody panicked");
+            let statement = sql.lines().last().unwrap_or_default();
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            match words.as_slice() {
+                ["CREATE", "TABLE", name, column, ..] => {
+                    tables.insert(name.to_string(), vec![column.to_string()]);
+                }
+                ["ALTER", "TABLE", name, "ADD", column, ..] => tables
+                    .entry(name.trim_matches('"').to_string())
+                    .or_default()
+                    .push(column.to_string()),
+                ["DROP", "TABLE", name] => {
+                    tables.remove(*name);
+                }
+                _ => {}
+            }
+            Ok(db_client::schema::QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                rows_affected: 0,
+                execution_time_ms: 0,
+                timing: None,
+                raw_documents: None,
+            })
+        }
+        async fn get_table_ddl(&self, _database: &str, table: &str) -> Result<String> {
+            Ok(format!("CREATE TABLE {table}"))
+        }
+    }
+
+    /// A store with the schema `shop` open in the tree.
+    fn a_changing_schema(
+        tables: &[(&str, &str)],
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<DatabaseStore>, ConnectionId, Arc<ChangingProvider>) {
+        let provider = Arc::new(ChangingProvider::default());
+        provider.tables.lock().expect("nobody panicked").extend(
+            tables
+                .iter()
+                .map(|(name, column)| (name.to_string(), vec![column.to_string()])),
+        );
+        let config = ConnectionConfig::default();
+        let id = config.id;
+        let store = cx.new(DatabaseStore::new);
+        store.update(cx, |store, cx| {
+            store.add_connected_for_test(config, provider.clone(), cx);
+            store
+                .toggle_database_expanded(id, "shop".to_string(), cx)
+                .detach();
+        });
+        cx.run_until_parked();
+        (store, id, provider)
+    }
+
+    async fn run_in_shop(
+        store: &Entity<DatabaseStore>,
+        id: ConnectionId,
+        sql: &str,
+        cx: &mut gpui::TestAppContext,
+    ) {
+        store
+            .update(cx, |store, cx| {
+                store.execute_query(id, "shop".to_string(), sql.to_string(), cx)
+            })
+            .await
+            .expect("it runs");
+    }
+
+    fn the_schema_is_read_again(cx: &mut gpui::TestAppContext) {
+        cx.executor().advance_clock(REREAD_THE_SCHEMA_AFTER * 2);
+        cx.run_until_parked();
+    }
+
+    /// The tables of `shop` that the tree shows, each with the columns that are known.
+    fn known_of_shop(
+        store: &Entity<DatabaseStore>,
+        cx: &mut gpui::TestAppContext,
+    ) -> Vec<(String, Vec<String>)> {
+        store.read_with(cx, |store, _| {
+            let conn = &store.connections()[0];
+            conn.expanded_databases["shop"]
+                .iter()
+                .map(|table| {
+                    let columns = conn
+                        .expanded_tables
+                        .get(&("shop".to_string(), table.name.clone()))
+                        .into_iter()
+                        .flat_map(|columns| columns.iter())
+                        .map(|column| column.name.clone())
+                        .collect();
+                    (table.name.clone(), columns)
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn the_tables_are_read_again_once_after_the_statements_that_made_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, id, provider) = a_changing_schema(&[], cx);
+        assert_eq!(provider.listings.load(SeqCst), 1);
+
+        run_in_shop(&store, id, "SELECT 1", cx).await;
+        the_schema_is_read_again(cx);
+        assert_eq!(provider.listings.load(SeqCst), 1, "a read changes nothing");
+
+        for number in 0..5 {
+            let sql = format!("-- one more\nCREATE TABLE t{number} id int");
+            run_in_shop(&store, id, &sql, cx).await;
+        }
+        the_schema_is_read_again(cx);
+        assert_eq!(known_of_shop(&store, cx).len(), 5);
+        assert_eq!(provider.listings.load(SeqCst), 2, "all of them at once");
+    }
+
+    #[gpui::test]
+    async fn only_what_a_statement_changed_is_read_again(cx: &mut gpui::TestAppContext) {
+        let (store, id, provider) = a_changing_schema(
+            &[("carts", "id"), ("order items", "id"), ("users", "id")],
+            cx,
+        );
+        for table in ["carts", "order items", "users"] {
+            store
+                .update(cx, |store, cx| {
+                    store.ensure_columns_for_completion(id, "shop".into(), table.into(), cx)
+                })
+                .await
+                .expect("the columns are read");
+            store
+                .update(cx, |store, cx| {
+                    store.get_table_ddl(id, "shop".into(), table.into(), cx)
+                })
+                .await
+                .expect("the text is read");
+        }
+        let described = |cx: &mut gpui::TestAppContext| {
+            cx.run_until_parked();
+            std::mem::take(&mut *provider.described.lock().expect("nobody panicked"))
+        };
+        assert_eq!(described(cx).len(), 3);
+        let of = |table: &str, columns: &[&str]| {
+            (
+                table.to_string(),
+                columns
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        run_in_shop(&store, id, "ALTER TABLE carts ADD total int", cx).await;
+        the_schema_is_read_again(cx);
+        assert_eq!(described(cx), ["carts"]);
+        assert_eq!(
+            known_of_shop(&store, cx),
+            [
+                of("carts", &["id", "total"]),
+                of("order items", &["id"]),
+                of("users", &["id"])
+            ]
+        );
+        let texts_kept = store.read_with(cx, |store, _| {
+            ["carts", "users"].map(|table| store.cached_table_ddl(id, "shop", table).is_some())
+        });
+        assert_eq!(
+            texts_kept,
+            [false, true],
+            "the text of the changed one is old"
+        );
+
+        run_in_shop(&store, id, "CREATE TABLE bills id int", cx).await;
+        run_in_shop(&store, id, "DROP TABLE users", cx).await;
+        the_schema_is_read_again(cx);
+        assert_eq!(described(cx), ["bills"]);
+        assert_eq!(
+            known_of_shop(&store, cx),
+            [
+                of("bills", &["id"]),
+                of("carts", &["id", "total"]),
+                of("order items", &["id"]),
+            ]
+        );
+        store.read_with(cx, |store, _| {
+            let gone = ("shop".to_string(), "users".to_string());
+            assert!(!store.connections()[0].expanded_tables.contains_key(&gone));
+        });
+    }
+
+    #[gpui::test]
+    async fn a_changed_table_that_was_not_described_is_asked_about_again(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, id, provider) = a_changing_schema(&[("carts", "id"), ("users", "id")], cx);
+        let needed = |table: &str, cx: &mut gpui::TestAppContext| {
+            store.update(cx, |store, cx| {
+                store
+                    .ensure_columns_for_completion(id, "shop".into(), table.into(), cx)
+                    .detach_and_log_err(cx);
+            });
+            cx.run_until_parked();
+        };
+        needed("carts", cx);
+        needed("users", cx);
+        let columns = |cx: &mut gpui::TestAppContext| {
+            known_of_shop(&store, cx)
+                .into_iter()
+                .map(|(_, columns)| columns)
+                .collect::<Vec<_>>()
+        };
+
+        provider.is_failing.store(true, SeqCst);
+        run_in_shop(&store, id, "ALTER TABLE carts ADD total int", cx).await;
+        the_schema_is_read_again(cx);
+        assert_eq!(
+            columns(cx),
+            [Vec::new(), vec!["id".to_string()]],
+            "the old columns of the changed one are of no use"
+        );
+
+        provider.is_failing.store(false, SeqCst);
+        needed("carts", cx);
+        assert_eq!(
+            columns(cx),
+            [
+                vec!["id".to_string(), "total".to_string()],
+                vec!["id".to_string()]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_is_told_by_the_words_of_a_statement() {
+        let words: HashSet<String> =
+            words_of("ALTER TABLE \"Shop\".\"Order Items\" ADD total int").collect();
+        for (name, expected) in [
+            ("order items", true),
+            ("Order Items", true),
+            ("orders", false),
+            ("items", true),
+            ("order_items", false),
+        ] {
+            assert_eq!(is_made_of(name, &words), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_database_is_named_by_a_whole_word() {
+        assert!(names("CREATE TABLE shop.t (a int)", "shop"));
+        assert!(names("drop table `shop`.`t`", "shop"));
+        assert!(!names("CREATE TABLE workshop.t (a int)", "shop"));
+        assert!(!names("CREATE TABLE shop_old.t (a int)", "shop"));
+        assert!(!names("CREATE TABLE t (a int)", ""));
     }
 
     #[gpui::test]

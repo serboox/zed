@@ -42,6 +42,7 @@ use db_client::{
     ProcedureKind, QueryLanguage, QueryResult, RowSelection, TableName,
     couchbase::{self, NewDocument},
     etcd,
+    row_type::RowLanguage,
     schema::{ColumnInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo, SequenceInfo, TriggerInfo},
     surrealql,
 };
@@ -55,7 +56,7 @@ use gpui::{
     Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, anchored, deferred,
     div, px, uniform_list,
 };
-use language::{Anchor, Buffer, BufferId, BufferRow};
+use language::{Anchor, Buffer, BufferId, BufferRow, BufferSnapshot};
 use multi_buffer::MultiBuffer;
 use project::{
     DocumentHighlight, InlayHint, InvalidationStrategy, Location, LocationLink, ProjectTransaction,
@@ -983,10 +984,31 @@ fn render_schema_status_indicator(
     }
 }
 
-struct DbSemanticsProvider {
-    connection_id: ConnectionId,
-    store: WeakEntity<DatabaseStore>,
-    workspace: WeakEntity<Workspace>,
+/// Where the text of a table is opened when a link leads to it.
+#[derive(Clone)]
+pub(crate) enum LinksOpenIn {
+    Workspace(WeakEntity<Workspace>),
+    Project(WeakEntity<project::Project>),
+}
+
+impl LinksOpenIn {
+    fn project(&self, cx: &App) -> Option<Entity<project::Project>> {
+        match self {
+            LinksOpenIn::Workspace(workspace) => workspace
+                .read_with(cx, |workspace, _| workspace.project().clone())
+                .ok(),
+            LinksOpenIn::Project(project) => project.upgrade(),
+        }
+    }
+}
+
+pub(crate) struct DbSemanticsProvider {
+    pub(crate) connection_id: ConnectionId,
+    pub(crate) store: WeakEntity<DatabaseStore>,
+    pub(crate) opens_in: LinksOpenIn,
+    /// The database that names without one are looked for in, if it is not the one the
+    /// connection starts in.
+    pub(crate) database: Option<String>,
 }
 
 impl crate::sql_binder::SchemaLookup for ActiveConnection {
@@ -2065,11 +2087,14 @@ fn default_database(conn: &ActiveConnection) -> Option<String> {
 impl SemanticsProvider for DbSemanticsProvider {
     fn hover(
         &self,
-        _buffer: &Entity<Buffer>,
-        _position: Anchor,
-        _cx: &mut App,
+        buffer: &Entity<Buffer>,
+        position: Anchor,
+        cx: &mut App,
     ) -> Option<Task<Option<Vec<project::Hover>>>> {
-        None
+        let snapshot = buffer.read(cx).snapshot();
+        let offset = snapshot.offset_for_anchor(&position);
+        let hover = self.hover_in(&snapshot, &snapshot.text(), offset, cx)?;
+        Some(Task::ready(Some(vec![hover])))
     }
 
     fn inline_values(
@@ -2138,6 +2163,71 @@ impl SemanticsProvider for DbSemanticsProvider {
         let snapshot = buffer.read(cx).snapshot();
         let offset = snapshot.offset_for_anchor(&position);
         let text = snapshot.text();
+        self.definitions_in(buffer, &snapshot, text, offset, cx)
+    }
+
+    fn link_candidate_range(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: Anchor,
+        cx: &mut App,
+    ) -> Option<std::ops::Range<Anchor>> {
+        let snapshot = buffer.read(cx).snapshot();
+        let offset = snapshot.offset_for_anchor(&position);
+        self.link_range_in(&snapshot, &snapshot.text(), offset, cx)
+    }
+
+    fn range_for_rename(
+        &self,
+        _buffer: &Entity<Buffer>,
+        _position: Anchor,
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<Option<editor::RenameTarget>>> {
+        Task::ready(Ok(None))
+    }
+
+    fn perform_rename(
+        &self,
+        _buffer: &Entity<Buffer>,
+        _position: Anchor,
+        _new_name: String,
+        _language_server_id: Option<language::LanguageServerId>,
+        _cx: &mut App,
+    ) -> Option<Task<anyhow::Result<ProjectTransaction>>> {
+        None
+    }
+}
+
+enum AstDefinitionTarget {
+    Table {
+        database: String,
+        table: String,
+    },
+    Database {
+        database: String,
+    },
+    Column {
+        database: String,
+        table: String,
+        column: String,
+    },
+}
+
+impl DbSemanticsProvider {
+    fn database_of(&self, conn: &ActiveConnection) -> Option<String> {
+        self.database.clone().or_else(|| default_database(conn))
+    }
+
+    /// Where what is written at `offset` of `text` leads to. A place in `text` is the same
+    /// place in `buffer`, of which it may be a part.
+    pub(crate) fn definitions_in(
+        &self,
+        buffer: &Entity<Buffer>,
+        snapshot: &BufferSnapshot,
+        text: String,
+        offset: usize,
+        cx: &mut App,
+    ) -> Option<Task<anyhow::Result<Option<Vec<LocationLink>>>>> {
         let dialect = connection_dialect(&self.store, self.connection_id, cx);
 
         // Try a real AST-based resolution first: it parses the statement
@@ -2200,7 +2290,7 @@ impl SemanticsProvider for DbSemanticsProvider {
                         .connections
                         .iter()
                         .find(|c| c.config.id == self.connection_id)?;
-                    let db = database_opt.clone().or_else(|| default_database(conn))?;
+                    let db = database_opt.clone().or_else(|| self.database_of(conn))?;
                     Some((db, table_name.clone()))
                 })
                 .ok()
@@ -2261,7 +2351,7 @@ impl SemanticsProvider for DbSemanticsProvider {
                                 insert_context
                                     .database
                                     .clone()
-                                    .or_else(|| default_database(conn))
+                                    .or_else(|| self.database_of(conn))
                             })
                             .ok()
                             .flatten();
@@ -2305,7 +2395,7 @@ impl SemanticsProvider for DbSemanticsProvider {
                                     .connections
                                     .iter()
                                     .find(|c| c.config.id == self.connection_id)?;
-                                schema.clone().or_else(|| default_database(conn))
+                                schema.clone().or_else(|| self.database_of(conn))
                             })
                             .ok()
                             .flatten();
@@ -2352,7 +2442,7 @@ impl SemanticsProvider for DbSemanticsProvider {
                         .connections
                         .iter()
                         .find(|c| c.config.id == self.connection_id)?;
-                    let default_database = default_database(conn);
+                    let default_database = self.database_of(conn);
                     let resolve_database =
                         |schema: Option<String>| schema.or_else(|| default_database.clone());
 
@@ -2417,7 +2507,7 @@ impl SemanticsProvider for DbSemanticsProvider {
                         .connections
                         .iter()
                         .find(|c| c.config.id == self.connection_id)?;
-                    let db = database_opt.clone().or_else(|| default_database(conn))?;
+                    let db = database_opt.clone().or_else(|| self.database_of(conn))?;
                     Some((db, table_name.clone()))
                 })
                 .ok()
@@ -2439,16 +2529,14 @@ impl SemanticsProvider for DbSemanticsProvider {
         None
     }
 
-    fn link_candidate_range(
+    pub(crate) fn link_range_in(
         &self,
-        buffer: &Entity<Buffer>,
-        position: Anchor,
-        cx: &mut App,
+        snapshot: &BufferSnapshot,
+        text: &str,
+        offset: usize,
+        cx: &App,
     ) -> Option<std::ops::Range<Anchor>> {
-        let snapshot = buffer.read(cx).snapshot();
-        let offset = snapshot.offset_for_anchor(&position);
-        let text = snapshot.text();
-        let range = self.candidate_entity_range(&text, offset, cx)?;
+        let range = self.candidate_entity_range(text, offset, cx)?;
         // Only underline when the cursor is on the entity token itself. The
         // scanners resolve the statement's entity from any position inside the
         // statement, so without this guard whitespace and keywords would also
@@ -2459,43 +2547,67 @@ impl SemanticsProvider for DbSemanticsProvider {
         Some(snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end))
     }
 
-    fn range_for_rename(
+    /// What the table or the column at `offset` of `text` is.
+    pub(crate) fn hover_in(
         &self,
-        _buffer: &Entity<Buffer>,
-        _position: Anchor,
-        _cx: &mut App,
-    ) -> Task<anyhow::Result<Option<editor::RenameTarget>>> {
-        Task::ready(Ok(None))
+        snapshot: &BufferSnapshot,
+        text: &str,
+        offset: usize,
+        cx: &App,
+    ) -> Option<project::Hover> {
+        let (text, range) = self.described_at(text, offset, cx)?;
+        Some(project::Hover {
+            contents: vec![project::HoverBlock {
+                text,
+                kind: project::HoverBlockKind::Markdown,
+            }],
+            range: Some(snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end)),
+            language: None,
+        })
     }
 
-    fn perform_rename(
+    fn described_at(
         &self,
-        _buffer: &Entity<Buffer>,
-        _position: Anchor,
-        _new_name: String,
-        _language_server_id: Option<language::LanguageServerId>,
-        _cx: &mut App,
-    ) -> Option<Task<anyhow::Result<ProjectTransaction>>> {
-        None
+        text: &str,
+        offset: usize,
+        cx: &App,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        let target = self.ast_definition_target(text, offset, cx).or_else(|| {
+            let dialect = connection_dialect(&self.store, self.connection_id, cx);
+            let table = statement_table_reference_at_offset(text, offset, dialect.as_deref())?;
+            let database = table.database.or_else(|| self.database.clone())?;
+            Some((
+                AstDefinitionTarget::Table {
+                    database,
+                    table: table.table,
+                },
+                table.start..table.end,
+            ))
+        });
+        let (target, range) = target.filter(|(_, range)| range.contains(&offset))?;
+        let (database, table, column) = match target {
+            AstDefinitionTarget::Table { database, table } => (database, table, None),
+            AstDefinitionTarget::Column {
+                database,
+                table,
+                column,
+            } => (database, table, Some(column)),
+            AstDefinitionTarget::Database { .. } => return None,
+        };
+        let described = self
+            .store
+            .read_with(cx, |store, _| {
+                let conn = store
+                    .connections
+                    .iter()
+                    .find(|c| c.config.id == self.connection_id)?;
+                crate::sql_in_code::described(conn, &database, &table, column.as_deref())
+            })
+            .ok()
+            .flatten()?;
+        Some((described, range))
     }
-}
 
-enum AstDefinitionTarget {
-    Table {
-        database: String,
-        table: String,
-    },
-    Database {
-        database: String,
-    },
-    Column {
-        database: String,
-        table: String,
-        column: String,
-    },
-}
-
-impl DbSemanticsProvider {
     /// Resolves the token at `offset` via the AST scope-stack binder
     /// (`sql_binder`), reading only the connection's cached schema -- never a
     /// live connection. Returns `None` when the statement doesn't fully parse,
@@ -2514,7 +2626,7 @@ impl DbSemanticsProvider {
                     .connections
                     .iter()
                     .find(|c| c.config.id == self.connection_id)?;
-                let default_database = default_database(conn);
+                let default_database = self.database_of(conn);
                 let (target, range) = crate::sql_binder::resolve_navigation_at(
                     text,
                     conn.config.driver,
@@ -2568,7 +2680,7 @@ impl DbSemanticsProvider {
                     .connections
                     .iter()
                     .find(|c| c.config.id == self.connection_id)?;
-                let default_database = default_database(conn);
+                let default_database = self.database_of(conn);
                 crate::sql_binder::resolve_navigation_at(
                     text,
                     conn.config.driver,
@@ -2615,14 +2727,17 @@ impl DbSemanticsProvider {
         + 'static,
     ) -> Task<anyhow::Result<Option<Vec<LocationLink>>>> {
         let store = self.store.clone();
-        let workspace = self.workspace.clone();
+        let opens_in = self.opens_in.clone();
         cx.spawn(async move |cx| {
             let ddl_task = store.update(cx, |store, cx| make_ddl_task(store, cx))?;
             let ddl = ddl_task.await?;
 
-            let language_task = workspace.read_with(cx, |ws, _| {
-                ws.app_state().languages.language_for_name("SQL")
-            })?;
+            let project = cx
+                .update(|cx| opens_in.project(cx))
+                .context("the project of this editor is closed")?;
+            let language_task = project.read_with(cx, |project, _| {
+                project.languages().language_for_name("SQL")
+            });
             let language = language_task.await.ok();
 
             let target_offset = focus_column
@@ -2630,11 +2745,9 @@ impl DbSemanticsProvider {
                 .and_then(|column| find_column_definition_offset(&ddl, column))
                 .unwrap_or(0);
 
-            let ddl_buffer = workspace.update(cx, |ws, cx| {
-                ws.project().update(cx, |project, cx| {
-                    project.create_local_buffer(&ddl, language, false, cx)
-                })
-            })?;
+            let ddl_buffer = project.update(cx, |project, cx| {
+                project.create_local_buffer(&ddl, language, false, cx)
+            });
 
             let target_anchor = ddl_buffer.read_with(cx, |buf, _| buf.anchor_before(target_offset));
 
@@ -2660,7 +2773,7 @@ impl DbSemanticsProvider {
 // look-up, completion scoping, INSERT column context) -- do not reintroduce
 // a local `rfind(';')`/`find(';')` pair, which silently breaks on any value
 // containing a semicolon.
-fn statement_bounds_at_offset(
+pub(crate) fn statement_bounds_at_offset(
     text: &str,
     cursor: usize,
     dialect: Option<&dyn Dialect>,
@@ -3139,14 +3252,15 @@ fn install_db_editor_features(
     workspace: WeakEntity<Workspace>,
     cx: &mut App,
 ) {
-    let connection_id = store
+    // Every editor of the workspace comes here. In one that is no console the project
+    // answers: about the code, and about the SQL in it through `sql_in_code`.
+    let Some(connection_id) = store
         .upgrade()
-        .and_then(|store_entity| console_connection_for_editor(&editor, &store_entity, cx));
-    install_on_editor(editor.clone(), store.clone(), connection_id, cx);
-
-    let Some(connection_id) = connection_id else {
+        .and_then(|store_entity| console_connection_for_editor(&editor, &store_entity, cx))
+    else {
         return;
     };
+    install_on_editor(editor.clone(), store.clone(), connection_id, cx);
 
     let env_color = connection_env_color(&store, connection_id, cx);
     let driver = connection_driver(&store, connection_id, cx);
@@ -3160,7 +3274,8 @@ fn install_db_editor_features(
         editor.set_semantics_provider(Some(Rc::new(DbSemanticsProvider {
             connection_id,
             store,
-            workspace,
+            opens_in: LinksOpenIn::Workspace(workspace),
+            database: None,
         })));
     });
     install_sql_validation(editor.clone(), validation_store, connection_id, cx);
@@ -6786,7 +6901,8 @@ impl DatabasePanel {
                                 ed.set_semantics_provider(Some(Rc::new(DbSemanticsProvider {
                                     connection_id,
                                     store: store.clone(),
-                                    workspace: workspace_weak.clone(),
+                                    opens_in: LinksOpenIn::Workspace(workspace_weak.clone()),
+                                    database: None,
                                 })));
                                 ed
                             });
@@ -10999,6 +11115,27 @@ impl DatabasePanel {
                                                             });
                                                         }
                                                     })
+                                                    .submenu("Copy Row Type as", {
+                                                        let entity = entity.clone();
+                                                        let db = db.clone();
+                                                        let tbl = tbl.clone();
+                                                        move |menu, _, _| {
+                                                            RowLanguage::ALL.into_iter().fold(menu, |menu, language| {
+                                                                let entity = entity.clone();
+                                                                let db = db.clone();
+                                                                let tbl = tbl.clone();
+                                                                menu.entry(language.label(), None, move |_, cx| {
+                                                                    entity.update(cx, |panel, cx| {
+                                                                        panel.copy_row_type(id, db.clone(), tbl.clone(), language, cx);
+                                                                    });
+                                                                })
+                                                            })
+                                                        }
+                                                    })
+                                                    .entry("Find in Project", None, {
+                                                        let tbl = tbl.clone();
+                                                        move |window, cx| find_in_project(&tbl, window, cx)
+                                                    })
                                                     .entry("Script as INSERT", None, {
                                                         let entity = entity.clone();
                                                         let db = db.clone();
@@ -12331,6 +12468,25 @@ impl DatabasePanel {
 
     /// Opens the New Folder / New Connection menu at `position`. Driven by a
     /// right-click on the panel background that reaches no row with its own menu.
+    fn copy_row_type(
+        &mut self,
+        id: ConnectionId,
+        database: String,
+        table: String,
+        language: RowLanguage,
+        cx: &mut Context<Self>,
+    ) {
+        let columns = self.store.update(cx, |store, cx| {
+            store.describe_table(id, database, table.clone(), cx)
+        });
+        cx.spawn(async move |_, cx| {
+            let written = db_client::row_type::row_type(&table, &columns.await?, language);
+            cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(written)));
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn deploy_panel_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -12523,6 +12679,17 @@ impl DatabasePanel {
 
 /// Builds the panel's "create" menu (New Folder / New Connection at the top
 /// level). Shared by the tree's blank-area menu and the whole-panel right-click.
+/// Looks for a table in the code of the project by its name.
+fn find_in_project(table: &str, window: &mut Window, cx: &mut App) {
+    let search = workspace::DeploySearch {
+        query: Some(table.to_string()),
+        regex: Some(false),
+        whole_word: Some(true),
+        ..Default::default()
+    };
+    window.dispatch_action(Box::new(search), cx);
+}
+
 fn new_items_context_menu(
     panel: Entity<DatabasePanel>,
     window: &mut Window,
@@ -17948,7 +18115,8 @@ mod tests {
         let provider = DbSemanticsProvider {
             connection_id,
             store: store.downgrade(),
-            workspace: workspace.downgrade(),
+            opens_in: LinksOpenIn::Workspace(workspace.downgrade()),
+            database: None,
         };
 
         let sql = "SELECT * FROM instruments.splits;";
@@ -18027,7 +18195,8 @@ mod tests {
         let provider = DbSemanticsProvider {
             connection_id,
             store: store.downgrade(),
-            workspace: workspace.downgrade(),
+            opens_in: LinksOpenIn::Workspace(workspace.downgrade()),
+            database: None,
         };
 
         let cases: [(&str, &str, &str); 4] = [
@@ -20086,6 +20255,111 @@ mod tests {
             panel.collapsed_connections.clear();
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn the_tooltip_of_a_table_does_not_come_up_over_its_menu(cx: &mut TestAppContext) {
+        let config = db_client::ConnectionConfig::default();
+        let connection_id = config.id;
+        let (panel, mut cx) = load_connected_panel(cx, config).await;
+        let cx = &mut cx;
+        seed_expanded_tree(&panel, connection_id, cx);
+        let workspace = panel
+            .read_with(cx, |panel, _| panel.workspace.clone())
+            .upgrade()
+            .expect("the workspace is open");
+        focus_and_draw(&workspace, cx);
+        let wait_for_a_tooltip = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(2));
+            draw_tree(cx);
+            cx.debug_bounds("TOOLTIP").is_some()
+        };
+        let label = debug_center(cx, format!("tbl-label-{connection_id}-shop-orders").leak());
+
+        cx.simulate_mouse_move(label, None, gpui::Modifiers::none());
+        assert!(wait_for_a_tooltip(cx), "without the menu it is there");
+
+        // The hand moves a little while it presses the button, and the menu is not drawn yet.
+        cx.update(|window, cx| {
+            use gpui::InputEvent as _;
+            let press = gpui::MouseDownEvent {
+                button: MouseButton::Right,
+                position: label,
+                modifiers: gpui::Modifiers::none(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            let movement = gpui::MouseMoveEvent {
+                position: label,
+                pressed_button: None,
+                modifiers: gpui::Modifiers::none(),
+            };
+            window.dispatch_event(press.to_platform_input(), cx);
+            window.dispatch_event(movement.to_platform_input(), cx);
+        });
+        draw_tree(cx);
+        assert!(cx.debug_bounds("MENU_ITEM-Find in Project").is_some());
+        assert!(!wait_for_a_tooltip(cx), "it covers the first items");
+    }
+
+    #[gpui::test]
+    async fn the_menu_of_a_table_looks_for_it_in_the_project_and_copies_the_type_of_its_row(
+        cx: &mut TestAppContext,
+    ) {
+        let config = db_client::ConnectionConfig::default();
+        let connection_id = config.id;
+        let (panel, mut cx) = load_connected_panel(cx, config).await;
+        let cx = &mut cx;
+        seed_expanded_tree(&panel, connection_id, cx);
+        let workspace = panel
+            .read_with(cx, |panel, _| panel.workspace.clone())
+            .upgrade()
+            .expect("the workspace is open");
+        let looked_for = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        workspace.update_in(cx, |workspace, _, _| {
+            let looked_for = looked_for.clone();
+            workspace.register_action(move |_, search: &workspace::DeploySearch, _, _| {
+                looked_for.borrow_mut().push((
+                    search.query.clone(),
+                    search.whole_word,
+                    search.regex,
+                ));
+            });
+        });
+        focus_and_draw(&workspace, cx);
+
+        let choose = |items: &[&'static str], cx: &mut VisualTestContext| {
+            let row = debug_center(cx, format!("tbl-row-{connection_id}-shop-orders").leak());
+            cx.simulate_mouse_move(row, None, gpui::Modifiers::none());
+            cx.simulate_mouse_down(row, MouseButton::Right, gpui::Modifiers::none());
+            cx.simulate_mouse_up(row, MouseButton::Right, gpui::Modifiers::none());
+            draw_tree(cx);
+            for item in items {
+                // Under the pointer a submenu opens by itself.
+                let at = debug_center(cx, item);
+                cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+                draw_tree(cx);
+            }
+            if let Some(last) = items.last() {
+                let at = debug_center(cx, last);
+                cx.simulate_click(at, gpui::Modifiers::none());
+                draw_tree(cx);
+            }
+        };
+
+        choose(&["MENU_ITEM-Find in Project"], cx);
+        assert_eq!(
+            *looked_for.borrow(),
+            [(Some("orders".to_string()), Some(true), Some(false))]
+        );
+
+        choose(&["MENU_ITEM-Copy Row Type as", "MENU_ITEM-Go Struct"], cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|copied| copied.text())
+            .unwrap_or_default();
+        assert!(copied.starts_with("type Order struct {\n"), "{copied}");
     }
 
     fn focus_and_draw(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
