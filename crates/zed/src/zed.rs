@@ -7088,7 +7088,8 @@ mod tests {
                 "keystroke_input",
                 "language_selector",
                 "line_ending_selector",
-                "log_lens", // fork: log lens
+                "local_history", // fork: earlier versions of files
+                "log_lens",      // fork: log lens
                 "lsp_command_selector",
                 "lsp_tool",
                 "markdown",

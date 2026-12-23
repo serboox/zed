@@ -10637,6 +10637,27 @@ impl Repository {
         cx.spawn(|_: &mut AsyncApp| async move { result_rx.await? })
     }
 
+    /// The text of a file as the last commit has it, whether or not the file is open.
+    /// For repositories on this machine.
+    pub fn committed_text(
+        &mut self,
+        repo_path: RepoPath,
+        cx: &App,
+    ) -> Task<Result<Option<String>>> {
+        let buffer_id = match BufferId::new(u64::MAX) {
+            Ok(buffer_id) => buffer_id,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let loading = self.load_committed_text(buffer_id, repo_path, cx);
+        cx.spawn(async move |_: &mut AsyncApp| {
+            Ok(match loading.await? {
+                DiffBasesChange::SetHead(text) | DiffBasesChange::SetBoth(text) => text,
+                DiffBasesChange::SetEach { head, .. } => head,
+                DiffBasesChange::SetIndex(_) => None,
+            })
+        })
+    }
+
     fn load_committed_text(
         &mut self,
         buffer_id: BufferId,

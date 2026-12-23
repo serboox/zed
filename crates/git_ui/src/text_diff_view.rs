@@ -39,6 +39,14 @@ pub struct TextDiffView {
     _recalculate_diff_task: Task<Result<()>>,
 }
 
+/// What the text of the editor is held against.
+pub enum ComparedWith {
+    /// The selection alone.
+    Clipboard,
+    /// An earlier text of the whole file, under this name.
+    Version(SharedString),
+}
+
 const RECALCULATE_DIFF_DEBOUNCE: Duration = Duration::from_millis(250);
 
 impl TextDiffView {
@@ -102,20 +110,61 @@ impl TextDiffView {
             }
         });
 
-        let source_buffer_snapshot = source_buffer.read(cx).snapshot();
         let mut clipboard_text = diff_data.clipboard_text.clone();
 
         if !clipboard_text.ends_with("\n") {
             clipboard_text.push_str("\n");
         }
-
-        let workspace = workspace.weak_handle();
-        let clipboard_buffer = build_clipboard_buffer(
+        Some(Self::open_against(
             clipboard_text,
-            &source_buffer,
-            expanded_selection_range.clone(),
+            ComparedWith::Clipboard,
+            source_editor,
+            source_buffer,
+            expanded_selection_range,
+            workspace,
+            window,
             cx,
-        );
+        ))
+    }
+
+    /// Shows what has changed in the whole file since it had this text. `label` names the
+    /// text in the title.
+    pub fn open_version(
+        text: String,
+        label: SharedString,
+        source_editor: Entity<Editor>,
+        workspace: &Workspace,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Task<Result<Entity<Self>>>> {
+        let source_buffer = source_editor.read(cx).buffer().read(cx).as_singleton()?;
+        let whole_file = Point::zero()..source_buffer.read(cx).max_point();
+        Some(Self::open_against(
+            text,
+            ComparedWith::Version(label),
+            source_editor,
+            source_buffer,
+            whole_file,
+            workspace,
+            window,
+            cx,
+        ))
+    }
+
+    fn open_against(
+        text: String,
+        compared_with: ComparedWith,
+        source_editor: Entity<Editor>,
+        source_buffer: Entity<Buffer>,
+        expanded_selection_range: Range<Point>,
+        workspace: &Workspace,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let source_buffer_snapshot = source_buffer.read(cx).snapshot();
+        let workspace = workspace.weak_handle();
+        let clipboard_buffer =
+            build_clipboard_buffer(text, &source_buffer, expanded_selection_range.clone(), cx);
         let diff_buffer = cx.new(|cx| {
             let mut diff = BufferDiff::new_with_base_text_buffer(
                 &source_buffer_snapshot.text,
@@ -128,7 +177,7 @@ impl TextDiffView {
 
         let expanded_selection_range =
             source_buffer_snapshot.anchor_range_outside(expanded_selection_range);
-        let task = window.spawn(cx, async move |cx| {
+        window.spawn(cx, async move |cx| {
             update_diff_buffer(&diff_buffer, &source_buffer, &clipboard_buffer, cx).await;
 
             workspace.update_in(cx, |workspace, window, cx| {
@@ -139,6 +188,7 @@ impl TextDiffView {
                 let diff_view = cx.new(|cx| {
                     TextDiffView::new(
                         clipboard_buffer,
+                        compared_with,
                         source_editor,
                         source_buffer,
                         source_range,
@@ -157,13 +207,12 @@ impl TextDiffView {
 
                 diff_view
             })
-        });
-
-        Some(task)
+        })
     }
 
     pub fn new(
         clipboard_buffer: Entity<Buffer>,
+        compared_with: ComparedWith,
         source_editor: Entity<Editor>,
         source_buffer: Entity<Buffer>,
         source_range: Range<Point>,
@@ -211,7 +260,14 @@ impl TextDiffView {
 
         let editor = source_editor.read(cx);
         let title = editor.buffer().read(cx).title(cx).to_string();
-        let selection_location_text = selection_location_text(editor, cx);
+        let selection_location_text = match compared_with {
+            ComparedWith::Clipboard => selection_location_text(editor, cx),
+            ComparedWith::Version(_) => None,
+        };
+        let compared_with = match compared_with {
+            ComparedWith::Clipboard => "Clipboard".into(),
+            ComparedWith::Version(label) => label,
+        };
         let selection_location_title = selection_location_text
             .as_ref()
             .map(|text| format!("{} @ {}", title, text))
@@ -234,8 +290,8 @@ impl TextDiffView {
 
         Self {
             diff_editor,
-            title: format!("Clipboard ↔ {selection_location_title}").into(),
-            path: Some(format!("Clipboard ↔ {selection_location_path}").into()),
+            title: format!("{compared_with} ↔ {selection_location_title}").into(),
+            path: Some(format!("{compared_with} ↔ {selection_location_path}").into()),
             buffer_changes_tx,
             _recalculate_diff_task: cx.spawn(async move |_, cx| {
                 while buffer_changes_rx.recv().await.is_ok() {
@@ -953,6 +1009,7 @@ mod tests {
         let _view = cx.new_window_entity(|window, cx| {
             TextDiffView::new(
                 clipboard_buffer,
+                ComparedWith::Clipboard,
                 editor,
                 buffer.clone(),
                 Point::new(0, 0)..Point::new(1, 0),

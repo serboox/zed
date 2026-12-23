@@ -345,6 +345,20 @@ pub struct OpenWorktreeInNewWindow {
     pub path: PathBuf,
 }
 
+pub mod local_history {
+    use gpui::actions;
+
+    actions!(
+        local_history,
+        [
+            /// Shows the earlier versions of the file, saved here or written by another program.
+            Show,
+            /// Lists the files that are gone from the project and can be brought back.
+            ShowDeleted,
+        ]
+    );
+}
+
 pub mod git {
     use gpui::actions;
 

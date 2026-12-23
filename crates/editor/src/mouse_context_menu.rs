@@ -339,6 +339,11 @@ pub fn deploy_context_menu(
                     Box::new(CopyPermalinkToLine),
                 )
                 .action_disabled_when(
+                    !has_reveal_target,
+                    "Local History",
+                    Box::new(zed_actions::local_history::Show),
+                )
+                .action_disabled_when(
                     !has_git_repo,
                     "View File History",
                     Box::new(git::FileHistory),
