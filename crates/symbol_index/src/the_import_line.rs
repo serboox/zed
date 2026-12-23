@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use semantic_index::go_packages;
 use semantic_index::modules;
+use semantic_index::said::{What, said_in_text};
 
 use crate::Definition;
 
@@ -35,6 +37,9 @@ pub(crate) fn needed_for(
 ) -> Option<Insertion> {
     if declared.path == written_in {
         return None;
+    }
+    if (suffix_of(&declared.path), suffix_of(written_in)) == (Some("java"), Some("java")) {
+        return java(root, declared, buffer_text);
     }
     let declaring_line = line_of(root, &declared.path, declared.line)?;
     // The index records where a declaration was when the file was last read.
@@ -154,6 +159,424 @@ fn python(
         format!("from {there} import {name}\n"),
         first_line_of_python_code(buffer_text, &grammar),
     ))
+}
+
+fn java(root: &Path, declared: &Definition, buffer_text: &str) -> Option<Insertion> {
+    if declared.owner.is_some() {
+        return None;
+    }
+    let grammar = grammar("java")?;
+    let name = declared.name.as_str();
+    let source = std::fs::read_to_string(root.join(&declared.path)).ok()?;
+    if !declares_a_public_java_type(&source, name, &grammar) {
+        return None;
+    }
+    let package_of = |text: &str| {
+        said_in_text("java", text)
+            .into_iter()
+            .find(|said| said.what == What::Package)
+            .map(|said| said.means)
+            .unwrap_or_default()
+    };
+    let there = package_of(&source);
+    // What has no package cannot be imported.
+    if there.is_empty() || there == package_of(buffer_text) {
+        return None;
+    }
+    let is_brought_in = said_in_text("java", buffer_text)
+        .iter()
+        .any(|said| match said.what {
+            What::Imports => said.name == name,
+            What::ImportsAll => said.means == there,
+            _ => false,
+        });
+    if is_brought_in || declared_at_the_top_of(buffer_text, &grammar, "java").contains(name) {
+        return None;
+    }
+
+    let tree = parsed(buffer_text, &grammar)?;
+    let mut existing = Vec::new();
+    let mut after_the_package = 0;
+    let mut walking = tree.root_node().walk();
+    for child in tree.root_node().named_children(&mut walking) {
+        match child.kind() {
+            "package_declaration" => {
+                after_the_package = line_end_after(buffer_text, child.end_byte());
+            }
+            "import_declaration" => {
+                let written = child.utf8_text(buffer_text.as_bytes()).ok()?;
+                let path = written.trim_start_matches("import").trim();
+                if !path.starts_with("static ") {
+                    existing.push(Existing {
+                        start: child.start_byte(),
+                        end: child.end_byte(),
+                        key: path.trim_end_matches(';').trim().to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    while after_the_package < buffer_text.len()
+        && line_at(buffer_text, after_the_package).trim().is_empty()
+    {
+        after_the_package = line_end_after(buffer_text, after_the_package);
+    }
+    let path = format!("{there}.{name}");
+    let line = format!("import {path};\n");
+    Some(placed_among(
+        buffer_text,
+        &existing,
+        &path,
+        line,
+        after_the_package,
+    ))
+}
+
+fn declares_a_public_java_type(source: &str, name: &str, grammar: &tree_sitter::Language) -> bool {
+    let Some(tree) = parsed(source, grammar) else {
+        return false;
+    };
+    let mut walking = tree.root_node().walk();
+    tree.root_node().named_children(&mut walking).any(|child| {
+        let is_the_one = child
+            .child_by_field_name("name")
+            .and_then(|named| named.utf8_text(source.as_bytes()).ok())
+            == Some(name);
+        let mut modifiers = child.walk();
+        is_the_one
+            && child
+                .children(&mut modifiers)
+                .filter(|part| part.kind() == "modifiers")
+                .any(|part| {
+                    let mut each = part.walk();
+                    part.children(&mut each).any(|one| one.kind() == "public")
+                })
+    })
+}
+
+/// What a Go name of another package needs where it was written without one: the
+/// package in front of it, and the import where the file has none yet.
+pub(crate) fn for_a_go_name(
+    root: &Path,
+    declared: &Definition,
+    written_in: &str,
+    buffer_text: &str,
+    name_at: usize,
+) -> Vec<Insertion> {
+    qualified_in_go(root, declared, written_in, buffer_text, name_at).unwrap_or_default()
+}
+
+fn qualified_in_go(
+    root: &Path,
+    declared: &Definition,
+    written_in: &str,
+    buffer_text: &str,
+    name_at: usize,
+) -> Option<Vec<Insertion>> {
+    if !semantic_index::dependencies::is_offered_by_its_go_package(declared) {
+        return None;
+    }
+    let source = std::fs::read_to_string(root.join(&declared.path)).ok()?;
+    let package = go_packages::package_said_in(&source).filter(|package| *package != "main")?;
+    let (there, here) = (directory_of(&declared.path), directory_of(written_in));
+    if there == here && go_packages::package_said_in(buffer_text) == Some(package) {
+        return None;
+    }
+    let grammar = go_packages::grammar()?;
+    if is_being_given_in_go(buffer_text, name_at)
+        || !is_a_go_name_of_its_own(buffer_text, name_at, grammar)
+    {
+        return None;
+    }
+    let import_path = go_import_path(root, there, here)?;
+    if buffer_text.contains(&format!(". \"{import_path}\"")) {
+        return None;
+    }
+    let imports = go_packages::imports_of(buffer_text, grammar);
+    let last_of_the_path = go_packages::package_name_of(&import_path);
+    let mut insertions = Vec::new();
+    let qualifier = match imports.iter().find(|import| import.path == import_path) {
+        Some(import) if Some(import.binds.as_str()) != last_of_the_path => import.binds.as_str(),
+        Some(_) => package,
+        // Another package of this name is imported, and which of the two gives way is
+        // not for a completion to say.
+        None if go_packages::any_import_binds(&imports, package) => return None,
+        None => {
+            let alias = (last_of_the_path != Some(package)).then_some(package);
+            insertions.extend(go_import(buffer_text, &import_path, alias));
+            package
+        }
+    };
+    insertions.push(Insertion {
+        at: name_at,
+        text: format!("{qualifier}."),
+    });
+    Some(insertions)
+}
+
+/// Whether the name at `at` follows `func`, `type` or the like. The declaration is not
+/// whole yet as its name is written, and the grammar makes nothing of it.
+fn is_being_given_in_go(text: &str, at: usize) -> bool {
+    let before = text
+        .get(line_start_of(text, at)..at)
+        .unwrap_or_default()
+        .trim();
+    let is_a_method = before
+        .strip_prefix("func")
+        .map(str::trim_start)
+        .and_then(|receiver| receiver.strip_prefix('(')?.strip_suffix(')'))
+        .is_some_and(|receiver| !receiver.contains(['(', ')']));
+    is_a_method || matches!(before, "func" | "type" | "var" | "const" | "package")
+}
+
+/// Whether the name at `at` stands for something declared elsewhere, and is not a
+/// member, the key of a literal or a name being given right there.
+fn is_a_go_name_of_its_own(text: &str, at: usize, grammar: &tree_sitter::Language) -> bool {
+    let Some(tree) = parsed(text, grammar) else {
+        return false;
+    };
+    let Some(node) = tree.root_node().named_descendant_for_byte_range(at, at + 1) else {
+        return false;
+    };
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let is_first_in =
+        |inner: tree_sitter::Node, outer: Option<tree_sitter::Node>, kinds: &[&str]| {
+            outer.is_some_and(|outer| {
+                kinds.contains(&outer.kind()) && outer.named_child(0) == Some(inner)
+            })
+        };
+    match (node.kind(), parent.kind()) {
+        ("type_identifier", "qualified_type") => false,
+        ("type_identifier", "type_spec" | "type_alias") => {
+            parent.child_by_field_name("name") != Some(node)
+        }
+        ("type_identifier", _) => true,
+        (
+            "identifier",
+            "function_declaration"
+            | "parameter_declaration"
+            | "variadic_parameter_declaration"
+            | "type_parameter_declaration"
+            | "var_spec"
+            | "const_spec"
+            | "package_clause",
+        ) => false,
+        ("identifier", "selector_expression") => {
+            parent.child_by_field_name("operand") == Some(node)
+        }
+        ("identifier", "literal_element") => {
+            !is_first_in(parent, parent.parent(), &["keyed_element"])
+        }
+        ("identifier", "expression_list") => !is_first_in(
+            parent,
+            parent.parent(),
+            &["short_var_declaration", "range_clause"],
+        ),
+        ("identifier", _) => true,
+        _ => false,
+    }
+}
+
+/// How a file in the directory `here` imports the package in the directory `there`.
+fn go_import_path(root: &Path, there: &str, here: &str) -> Option<String> {
+    let (its_module, its_directory, _) = go_module_above(root, there)?;
+    let (own_module, own_directory, own_manifest) = go_module_above(root, here)?;
+    let is_reachable = its_directory == own_directory
+        || own_manifest.contains(&its_module)
+        || root.join("go.work").is_file();
+    if !is_reachable {
+        return None;
+    }
+    let path_of = |module: &str, module_directory: &str, directory: &str| {
+        let below = directory
+            .strip_prefix(module_directory)
+            .unwrap_or(directory)
+            .trim_matches('/');
+        match below.is_empty() {
+            true => module.to_string(),
+            false => format!("{module}/{below}"),
+        }
+    };
+    let import_path = path_of(&its_module, &its_directory, there);
+    let asking = path_of(&own_module, &own_directory, here);
+    let is_built = !import_path
+        .split('/')
+        .any(|part| part == "vendor" || part == "testdata");
+    (is_built && go_packages::may_import(&asking, &import_path)).then_some(import_path)
+}
+
+/// The path, the directory and the text of the `go.mod` a directory belongs to.
+fn go_module_above(root: &Path, directory: &str) -> Option<(String, String, String)> {
+    let mut directory = directory.to_string();
+    loop {
+        if let Ok(manifest) = std::fs::read_to_string(root.join(&directory).join("go.mod")) {
+            let path = manifest
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("module "))?
+                .split("//")
+                .next()?
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            return Some((path, directory, manifest));
+        }
+        if directory.is_empty() {
+            return None;
+        }
+        directory = directory_of(&directory).to_string();
+    }
+}
+
+struct GoSpec {
+    start: usize,
+    end: usize,
+    path: String,
+}
+
+/// The import of a Go package, in the block of imports where the file has one, beside
+/// those it is most like and in their order.
+pub(crate) fn go_import(text: &str, import_path: &str, alias: Option<&str>) -> Option<Insertion> {
+    let spec = match alias {
+        Some(alias) => format!("{alias} \"{import_path}\""),
+        None => format!("\"{import_path}\""),
+    };
+    let tree = parsed(text, go_packages::grammar()?)?;
+    let mut after_the_package = None;
+    let mut last_import = None;
+    let mut block = None;
+    let mut walking = tree.root_node().walk();
+    for child in tree.root_node().named_children(&mut walking) {
+        match child.kind() {
+            "package_clause" => after_the_package = Some(child.end_byte()),
+            "import_declaration" => {
+                last_import = Some(child.end_byte());
+                if let Some(list) = child
+                    .named_child(0)
+                    .filter(|list| list.kind() == "import_spec_list")
+                {
+                    block = Some(list);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(block) = block else {
+        let (at, before) = match last_import {
+            Some(end) => (line_end_after(text, end), ""),
+            None => (line_end_after(text, after_the_package?), "\n"),
+        };
+        let ends_a_line = text.get(..at).is_some_and(|above| above.ends_with('\n'));
+        let first = if ends_a_line { "" } else { "\n" };
+        return Some(Insertion {
+            at,
+            text: format!("{first}{before}import {spec}\n"),
+        });
+    };
+
+    let mut groups: Vec<Vec<GoSpec>> = Vec::new();
+    let mut walking = block.walk();
+    for child in block.named_children(&mut walking) {
+        if child.kind() != "import_spec" {
+            continue;
+        }
+        let path = child
+            .child_by_field_name("path")
+            .and_then(|path| path.utf8_text(text.as_bytes()).ok())
+            .unwrap_or_default()
+            .trim_matches(['"', '`'])
+            .to_string();
+        let one = GoSpec {
+            start: child.start_byte(),
+            end: child.end_byte(),
+            path,
+        };
+        let is_beside_the_last = groups
+            .last()
+            .and_then(|group| group.last())
+            .and_then(|last| text.get(last.end..one.start))
+            .is_some_and(|between| between.matches('\n').count() < 2);
+        match groups.last_mut() {
+            Some(group) if is_beside_the_last => group.push(one),
+            _ => groups.push(vec![one]),
+        }
+    }
+    if !text.get(block.byte_range())?.contains('\n') {
+        let last = groups.last().and_then(|group| group.last());
+        return Some(match last {
+            Some(last) => Insertion {
+                at: last.end,
+                text: format!("; {spec}"),
+            },
+            None => Insertion {
+                at: block.start_byte() + 1,
+                text: spec,
+            },
+        });
+    }
+
+    let has_a_host = |path: &str| {
+        path.split('/')
+            .next()
+            .is_some_and(|first| first.contains('.'))
+    };
+    let in_common = |path: &str| {
+        path.split('/')
+            .zip(import_path.split('/'))
+            .take_while(|(one, other)| one == other)
+            .count()
+    };
+    let most_alike = groups
+        .iter()
+        .enumerate()
+        .map(|(at, group)| {
+            let shared = group.iter().map(|one| in_common(&one.path)).max();
+            (shared.unwrap_or(0), at)
+        })
+        .filter(|(shared, _)| *shared > 0)
+        .max_by_key(|(shared, at)| (*shared, std::cmp::Reverse(*at)))
+        .map(|(_, at)| at)
+        .or_else(|| {
+            groups.iter().rposition(|group| {
+                group
+                    .iter()
+                    .all(|one| has_a_host(&one.path) == has_a_host(import_path))
+            })
+        });
+    let Some(group) = most_alike.and_then(|at| groups.get(at)) else {
+        return Some(match (groups.first(), groups.last()) {
+            (Some(first), _) if !has_a_host(import_path) => Insertion {
+                at: line_start_of(text, first.first()?.start),
+                text: format!("\t{spec}\n\n"),
+            },
+            (_, Some(last)) => Insertion {
+                at: line_end_after(text, last.last()?.end),
+                text: format!("\n\t{spec}\n"),
+            },
+            _ => Insertion {
+                at: line_end_after(text, block.start_byte()),
+                text: format!("\t{spec}\n"),
+            },
+        });
+    };
+    let is_in_order = group.windows(2).all(|pair| pair[0].path <= pair[1].path);
+    let after = group
+        .iter()
+        .find(|one| is_in_order && one.path.as_str() > import_path);
+    let at = match after {
+        Some(after) => line_start_of(text, after.start),
+        None => line_end_after(text, group.last()?.end),
+    };
+    Some(Insertion {
+        at,
+        text: format!("\t{spec}\n"),
+    })
+}
+
+fn directory_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
 
 /// Where one Rust file sits: which crate declares it and which module its own
@@ -1002,5 +1425,57 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// `text` with what `go_import` adds to it.
+    fn with_the_import(text: &str, import_path: &str) -> String {
+        let insertion = go_import(text, import_path, None).expect("there is a place for it");
+        let mut text = text.to_string();
+        text.insert_str(insertion.at, &insertion.text);
+        text
+    }
+
+    #[test]
+    fn a_go_import_goes_beside_those_it_is_like() {
+        for (before, import_path, after) in [
+            (
+                "package a\n\nfunc b() {}\n",
+                "fmt",
+                "package a\n\nimport \"fmt\"\n\nfunc b() {}\n",
+            ),
+            ("package a", "fmt", "package a\n\nimport \"fmt\"\n"),
+            (
+                "package a\n\nimport \"fmt\"\n\nfunc b() {}\n",
+                "os",
+                "package a\n\nimport \"fmt\"\nimport \"os\"\n\nfunc b() {}\n",
+            ),
+            (
+                "package a\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n",
+                "io",
+                "package a\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n)\n",
+            ),
+            (
+                "package a\n\nimport (\n\t\"fmt\"\n)\n",
+                "example.com/b",
+                "package a\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/b\"\n)\n",
+            ),
+            (
+                "package a\n\nimport (\n\t\"example.com/b\"\n)\n",
+                "fmt",
+                "package a\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/b\"\n)\n",
+            ),
+            (
+                "package a\n\nimport (\n\t\"fmt\"\n\n\t\"go.uber.org/zap\"\n\n\t\"example.com/shop/b\" // kept\n)\n",
+                "example.com/shop/c",
+                "package a\n\nimport (\n\t\"fmt\"\n\n\t\"go.uber.org/zap\"\n\n\t\"example.com/shop/b\" // kept\n\t\"example.com/shop/c\"\n)\n",
+            ),
+            (
+                "package a\n\nimport (\"fmt\")\n",
+                "os",
+                "package a\n\nimport (\"fmt\"; \"os\")\n",
+            ),
+        ] {
+            assert_eq!(with_the_import(before, import_path), after, "{before}");
+        }
     }
 }

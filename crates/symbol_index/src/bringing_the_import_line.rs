@@ -353,4 +353,236 @@ impl Far { pub fn sweep_far(&self) {} }
             .collect();
         assert_eq!(offered, ["take_stock_in_rust"]);
     }
+
+    const A_GO_PROJECT: &[(&str, &str)] = &[
+        ("go.mod", "module example.com/shop\n\ngo 1.24\n"),
+        (
+            "stock/stock.go",
+            "package stock\n\ntype Shelf struct{ Width int }\n\nfunc NewShelf() *Shelf { return nil }\n\nfunc hidden() {}\n\nfunc (s *Shelf) Sweep() {}\n",
+        ),
+        (
+            "stock/stock_test.go",
+            "package stock\n\nfunc NewForTest() {}\n",
+        ),
+        (
+            "deep/internal/kept/kept.go",
+            "package kept\n\nfunc NewKept() {}\n",
+        ),
+    ];
+
+    async fn a_go_file(
+        written: &str,
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Entity<Project>,
+        Entity<Buffer>,
+    ) {
+        let mut files = A_GO_PROJECT.to_vec();
+        files.push(("till/till.go", written));
+        writing_into(&files, "till/till.go", cx).await
+    }
+
+    #[gpui::test]
+    async fn a_go_name_of_another_package_arrives_with_the_package_and_its_import(
+        cx: &mut TestAppContext,
+    ) {
+        for (before, after) in [
+            (
+                "package till\n\nfunc open() {\n\tshelf := NewSh\n}\n",
+                "package till\n\nimport \"example.com/shop/stock\"\n\nfunc open() {\n\tshelf := stock.NewShelf\n}\n",
+            ),
+            (
+                "package till\n\nimport held \"example.com/shop/stock\"\n\nfunc open() {\n\tshelf := NewSh\n}\n",
+                "package till\n\nimport held \"example.com/shop/stock\"\n\nfunc open() {\n\tshelf := held.NewShelf\n}\n",
+            ),
+            (
+                "package till\n\nimport \"example.com/other/stock\"\n\nfunc open() {\n\tshelf := NewSh\n}\n",
+                "package till\n\nimport \"example.com/other/stock\"\n\nfunc open() {\n\tshelf := NewShelf\n}\n",
+            ),
+            (
+                "package till\n\nfunc NewSh\n",
+                "package till\n\nfunc NewShelf\n",
+            ),
+            (
+                "package till\n\nfunc (t *Till) NewSh\n",
+                "package till\n\nfunc (t *Till) NewShelf\n",
+            ),
+            (
+                "package till\n\nvar kept = Till{NewSh: 1}\n",
+                "package till\n\nvar kept = Till{NewShelf: 1}\n",
+            ),
+        ] {
+            let (_project_at, _index_at, project, buffer) = a_go_file(before, cx).await;
+            accepting(&project, &buffer, "NewSh", "NewShelf", cx).await;
+            assert_eq!(text_of(&buffer, cx), after, "{before}");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_go_package_offers_what_it_lets_others_use_and_is_imported(cx: &mut TestAppContext) {
+        for (imports, expected_imports) in [
+            ("", "import \"example.com/shop/stock\"\n\n"),
+            (
+                "import \"example.com/shop/stock\"\n\n",
+                "import \"example.com/shop/stock\"\n\n",
+            ),
+        ] {
+            let written = format!("package till\n\n{imports}func open() {{\n\tstock.\n}}\n");
+            let (_project_at, _index_at, project, buffer) = a_go_file(&written, cx).await;
+            assert_eq!(
+                offered_after(&project, &buffer, "\tstock.", cx).await,
+                ["NewShelf", "Shelf"]
+            );
+            accepting(&project, &buffer, "\tstock.", "NewShelf", cx).await;
+            assert_eq!(
+                text_of(&buffer, cx),
+                format!("package till\n\n{expected_imports}func open() {{\n\tstock.NewShelf\n}}\n")
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn the_menu_opens_as_soon_as_a_member_is_selected(cx: &mut TestAppContext) {
+        const WRITTEN: &str =
+            "package till\n\n// Kept.\nfunc open() {\n\tstock.\n\tone := 1.\n\ttwo := \"a.\"\n}\n";
+        let (_project_at, _index_at, _project, buffer) = a_go_file(WRITTEN, cx).await;
+        let (_, grammar) = grammars::native_grammars()
+            .into_iter()
+            .find(|(name, _)| *name == "go")
+            .expect("the grammar of Go");
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_language(Some(languages::language("go", grammar)), cx)
+        });
+        cx.executor().run_until_parked();
+        for (written, opens) in [
+            ("\tstock.", true),
+            ("// Kept.", false),
+            ("one := 1.", false),
+            ("\"a.", false),
+            ("one :", false),
+        ] {
+            let at = WRITTEN.find(written).expect("it is written") + written.len();
+            let (_, typed) = written.split_at(written.len() - 1);
+            let asks = buffer.read_with(cx, |buffer, _| buffer.anchor_after(at));
+            let asks =
+                cx.update(|cx| project::is_in_process_completion_trigger(&buffer, asks, typed, cx));
+            assert_eq!(asks, opens, "{written}");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_go_package_keeps_the_name_it_is_written_by(cx: &mut TestAppContext) {
+        const OF_ITS_OWN: &str = "package kept\n\nfunc NewKeeper() {}\n";
+        // Its own package clause says `kept`, whatever its directory is called; another
+        // file knows the stock by a name of its own.
+        let others = [
+            ("odd/directory/kept.go", OF_ITS_OWN),
+            (
+                "other/other.go",
+                "package other\n\nimport st \"example.com/shop/stock\"\n\nvar one = st.NewShelf()\n",
+            ),
+        ];
+        for (written, typed, name, after) in [
+            (
+                "package till\n\nfunc open() {\n\tkept.\n}\n",
+                "\tkept.",
+                "NewKeeper",
+                "package till\n\nimport kept \"example.com/shop/odd/directory\"\n\nfunc open() {\n\tkept.NewKeeper\n}\n",
+            ),
+            (
+                "package till\n\nimport \"example.com/shop/odd/directory\"\n\nfunc open() {\n\tkept.\n}\n",
+                "\tkept.",
+                "NewKeeper",
+                "package till\n\nimport \"example.com/shop/odd/directory\"\n\nfunc open() {\n\tkept.NewKeeper\n}\n",
+            ),
+            (
+                "package till\n\nfunc open() {\n\tst.\n}\n",
+                "\tst.",
+                "NewShelf",
+                "package till\n\nimport st \"example.com/shop/stock\"\n\nfunc open() {\n\tst.NewShelf\n}\n",
+            ),
+        ] {
+            let mut files = A_GO_PROJECT.to_vec();
+            files.extend(others);
+            files.push(("till/till.go", written));
+            let (_project_at, _index_at, project, buffer) =
+                writing_into(&files, "till/till.go", cx).await;
+            accepting(&project, &buffer, typed, name, cx).await;
+            assert_eq!(text_of(&buffer, cx), after, "{written}");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_value_is_not_taken_for_a_package_of_the_same_name(cx: &mut TestAppContext) {
+        const OF_THE_PACKAGE: (&str, &str) =
+            ("till/state.go", "package till\n\nvar stock = other()\n");
+        for (beside, written) in [
+            (
+                Some(OF_THE_PACKAGE),
+                "package till\n\nfunc open() {\n\tstock.\n}\n",
+            ),
+            (
+                None,
+                "package till\n\nfunc shut(stock Unknown) {\n\tstock.\n}\n",
+            ),
+            (
+                None,
+                "package till\n\nfunc shut() {\n\tstock := other()\n\tstock.\n}\n",
+            ),
+        ] {
+            let mut files = A_GO_PROJECT.to_vec();
+            files.extend(beside);
+            files.push(("till/till.go", written));
+            let (_project_at, _index_at, project, buffer) =
+                writing_into(&files, "till/till.go", cx).await;
+            assert_eq!(
+                offered_after(&project, &buffer, "\tstock.", cx).await,
+                Vec::<String>::new(),
+                "{written}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn an_internal_go_package_is_not_offered_to_those_who_may_not_import_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (_project_at, _index_at, project, buffer) =
+            a_go_file("package till\n\nfunc open() {\n\tkept.\n}\n", cx).await;
+        assert_eq!(
+            offered_after(&project, &buffer, "\tkept.", cx).await,
+            Vec::<String>::new()
+        );
+    }
+
+    #[gpui::test]
+    async fn a_java_class_of_another_package_arrives_with_its_import(cx: &mut TestAppContext) {
+        const SHELF: &str =
+            "package shop.stock;\n\n/** Holds. */\n@Deprecated\npublic class WideShelf {}\n";
+        for (before, after) in [
+            (
+                "package shop.till;\n\npublic class Till {\n    WideSh\n}\n",
+                "package shop.till;\n\nimport shop.stock.WideShelf;\n\npublic class Till {\n    WideShelf\n}\n",
+            ),
+            (
+                "package shop.till;\n\nimport java.util.List;\nimport shop.till.Drawer;\n\npublic class Till {\n    WideSh\n}\n",
+                "package shop.till;\n\nimport java.util.List;\nimport shop.stock.WideShelf;\nimport shop.till.Drawer;\n\npublic class Till {\n    WideShelf\n}\n",
+            ),
+            (
+                "package shop.till;\n\nimport shop.stock.*;\n\npublic class Till {\n    WideSh\n}\n",
+                "package shop.till;\n\nimport shop.stock.*;\n\npublic class Till {\n    WideShelf\n}\n",
+            ),
+        ] {
+            let files = [
+                ("shop/stock/WideShelf.java", SHELF),
+                ("shop/till/Till.java", before),
+            ];
+            let (_project_at, _index_at, project, buffer) =
+                writing_into(&files, "shop/till/Till.java", cx).await;
+            accepting(&project, &buffer, "WideSh", "WideShelf", cx).await;
+            assert_eq!(text_of(&buffer, cx), after, "{before}");
+        }
+    }
 }

@@ -335,7 +335,7 @@ impl SearchEverywhereDelegate {
                         path: path.into(),
                     },
                     name: definition.name.clone(),
-                    kind: definition.kind.clone(),
+                    kind: symbol_index::kind_in_words(&definition.kind),
                     at,
                     line: definition.line,
                     absolute,

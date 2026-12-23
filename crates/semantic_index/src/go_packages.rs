@@ -115,6 +115,45 @@ impl GoModules {
         }
         None
     }
+
+    /// The other way round: what a file elsewhere writes to import the package in this
+    /// directory.
+    pub fn import_path_of(&self, directory: &str) -> Option<String> {
+        self.modules
+            .iter()
+            .filter_map(|module| {
+                let below = match module.directory.is_empty() {
+                    true => directory,
+                    false => below(&module.directory, directory)?,
+                };
+                Some((module.directory.len(), joined(&module.path, below)))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, import_path)| import_path)
+    }
+}
+
+/// Whether the package at `import_path` may be imported by the one at `asking`: one
+/// under a directory called `internal` only by what is beside that directory.
+pub fn may_import(asking: &str, import_path: &str) -> bool {
+    let segments: Vec<&str> = import_path.split('/').collect();
+    let Some(at) = segments.iter().rposition(|segment| *segment == "internal") else {
+        return true;
+    };
+    let above = segments.get(..at).unwrap_or_default().join("/");
+    asking == above
+        || asking
+            .strip_prefix(&above)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The name in the package clause of a Go file.
+pub fn package_said_in(text: &str) -> Option<&str> {
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix("package "))?;
+    let name = line.split("//").next().unwrap_or(line).trim();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The part of `import_path` under `module_path`, or nothing where the import
@@ -315,7 +354,7 @@ fn where_the_imports_can_still_be(text: &str) -> &str {
     text
 }
 
-fn collect_imports(node: tree_sitter::Node, contents: &[u8], into: &mut Vec<GoImport>) {
+pub(crate) fn collect_imports(node: tree_sitter::Node, contents: &[u8], into: &mut Vec<GoImport>) {
     // An import block the grammar could not read is a block whose paths cannot
     // be trusted: an unterminated string swallows the lines below it, and what
     // comes back looks like a path and names something else. The block is
@@ -359,16 +398,22 @@ fn import_spec(node: tree_sitter::Node, contents: &[u8]) -> Option<GoImport> {
     })
 }
 
-/// The name a Go file binds for an import it does not rename: the last element
-/// of the path, except that a major-version element is not a name -- the
-/// package of `github.com/thing/parser/v4` is written `parser`.
-pub(crate) fn package_name_of(path: &str) -> Option<&str> {
+/// The name a Go file binds for an import it does not rename, as far as the path tells,
+/// which is what the Go tools take it to be: the last element, where a major version is
+/// not a name -- the package of `github.com/thing/parser/v4` is written `parser` -- and
+/// neither is what no name can hold: `gopkg.in/yaml.v3` is `yaml`, and
+/// `github.com/thing/go-parser` is `parser`.
+pub fn package_name_of(path: &str) -> Option<&str> {
     let mut parts = path.rsplit('/');
-    let last = parts.next()?;
+    let mut last = parts.next()?;
     if is_a_major_version(last) {
-        return parts.next().filter(|earlier| !earlier.is_empty());
+        last = parts.next()?;
     }
-    Some(last).filter(|last| !last.is_empty())
+    let last = last.strip_prefix("go-").unwrap_or(last);
+    let end = last
+        .find(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .unwrap_or(last.len());
+    last.get(..end).filter(|name| !name.is_empty())
 }
 
 fn is_a_major_version(part: &str) -> bool {
@@ -432,6 +477,74 @@ mod tests {
             Some("internal/models".to_string())
         );
         assert_eq!(modules.directory_of("pd-trkd-ts1"), Some(String::new()));
+    }
+
+    #[test]
+    fn a_directory_is_imported_by_the_path_of_the_module_nearest_to_it() {
+        let modules = GoModules::of([
+            Module {
+                path: "example.com/shop".to_string(),
+                directory: String::new(),
+            },
+            Module {
+                path: "example.com/client".to_string(),
+                directory: "client".to_string(),
+            },
+        ]);
+        for (directory, expected) in [
+            ("", "example.com/shop"),
+            ("internal/stock", "example.com/shop/internal/stock"),
+            ("client", "example.com/client"),
+            ("client/v2", "example.com/client/v2"),
+            ("clients", "example.com/shop/clients"),
+        ] {
+            assert_eq!(
+                modules.import_path_of(directory).as_deref(),
+                Some(expected),
+                "{directory}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_is_read_as_the_go_tools_read_it_for_the_name_of_its_package() {
+        for (path, expected) in [
+            ("fmt", Some("fmt")),
+            ("encoding/json", Some("json")),
+            ("math/rand/v2", Some("rand")),
+            ("github.com/thing/parser/v4", Some("parser")),
+            ("gopkg.in/yaml.v3", Some("yaml")),
+            ("github.com/mattn/go-sqlite3", Some("sqlite3")),
+            ("github.com/redis/go-redis/v9", Some("redis")),
+            ("github.com/nats-io/nats.go", Some("nats")),
+            ("example.com/some_thing", Some("some_thing")),
+            ("", None),
+            ("example.com/", None),
+        ] {
+            assert_eq!(package_name_of(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_internal_package_is_imported_only_from_beside_it() {
+        assert!(may_import(
+            "example.com/shop/cmd",
+            "example.com/shop/internal/a"
+        ));
+        assert!(may_import("example.com/shop", "example.com/shop/internal"));
+        assert!(!may_import(
+            "example.com/other",
+            "example.com/shop/internal/a"
+        ));
+        assert!(!may_import(
+            "example.com/shopping",
+            "example.com/shop/internal/a"
+        ));
+        assert!(!may_import("example.com/shop", "internal/abi"));
+        assert!(may_import(
+            "example.com/other",
+            "example.com/shop/internals"
+        ));
     }
 
     #[test]

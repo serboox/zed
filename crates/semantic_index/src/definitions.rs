@@ -306,10 +306,54 @@ fn capture_named(query: &tree_sitter::Query, name: &str) -> Option<u32> {
         .map(|at| at as u32)
 }
 
+/// The kind of a declaration in the words of its reader. The grammars, whose names the
+/// index keeps, say `const_spec`, `function_item` and `class_specifier`.
+pub fn kind_in_words(kind: &str) -> String {
+    const ENDINGS: &[&str] = &[
+        "_item",
+        "_spec",
+        "_elem",
+        "_specifier",
+        "_statement",
+        "_definition",
+        "_declaration",
+        "_declarator",
+    ];
+    let word = ENDINGS
+        .iter()
+        .find_map(|ending| kind.strip_suffix(ending))
+        .unwrap_or(kind);
+    match word {
+        "const" => "constant".to_string(),
+        "var" => "variable".to_string(),
+        "mod" => "module".to_string(),
+        "preproc_def" | "preproc_function_def" => "macro".to_string(),
+        "field_identifier" => "field".to_string(),
+        word => word.replace('_', " "),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::languages;
+
+    #[test]
+    fn a_kind_is_told_in_words() {
+        for (kind, words) in [
+            ("const_spec", "constant"),
+            ("function_item", "function"),
+            ("function_declaration", "function"),
+            ("class_specifier", "class"),
+            ("method_elem", "method"),
+            ("abstract_class_declaration", "abstract class"),
+            ("type_alias_statement", "type alias"),
+            ("mod_item", "module"),
+            ("enumerator", "enumerator"),
+        ] {
+            assert_eq!(kind_in_words(kind), words);
+        }
+    }
 
     fn language_named(name: &str) -> Readable {
         let (readable, _) = languages::readable();

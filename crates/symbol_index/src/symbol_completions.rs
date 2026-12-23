@@ -2,20 +2,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
+use collections::HashSet;
 use gpui::{App, AppContext as _, Entity, Task, WeakEntity, Window};
-use language::{Buffer, BufferSnapshot, CodeLabel};
+use language::{Bias, Buffer, BufferSnapshot, CodeLabel, Language};
 use lsp::CompletionContext;
 use project::lsp_store::CompletionDocumentation;
 use project::{
     Completion, CompletionIntent, CompletionSource, InProcessCompletions, InProcessProject,
 };
 use semantic_index::dependencies::{Asker, LookedFor, MemberAbroad};
+use semantic_index::go_packages;
 use semantic_index::receivers::ParsedText;
 use text::{PointUtf16, ToOffset as _};
 use util::ResultExt as _;
 
 use crate::index_semantics::{LONGEST_TEXT_READ_FOR_ITS_SCOPES, language_of, path_of};
 use crate::the_import_line;
+use crate::{LookingForGoPackages, kind_in_words};
 
 /// Offers the names the project itself declares, out of the index, so that a
 /// reader with no language server running still completes what the project
@@ -52,10 +55,17 @@ impl InProcessCompletions for ProjectSymbols {
         let (start, prefix) =
             word_before(&snapshot, offset).unwrap_or_else(|| (offset, String::new()));
 
+        if is_in_sql(&snapshot, start) {
+            return nothing();
+        }
+
         // After a selector only a member can be written, and where the type of
         // what it is selected from is known, only one of that type. Where it is
         // not, any name is offered, as anywhere else.
-        let selected = members_written_at(index.read(cx), buffer, &snapshot, start, cx);
+        let after_a_selector = AfterASelector::at(index.read(cx), buffer, &snapshot, start, cx);
+        let selected = after_a_selector
+            .as_ref()
+            .and_then(|written| members_written_at(index.read(cx), written, start));
         if let Some(MembersWritten { here, abroad }) = selected {
             let range = snapshot.anchor_before(start)..snapshot.anchor_after(offset);
             let writing = Writing {
@@ -91,37 +101,238 @@ impl InProcessCompletions for ProjectSymbols {
             });
         }
 
-        if prefix.chars().count() < SHORTEST_PREFIX_WORTH_ANSWERING {
-            return nothing();
-        }
-
-        // A name declared in some other language is not one this file can write.
-        let index = index.read(cx);
-        let Some(language) = language_of(index, buffer, cx) else {
-            return nothing();
+        let names = NamesOfTheProject {
+            index: index.clone(),
+            buffer: buffer.clone(),
+            snapshot,
+            written: start..offset,
+            prefix,
         };
-        let mut found = index.names_to_write(&language, &prefix, MOST_THE_INDEX_IS_ASKED_FOR);
+        let go_packages = after_a_selector
+            .filter(|written| written.language == "go")
+            .and_then(|written| {
+                let dependencies = crate::dependencies_for(&index, cx);
+                index.read(cx).looking_for_go_packages(
+                    &written.path,
+                    written.text.text(),
+                    written.text.qualifier_of(start)?,
+                    dependencies,
+                )
+            });
+        match go_packages {
+            Some(go_packages) => offered_by_go_packages(go_packages, names, cx),
+            None => Task::ready(Ok(names.offered(cx))),
+        }
+    }
+
+    fn is_trigger(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        text: &str,
+        cx: &App,
+    ) -> bool {
+        if !matches!(text, "." | ">" | ":") {
+            return false;
+        }
+        let buffer = buffer.read(cx);
+        let is_indexed = buffer.file().is_some_and(|file| {
+            semantic_index::languages::claiming(&file.path().to_string()).is_some()
+        });
+        if !is_indexed {
+            return false;
+        }
+        let snapshot = buffer.snapshot();
+        let offset = position.to_offset(&snapshot);
+        // Before the character that was typed, for the end of a line that is a comment is
+        // no longer in it for whoever asks about that very place.
+        let typed_at = offset.saturating_sub(text.len());
+        let is_prose = snapshot
+            .language_scope_at(typed_at)
+            .is_some_and(|scope| matches!(scope.override_name(), Some("string" | "comment")));
+        !is_prose && selects_a_member(&snapshot, offset)
+    }
+}
+
+/// Whether what stands right before `offset` selects a member of something: a `.` that
+/// is not the one of a number, a `->` or a `::`.
+fn selects_a_member(snapshot: &BufferSnapshot, offset: usize) -> bool {
+    let mut before = snapshot.reversed_chars_at(offset);
+    match before.next() {
+        Some('.') => {
+            let word: Vec<char> = before
+                .take_while(|character| character.is_alphanumeric() || *character == '_')
+                .collect();
+            !word.last().is_some_and(char::is_ascii_digit)
+        }
+        Some('>') => before.next() == Some('-'),
+        Some(':') => before.next() == Some(':'),
+        _ => false,
+    }
+}
+
+/// Whether the word at `start` is written in SQL inside a string. The names of the code
+/// around it have no place there.
+fn is_in_sql(snapshot: &BufferSnapshot, start: usize) -> bool {
+    let is_sql = |language: &Arc<Language>| language.name().as_ref() == "SQL";
+    // The end of a string is no longer in it for whoever asks about that very place.
+    let before = snapshot.clip_offset(start.saturating_sub(1), Bias::Left);
+    !snapshot.language().is_some_and(is_sql)
+        && [start, before]
+            .into_iter()
+            .any(|at| snapshot.language_at(at).is_some_and(is_sql))
+}
+
+/// The names of the project that begin like the one being written.
+struct NamesOfTheProject {
+    index: Entity<crate::SymbolIndex>,
+    buffer: Entity<Buffer>,
+    snapshot: BufferSnapshot,
+    written: std::ops::Range<usize>,
+    prefix: String,
+}
+
+impl NamesOfTheProject {
+    /// The prefix itself is replaced, not appended to, so accepting the suggestion
+    /// leaves the name once rather than twice.
+    fn range(&self) -> std::ops::Range<text::Anchor> {
+        self.snapshot.anchor_before(self.written.start)
+            ..self.snapshot.anchor_after(self.written.end)
+    }
+
+    fn offered(&self, cx: &App) -> Vec<Completion> {
+        if self.prefix.chars().count() < SHORTEST_PREFIX_WORTH_ANSWERING {
+            return Vec::new();
+        }
+        // A name declared in some other language is not one this file can write.
+        let index = self.index.read(cx);
+        let Some(language) = language_of(index, &self.buffer, cx) else {
+            return Vec::new();
+        };
+        let mut found = index.names_to_write(&language, &self.prefix, MOST_THE_INDEX_IS_ASKED_FOR);
         // What a class of Python holds has no import line that would bring it.
-        if language == "python" && snapshot.reversed_chars_at(start).next() != Some('.') {
+        let is_after_a_dot =
+            self.snapshot.reversed_chars_at(self.written.start).next() == Some('.');
+        if language == "python" && !is_after_a_dot {
             found.retain(|one| one.owner.is_none());
         }
-        let root = index.root().to_path_buf();
-        let written_in = buffer
-            .read(cx)
-            .file()
-            .map(|file| file.path().to_string().replace('\\', "/"));
-        // The prefix itself is replaced, not appended to, so accepting the
-        // suggestion leaves the name once rather than twice.
-        let range = snapshot.anchor_before(start)..snapshot.anchor_after(offset);
-        Task::ready(Ok(completions_for(
-            found,
-            range,
-            &Writing {
-                buffer: buffer.downgrade(),
-                root,
-                written_in,
-            },
-        )))
+        let writing = Writing {
+            buffer: self.buffer.downgrade(),
+            root: index.root().to_path_buf(),
+            written_in: path_of(&self.buffer, cx),
+        };
+        completions_for(found, self.range(), &writing)
+    }
+}
+
+/// What the packages a name may stand for let others use, or where it is the name of no
+/// package, whatever `names` have.
+fn offered_by_go_packages(
+    looking: LookingForGoPackages,
+    names: NamesOfTheProject,
+    cx: &mut App,
+) -> Task<Result<Vec<Completion>>> {
+    let range = names.range();
+    let writing = Writing {
+        buffer: names.buffer.downgrade(),
+        root: names.index.read(cx).root().to_path_buf(),
+        // The name of the package is there already.
+        written_in: None,
+    };
+    let offered = cx.background_spawn(async move {
+        let Some(packages) = looking.found()? else {
+            return anyhow::Ok(None);
+        };
+        let mut seen = HashSet::default();
+        let mut offered = Vec::new();
+        for package in packages {
+            let confirm = (!package.is_imported).then(|| {
+                bringing_a_go_package(&package.import_path, looking.qualifier(), &writing.buffer)
+            });
+            for mut completion in completions_for(package.offers, range.clone(), &writing) {
+                if !seen.insert(completion.new_text.clone()) {
+                    continue;
+                }
+                // This is all there is to write here, so the words of the buffer add
+                // nothing to it.
+                completion.source = CompletionSource::Custom;
+                if confirm.is_some() {
+                    // Which of several packages of one name this one would bring.
+                    completion.label = CodeLabel::filtered(
+                        format!("{}  {}", completion.new_text, package.import_path),
+                        completion.new_text.len(),
+                        None,
+                        Vec::new(),
+                    );
+                    completion.confirm = confirm.clone();
+                }
+                offered.push(completion);
+            }
+        }
+        Ok(Some(offered))
+    });
+    cx.spawn(async move |cx| {
+        Ok(match offered.await? {
+            Some(offered) => offered,
+            None => cx.update(|cx| names.offered(cx)),
+        })
+    })
+}
+
+/// The import of a package whose name was written before anything imported it.
+fn bringing_a_go_package(
+    import_path: &str,
+    written: &str,
+    buffer: &WeakEntity<Buffer>,
+) -> OnConfirm {
+    // Under the name that is written, where the path does not say it.
+    let alias =
+        (go_packages::package_name_of(import_path) != Some(written)).then(|| written.to_string());
+    let import_path = import_path.to_string();
+    let buffer = buffer.clone();
+    Arc::new(move |intent, _window, cx| {
+        if !intent.is_compose()
+            && let Some(buffer) = buffer.upgrade()
+        {
+            buffer.update(cx, |buffer, cx| {
+                let insertion =
+                    the_import_line::go_import(&buffer.text(), &import_path, alias.as_deref());
+                buffer.edit(
+                    insertion.map(|insertion| (insertion.at..insertion.at, insertion.text)),
+                    None,
+                    cx,
+                );
+            });
+        }
+        false
+    })
+}
+
+/// The text around a name that follows a selector, read as if the name were whole.
+struct AfterASelector {
+    path: String,
+    language: String,
+    text: ParsedText,
+}
+
+impl AfterASelector {
+    fn at(
+        index: &crate::SymbolIndex,
+        buffer: &Entity<Buffer>,
+        snapshot: &BufferSnapshot,
+        start: usize,
+        cx: &App,
+    ) -> Option<Self> {
+        if !selects_a_member(snapshot, start) || snapshot.len() > LONGEST_TEXT_READ_FOR_ITS_SCOPES {
+            return None;
+        }
+        let language = language_of(index, buffer, cx)?;
+        let text = as_if_a_member_were_written(&snapshot.text(), start)?;
+        Some(Self {
+            path: path_of(buffer, cx)?,
+            text: ParsedText::read(&language, text).log_err()??,
+            language,
+        })
     }
 }
 
@@ -136,30 +347,19 @@ struct MembersWritten {
 /// selected from there or the type it is selected from is not known.
 fn members_written_at(
     index: &crate::SymbolIndex,
-    buffer: &Entity<Buffer>,
-    snapshot: &BufferSnapshot,
+    written: &AfterASelector,
     start: usize,
-    cx: &App,
 ) -> Option<MembersWritten> {
-    let mut before = snapshot.reversed_chars_at(start);
-    let is_after_a_selector = match before.next()? {
-        '.' => true,
-        '>' => before.next() == Some('-'),
-        ':' => before.next() == Some(':'),
-        _ => false,
-    };
-    if !is_after_a_selector || snapshot.len() > LONGEST_TEXT_READ_FOR_ITS_SCOPES {
-        return None;
-    }
-    let language = language_of(index, buffer, cx)?;
-    let text = as_if_a_member_were_written(&snapshot.text(), start)?;
-    let text = ParsedText::read(&language, text).log_err()??;
-    let path = path_of(buffer, cx)?;
+    let AfterASelector {
+        path,
+        language,
+        text,
+    } = written;
     Some(MembersWritten {
-        here: index.members_to_write(&path, &text, start)?,
+        here: index.members_to_write(path, text, start)?,
         abroad: index
-            .member_abroad(&path, &text, start, true)
-            .map(|member| (index.asker(&path, &language), member)),
+            .member_abroad(path, text, start, true)
+            .map(|member| (index.asker(path, language), member)),
     })
 }
 
@@ -177,6 +377,8 @@ fn as_if_a_member_were_written(text: &str, start: usize) -> Option<String> {
     let ending = if ends_the_line { ";" } else { "" };
     Some(format!("{before}{ANY_NAME}{ending}{after}"))
 }
+
+type OnConfirm = Arc<dyn Send + Sync + Fn(CompletionIntent, &mut Window, &mut App) -> bool>;
 
 /// Where a name is being written, which is what decides whether its import can
 /// be derived and where the line would go.
@@ -203,8 +405,9 @@ struct Writing {
 /// scope by the time this looks at the buffer.
 fn bringing_the_import_line(
     definition: &crate::Definition,
+    written_at: text::Anchor,
     writing: &Writing,
-) -> Option<Arc<dyn Send + Sync + Fn(CompletionIntent, &mut Window, &mut App) -> bool>> {
+) -> Option<OnConfirm> {
     let written_in = writing.written_in.clone()?;
     let root = writing.root.clone();
     let buffer = writing.buffer.clone();
@@ -221,12 +424,21 @@ fn bringing_the_import_line(
         };
         buffer.update(cx, |buffer, cx| {
             let text = buffer.text();
-            let Some(insertion) =
+            let insertions = if written_in.ends_with(".go") {
+                let name_at = written_at.to_offset(&buffer.snapshot());
+                the_import_line::for_a_go_name(&root, &definition, &written_in, &text, name_at)
+            } else {
                 the_import_line::needed_for(&root, &definition, &written_in, &text)
-            else {
-                return;
+                    .into_iter()
+                    .collect()
             };
-            buffer.edit([(insertion.at..insertion.at, insertion.text)], None, cx);
+            buffer.edit(
+                insertions
+                    .into_iter()
+                    .map(|insertion| (insertion.at..insertion.at, insertion.text)),
+                None,
+                cx,
+            );
         });
         false
     }))
@@ -266,17 +478,14 @@ fn completions_for(
             continue;
         }
         let name_len = definition.name.len();
-        let label = format!("{}  {}", definition.name, definition.kind);
+        let kind = kind_in_words(&definition.kind);
+        let label = format!("{}  {kind}", definition.name);
         completions.push(Completion {
             replace_range: range.clone(),
             new_text: definition.name.clone(),
             label: CodeLabel::filtered(label, name_len, None, Vec::new()),
             documentation: Some(CompletionDocumentation::MultiLineMarkdown(
-                format!(
-                    "`{}` · {}:{}",
-                    definition.kind, definition.path, definition.line
-                )
-                .into(),
+                format!("{kind} · {}:{}", definition.path, definition.line).into(),
             )),
             source: CompletionSource::ProjectIndex,
             icon_path: None,
@@ -284,7 +493,7 @@ fn completions_for(
             match_start: Some(range.start),
             snippet_deduplication_key: None,
             insert_text_mode: None,
-            confirm: bringing_the_import_line(&definition, writing),
+            confirm: bringing_the_import_line(&definition, range.start, writing),
             group: None,
         });
     }
@@ -340,6 +549,28 @@ mod tests {
         assert_eq!(as_if_a_member_were_written("held", 9), None);
     }
 
+    #[gpui::test]
+    fn a_member_is_selected_after_a_dot_an_arrow_or_two_colons(cx: &mut gpui::TestAppContext) {
+        for (text, selects) in [
+            ("held.", true),
+            ("held().", true),
+            ("x1.", true),
+            ("held->", true),
+            ("Shelf::", true),
+            ("1.", false),
+            ("a >", false),
+            ("a:", false),
+            ("held", false),
+            ("", false),
+        ] {
+            let buffer = cx.new(|cx| Buffer::local(text, cx));
+            let found = buffer.read_with(cx, |buffer, _| {
+                selects_a_member(&buffer.snapshot(), text.len())
+            });
+            assert_eq!(found, selects, "{text}");
+        }
+    }
+
     #[test]
     fn a_name_declared_in_several_files_is_one_thing_to_type() {
         let completions = completions_for(
@@ -373,7 +604,7 @@ mod tests {
             only.label.text()
         );
         assert!(
-            only.label.text().contains("struct_item"),
+            only.label.text().ends_with("  struct"),
             "what it is is shown beside it in {:?}",
             only.label.text()
         );

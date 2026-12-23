@@ -1,5 +1,6 @@
 use tree_sitter::Node;
 
+use crate::go_packages;
 use crate::modules;
 use crate::written_types::last_of;
 
@@ -152,14 +153,28 @@ fn said_in_java(root: Node, contents: &[u8]) -> Vec<Said> {
 }
 
 fn said_in_go(root: Node, contents: &[u8]) -> Vec<Said> {
+    let mut said = Vec::new();
     let mut cursor = root.walk();
-    root.named_children(&mut cursor)
-        .find(|line| line.kind() == "package_clause")
-        .and_then(|clause| clause.named_child(0))
-        .and_then(|name| path_at(name, contents))
-        .map(|name| Said::new(What::Package, "", &name))
-        .into_iter()
-        .collect()
+    for line in root.named_children(&mut cursor) {
+        match line.kind() {
+            "package_clause" => said.extend(
+                line.named_child(0)
+                    .and_then(|name| path_at(name, contents))
+                    .map(|name| Said::new(What::Package, "", &name)),
+            ),
+            "import_declaration" => {
+                let mut imports = Vec::new();
+                go_packages::collect_imports(line, contents, &mut imports);
+                said.extend(
+                    imports
+                        .iter()
+                        .map(|import| Said::new(What::Imports, &import.binds, &import.path)),
+                );
+            }
+            _ => {}
+        }
+    }
+    said
 }
 
 fn said_in_rust(root: Node, contents: &[u8]) -> Vec<Said> {
@@ -384,10 +399,19 @@ mod tests {
     }
 
     #[test]
-    fn a_go_file_says_its_package() {
+    fn a_go_file_says_its_package_and_what_it_imports_under_which_name() {
         assert_eq!(
-            read("go", "// package other\npackage shelf\n\nimport \"fmt\"\n"),
-            vec![line(What::Package, "", "shelf")]
+            read(
+                "go",
+                "// package other\npackage shelf\n\nimport \"fmt\"\n\nimport (\n\t\"math/rand/v2\"\n\t\
+                 kept \"example.com/stock\"\n\t_ \"example.com/driver\"\n)\n"
+            ),
+            vec![
+                line(What::Package, "", "shelf"),
+                line(What::Imports, "fmt", "fmt"),
+                line(What::Imports, "rand", "math/rand/v2"),
+                line(What::Imports, "kept", "example.com/stock"),
+            ]
         );
     }
 }

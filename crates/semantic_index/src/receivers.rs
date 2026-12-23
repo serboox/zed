@@ -876,6 +876,24 @@ impl ParsedText {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    /// What the word starting at `start` is selected from, where that is one name and
+    /// no local of the place it is written at: in Go, a package then.
+    pub fn qualifier_of(&self, start: usize) -> Option<&str> {
+        let word = self.word_at(start)?;
+        let parent = word.parent()?;
+        let qualifier = match parent.kind() {
+            "selector_expression" => parent.child_by_field_name("operand")?,
+            "qualified_type" => parent.child_by_field_name("package")?,
+            _ => return None,
+        };
+        if qualifier == word || qualifier.named_child_count() > 0 {
+            return None;
+        }
+        let name = self.text.get(qualifier.byte_range())?;
+        (self.names.meaning_of(name, qualifier.start_byte()) == crate::scopes::InScope::NotLocal)
+            .then_some(name)
+    }
 }
 
 /// What is known of the type a name is a member of.

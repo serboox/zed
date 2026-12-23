@@ -303,7 +303,7 @@ fn written_in_the_family() -> String {
 /// Which arrangement of tables this version reads. Raised whenever a column
 /// changes meaning or leaves, so a store written before the change is rebuilt
 /// from the files rather than read as though it agreed.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 const EVERY_TABLE: [&str; 15] = [
     "symbols",
@@ -1227,6 +1227,83 @@ impl Symbols {
         Ok(statement.maybe(|row| row.column_int64(0))?.is_some())
     }
 
+    /// What the files of `language` import under this name, the most used first.
+    pub fn imported_as(&self, language: &str, name: &str) -> Result<Vec<String>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "SELECT said.means
+                 FROM said
+                 JOIN files ON files.id = said.file
+                 WHERE said.what = {} AND said.name = ? AND files.language IN {THE_FAMILY}
+                 GROUP BY said.means
+                 ORDER BY COUNT(*) DESC, said.means",
+                What::Imports.number()
+            ),
+        )?;
+        statement.bind_text(1, name)?;
+        bind_family(&statement, 2, language)?;
+        statement.map(|row| Ok(row.column_text(0)?.to_string()))
+    }
+
+    /// The files of `language` that say they are of this package.
+    pub fn files_of_the_package(&self, language: &str, package: &str) -> Result<Vec<String>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "SELECT files.path
+                 FROM said
+                 JOIN files ON files.id = said.file
+                 WHERE said.what = {} AND said.means = ? AND files.language IN {THE_FAMILY}
+                 ORDER BY files.path",
+                What::Package.number()
+            ),
+        )?;
+        statement.bind_text(1, package)?;
+        bind_family(&statement, 2, language)?;
+        statement.map(|row| Ok(row.column_text(0)?.to_string()))
+    }
+
+    /// Whether a file right in this directory declares this name, and not as a member of
+    /// some type.
+    pub fn is_declared_in_directory(&self, directory: &str, name: &str) -> Result<bool> {
+        let (from, to) = paths_below(directory);
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT 1
+             FROM symbols
+             JOIN files ON files.id = symbols.file
+             WHERE symbols.name = ? AND symbols.owner IS NULL
+               AND files.path >= ? AND files.path < ?
+               AND instr(substr(files.path, ?), '/') = 0
+             LIMIT 1",
+        )?;
+        statement.bind_text(1, name)?;
+        statement.bind_text(2, &from)?;
+        statement.bind_text(3, &to)?;
+        statement.bind_int64(4, from.chars().count() as i64 + 1)?;
+        Ok(statement.maybe(|row| row.column_int64(0))?.is_some())
+    }
+
+    /// What the files right in one directory declare.
+    pub fn declared_in_directory(&self, directory: &str) -> Result<Vec<Definition>> {
+        let (from, to) = paths_below(directory);
+        let mut statement = Statement::prepare(
+            &self.connection,
+            format!(
+                "{EVERY_DEFINITION}
+                 WHERE files.path >= ? AND files.path < ?
+                   AND instr(substr(files.path, ?), '/') = 0 AND symbols.standing = ?
+                 ORDER BY symbols.name, files.path, symbols.place"
+            ),
+        )?;
+        statement.bind_text(1, &from)?;
+        statement.bind_text(2, &to)?;
+        statement.bind_int64(3, from.chars().count() as i64 + 1)?;
+        statement.bind_int64(4, DEFINES)?;
+        statement.map(read_definition)
+    }
+
     /// Every file of `language` and of those that share its names.
     pub(crate) fn files_of_the_family(&self, language: &str) -> Result<Vec<String>> {
         let mut statement = Statement::prepare(
@@ -1449,6 +1526,13 @@ impl Symbols {
         run(&self.connection, "PRAGMA wal_checkpoint(TRUNCATE)").context("compacting")
     }
 
+    /// Empties the write-ahead log beside the store. It keeps the size of the
+    /// largest pass until something is written again, which for a project that is
+    /// only read may be never.
+    pub fn fold_the_log(&self) -> Result<()> {
+        run(&self.connection, "PRAGMA wal_checkpoint(TRUNCATE)").context("folding the log")
+    }
+
     /// How much room the store takes.
     pub fn on_disk(path: &Path) -> Option<u64> {
         std::fs::metadata(path).ok().map(|about| about.len())
@@ -1489,6 +1573,15 @@ impl Symbols {
 }
 
 /// Runs one statement that returns nothing.
+/// The first path below a directory, and the first after all of them: `0` is what comes
+/// after `/`.
+fn paths_below(directory: &str) -> (String, String) {
+    match directory.is_empty() {
+        true => (String::new(), char::MAX.to_string()),
+        false => (format!("{directory}/"), format!("{directory}0")),
+    }
+}
+
 fn run(connection: &Connection, statement: &str) -> Result<()> {
     let mut prepared = connection.exec(statement)?;
     prepared()

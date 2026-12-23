@@ -1463,8 +1463,7 @@ impl CompletionProvider for Entity<Project> {
             return false;
         }
 
-        let buffer = buffer.read(cx);
-        let snapshot = buffer.snapshot();
+        let snapshot = buffer.read(cx).snapshot();
         let classifier = snapshot
             .char_classifier_at(position)
             .scope_context(Some(CharScopeContext::Completion));
@@ -1472,7 +1471,8 @@ impl CompletionProvider for Entity<Project> {
             return true;
         }
 
-        buffer.completion_triggers().contains(text)
+        buffer.read(cx).completion_triggers().contains(text)
+            || project::is_in_process_completion_trigger(buffer, position, text, cx)
     }
 
     fn show_snippets(&self) -> bool {

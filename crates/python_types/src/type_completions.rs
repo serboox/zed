@@ -74,6 +74,23 @@ impl InProcessCompletions for TypesFromTy {
                 .collect())
         })
     }
+
+    fn is_trigger(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: language::Anchor,
+        text: &str,
+        cx: &App,
+    ) -> bool {
+        let buffer = buffer.read(cx);
+        let is_python = buffer
+            .file()
+            .is_some_and(|file| matches!(file.path().extension(), Some("py" | "pyi")));
+        let snapshot = buffer.snapshot();
+        text == "."
+            && is_python
+            && member_being_typed(&snapshot, position.to_offset(&snapshot)).is_some()
+    }
 }
 
 /// Where the member being typed starts, when the cursor is in one.

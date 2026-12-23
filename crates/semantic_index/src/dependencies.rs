@@ -15,6 +15,7 @@ use sha2::{Digest as _, Sha256};
 use util::ResultExt as _;
 
 use crate::definitions::{self, Definition, Standing};
+use crate::go_packages;
 use crate::includes::without_dots;
 use crate::languages::{self, Readable};
 use crate::meaning::{self, Abroad, JavaTypes, Meant, RustPaths};
@@ -113,6 +114,8 @@ pub enum LookedFor {
     /// nothing says the type of. All there are, however many: a name the library
     /// has too often to choose from is not the project's either.
     MethodOfTheRustLibrary(String),
+    /// Everything the Go package at this import path lets others use.
+    AllOfAGoPackage(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -411,6 +414,8 @@ pub struct Dependencies {
     headers: Mutex<HashMap<PathBuf, (Instant, SourceFile)>>,
     /// The directories each archive of sources has files in.
     archived: Mutex<HashMap<PathBuf, Arc<HashSet<String>>>>,
+    /// The packages of Go's own library by their names.
+    go_library: OnceLock<HashMap<String, Vec<String>>>,
 }
 
 /// One package of one version: where its sources are and which of them are it.
@@ -519,6 +524,7 @@ impl Dependencies {
             looked_at: Mutex::default(),
             headers: Mutex::default(),
             archived: Mutex::default(),
+            go_library: OnceLock::new(),
         }
     }
 
@@ -554,12 +560,35 @@ impl Dependencies {
                 .collect::<Result<Vec<_>>>()
                 .log_err()
                 .map(|found| found.into_iter().flatten().collect()),
+            LookedFor::AllOfAGoPackage(import_path) => self
+                .go_package(asker, import_path)
+                .and_then(|package| self.opened(package).log_err().flatten())
+                .and_then(|opened| {
+                    let mut found = opened.store.everything().log_err()?;
+                    found.retain(is_offered_by_its_go_package);
+                    Some(all_in(&opened, found))
+                }),
         };
         let mut found = found.unwrap_or_default();
         if looked_for_one(looked_for) && found.len() > MOST_ANSWERS {
             found.clear();
         }
         found
+    }
+
+    /// The import paths of Go's own library whose package has this name.
+    pub fn of_the_go_library(&self, name: &str) -> Vec<String> {
+        self.go_library
+            .get_or_init(|| {
+                let mut packages = HashMap::new();
+                if let Some(root) = &self.toolchains.go().root {
+                    packages_of_the_go_library(&root.join("src"), "", &mut packages);
+                }
+                packages
+            })
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Whether there is a library of Rust to look a method up in.
@@ -1288,7 +1317,9 @@ fn drop_from_the_disk(path: &Path) -> Result<()> {
 fn looked_for_one(looked_for: &LookedFor) -> bool {
     !matches!(
         looked_for,
-        LookedFor::Member(MemberAbroad { name: None, .. }) | LookedFor::MethodOfTheRustLibrary(_)
+        LookedFor::Member(MemberAbroad { name: None, .. })
+            | LookedFor::MethodOfTheRustLibrary(_)
+            | LookedFor::AllOfAGoPackage(_)
     )
 }
 
@@ -1611,6 +1642,55 @@ fn read_the_definitions(root: &Path, file: &SourceFile, language: &Readable) -> 
         ..FileFacts::default()
     };
     Some((named, found, facts))
+}
+
+/// Whether a declaration is one that a file of another package writes after the name of
+/// this one.
+pub fn is_offered_by_its_go_package(one: &Definition) -> bool {
+    one.owner.is_none()
+        && one.standing == Standing::Defines
+        && one.name.starts_with(char::is_uppercase)
+        && per_language::declares_at_package_level("go", &one.kind)
+        && !per_language::out_of_the_servers_build("go", &one.path)
+        && !one.path.ends_with("_test.go")
+}
+
+fn packages_of_the_go_library(
+    directory: &Path,
+    import_path: &str,
+    into: &mut HashMap<String, Vec<String>>,
+) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut has_sources = false;
+    let mut below = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if !matches!(name.as_str(), "internal" | "vendor" | "testdata" | "cmd") {
+                below.push(name);
+            }
+        } else {
+            has_sources |= name.ends_with(".go") && !name.ends_with("_test.go");
+        }
+    }
+    if has_sources
+        && !import_path.is_empty()
+        && let Some(name) = go_packages::package_name_of(import_path)
+    {
+        into.entry(name.to_string())
+            .or_default()
+            .push(import_path.to_string());
+    }
+    below.sort();
+    for name in below {
+        let import_path = match import_path.is_empty() {
+            true => name.clone(),
+            false => format!("{import_path}/{name}"),
+        };
+        packages_of_the_go_library(&directory.join(&name), &import_path, into);
+    }
 }
 
 fn declared_in_go(opened: &Opened, name: &str) -> Result<Vec<Definition>> {
@@ -3121,6 +3201,46 @@ source = \"git+https://example.com/near?rev=abc#0123456789abcdef\"
             machine.among_headers(&["later.h"], "later"),
             at("include/later.h", 1)
         );
+    }
+
+    #[test]
+    fn a_package_of_the_go_library_is_found_by_its_name_and_offers_what_it_exports() {
+        let machine = a_machine(&[
+            (
+                "goroot/src/encoding/json/encode.go",
+                "package json\n\nfunc Marshal(v any) ([]byte, error) { return nil, nil }\n\nfunc encode() {}\n\ntype Encoder struct{ Deep int }\n\nfunc (e *Encoder) Encode() {}\n",
+            ),
+            (
+                "goroot/src/encoding/json/encode_test.go",
+                "package json\n\nfunc TestMarshal() {}\n",
+            ),
+            ("goroot/src/math/rand/v2/rand.go", "package rand\n"),
+            ("goroot/src/crypto/rand/rand.go", "package rand\n"),
+            ("goroot/src/internal/json/json.go", "package json\n"),
+            ("project/uses.go", "package shop\n"),
+        ]);
+        let dependencies = &machine.dependencies;
+        assert_eq!(dependencies.of_the_go_library("json"), ["encoding/json"]);
+        assert_eq!(
+            dependencies.of_the_go_library("rand"),
+            ["crypto/rand", "math/rand/v2"]
+        );
+        let asker = Asker {
+            root: machine.held.path().join("project"),
+            path: "uses.go".to_string(),
+            language: "go".to_string(),
+            include_roots: Vec::new(),
+        };
+        let mut offered: Vec<String> = dependencies
+            .find(
+                &asker,
+                &LookedFor::AllOfAGoPackage("encoding/json".to_string()),
+            )
+            .into_iter()
+            .map(|one| one.definition.name)
+            .collect();
+        offered.sort();
+        assert_eq!(offered, ["Encoder", "Marshal"]);
     }
 
     #[test]

@@ -1237,7 +1237,7 @@ async fn node_from_the_index(
     };
     Some(Node::new(HierarchyRow {
         name,
-        kind: SharedString::from(called.kind.clone()),
+        kind: SharedString::from(symbol_index::kind_in_words(&called.kind)),
         location,
         selection_range,
         source,

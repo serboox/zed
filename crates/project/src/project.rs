@@ -816,6 +816,19 @@ pub trait InProcessCompletions: Send + Sync {
         context: &CompletionContext,
         cx: &mut App,
     ) -> Task<Result<Vec<Completion>>>;
+
+    /// Whether the source is to be asked as soon as `text` has been typed right before
+    /// `position`, as a language server is after one of its trigger characters. A letter
+    /// of a word always asks.
+    fn is_trigger(
+        &self,
+        _buffer: &Entity<Buffer>,
+        _position: Anchor,
+        _text: &str,
+        _cx: &App,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -830,6 +843,23 @@ pub fn register_in_process_completions(source: Arc<dyn InProcessCompletions>, cx
     cx.default_global::<InProcessCompletionSources>()
         .0
         .push(source);
+}
+
+/// Whether any registered source is to be asked as soon as `text` has been typed right
+/// before `position`.
+pub fn is_in_process_completion_trigger(
+    buffer: &Entity<Buffer>,
+    position: Anchor,
+    text: &str,
+    cx: &App,
+) -> bool {
+    cx.try_global::<InProcessCompletionSources>()
+        .is_some_and(|sources| {
+            sources
+                .0
+                .iter()
+                .any(|source| source.is_trigger(buffer, position, text, cx))
+        })
 }
 
 /// What a hover source may use, taken out before the project was leased, for

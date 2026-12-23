@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Priority, Subscription, Task};
@@ -11,9 +11,11 @@ use project::trusted_worktrees::TrustedWorktrees;
 use project::worktree_store::WorktreeStore;
 use project::{Event as ProjectEvent, PathChange, Project, WorktreeId};
 use semantic_index::candidates::{self, AskedFrom, BroughtIn};
-pub use semantic_index::definitions::Definition;
-use semantic_index::dependencies::{Asker, Dependencies, MemberAbroad, Toolchains};
-use semantic_index::go_packages::{self, GoModules};
+pub use semantic_index::definitions::{Definition, kind_in_words};
+use semantic_index::dependencies::{
+    Asker, Dependencies, LookedFor, MemberAbroad, Toolchains, is_offered_by_its_go_package,
+};
+use semantic_index::go_packages::{self, GoImport, GoModules};
 use semantic_index::implementations::Hierarchy;
 use semantic_index::includes::IncludeGraph;
 use semantic_index::meaning::{Meaning, Meant, constructors_of};
@@ -247,6 +249,7 @@ impl SymbolIndex {
 
         match open_stores(&index_dir, &this.root) {
             Ok(opened) => {
+                mark_as_opened(&opened.kept_at).log_err();
                 this.writer = Some(opened.symbols);
                 this.reader = Some(opened.reader);
                 this.kept_at = Some(opened.kept_at);
@@ -475,6 +478,29 @@ impl SymbolIndex {
             Members::new(store, &surroundings, path, text).all_at(start)
         })
         .flatten()
+    }
+
+    /// Everything it takes to find what may be written after `qualifier.` in the Go file
+    /// at `path`, to be done away from the foreground thread: the sources of a package,
+    /// and the Go library itself, may have to be looked for first.
+    ///
+    /// `dependencies` as [`dependencies_for`] gives them, so that nothing outside of a
+    /// project is asked on behalf of one that is not trusted.
+    pub(crate) fn looking_for_go_packages(
+        &self,
+        path: &str,
+        text: &str,
+        qualifier: &str,
+        dependencies: Option<Arc<Dependencies>>,
+    ) -> Option<LookingForGoPackages> {
+        Some(LookingForGoPackages {
+            kept_at: self.kept_at.clone()?,
+            go_modules: self.go_modules.clone(),
+            dependencies,
+            asker: self.asker(path, "go"),
+            imports: go_packages::imports_of(text, go_packages::grammar()?),
+            qualifier: qualifier.to_string(),
+        })
     }
 
     fn surroundings<'a>(&'a self, open: Option<(&'a str, &'a str)>) -> Surroundings<'a> {
@@ -875,6 +901,9 @@ impl SymbolIndex {
                 .background_executor()
                 .spawn_with_priority(Priority::Low, async move {
                     let result = run_pass(&pass, &root, cores, &symbols);
+                    if matches!(&result, Ok(passed) if passed.files_parsed > 0) {
+                        symbols.fold_the_log().log_err();
+                    }
                     // Handed back rather than copied beforehand: which pass this
                     // was decides what a failure means, and only one of them can
                     // own it.
@@ -969,6 +998,144 @@ impl TellingMembersApart {
             )
         })
     }
+}
+
+/// A package that a name in a Go file may stand for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GoPackage {
+    pub(crate) import_path: String,
+    pub(crate) is_imported: bool,
+    /// What it lets others use.
+    pub(crate) offers: Vec<Definition>,
+}
+
+/// A question about the packages one name in a Go file may stand for, with what it is
+/// asked of. See [`SymbolIndex::looking_for_go_packages`].
+pub(crate) struct LookingForGoPackages {
+    kept_at: PathBuf,
+    go_modules: Option<Arc<GoModules>>,
+    dependencies: Option<Arc<Dependencies>>,
+    asker: Asker,
+    imports: Vec<GoImport>,
+    qualifier: String,
+}
+
+impl LookingForGoPackages {
+    pub(crate) fn qualifier(&self) -> &str {
+        &self.qualifier
+    }
+
+    /// The package the file imports under the name, or where it imports none, those it
+    /// could, the likeliest first. `None` where the name is that of no package.
+    pub(crate) fn found(&self) -> Result<Option<Vec<GoPackage>>> {
+        let store = Symbols::open_for_reading(&self.kept_at)?;
+        store.in_one_reading(|store| {
+            if go_packages::any_import_binds(&self.imports, &self.qualifier) {
+                let meant = go_packages::what_a_qualifier_means(&self.imports, &self.qualifier)
+                    .map(|import| self.package(store, &import.path, true))
+                    .transpose()?;
+                return Ok(Some(meant.into_iter().collect()));
+            }
+            self.could_be_imported(store)
+        })
+    }
+
+    fn could_be_imported(&self, store: &Symbols) -> Result<Option<Vec<GoPackage>>> {
+        const MOST_TO_CHOOSE_FROM: usize = 3;
+        let here = directory_of(&self.asker.path);
+        if self.qualifier == "main" || store.is_declared_in_directory(here, &self.qualifier)? {
+            return Ok(None);
+        }
+        let import_path_of = |directory: &str| self.go_modules.as_ref()?.import_path_of(directory);
+        let asking = import_path_of(here).unwrap_or_default();
+        let called_so_here: Vec<String> = store
+            .files_of_the_package("go", &self.qualifier)?
+            .iter()
+            .filter(|file| !file.ends_with("_test.go"))
+            .map(|file| directory_of(file))
+            .filter(|directory| {
+                !directory
+                    .split('/')
+                    .any(|part| part == "vendor" || part == "testdata")
+            })
+            .filter_map(import_path_of)
+            .collect();
+        let of_the_library = self
+            .dependencies
+            .as_ref()
+            .map(|dependencies| dependencies.of_the_go_library(&self.qualifier))
+            .unwrap_or_default();
+
+        let mut looked_at = HashSet::new();
+        let mut found = Vec::new();
+        for import_path in store
+            .imported_as("go", &self.qualifier)?
+            .iter()
+            .chain(&of_the_library)
+            .chain(&called_so_here)
+        {
+            if *import_path == asking
+                || !go_packages::may_import(&asking, import_path)
+                || !looked_at.insert(import_path)
+            {
+                continue;
+            }
+            let is_imported = match self
+                .imports
+                .iter()
+                .find(|import| import.path == *import_path)
+            {
+                None => false,
+                // Under no name of its own, and the package says it is called this,
+                // whatever its path does.
+                Some(import)
+                    if called_so_here.contains(import_path)
+                        && go_packages::package_name_of(import_path)
+                            == Some(import.binds.as_str()) =>
+                {
+                    true
+                }
+                Some(_) => continue,
+            };
+            let package = self.package(store, import_path, is_imported)?;
+            if !package.offers.is_empty() {
+                found.push(package);
+            }
+            if found.len() == MOST_TO_CHOOSE_FROM {
+                break;
+            }
+        }
+        Ok((!found.is_empty()).then_some(found))
+    }
+
+    fn package(&self, store: &Symbols, import_path: &str, is_imported: bool) -> Result<GoPackage> {
+        let directory = self
+            .go_modules
+            .as_ref()
+            .and_then(|modules| modules.directory_of(import_path));
+        let mut offers = match (directory, &self.dependencies) {
+            (Some(directory), _) => store.declared_in_directory(&directory)?,
+            (None, Some(dependencies)) => dependencies
+                .find(
+                    &self.asker,
+                    &LookedFor::AllOfAGoPackage(import_path.to_string()),
+                )
+                .into_iter()
+                .map(|one| one.definition)
+                .collect(),
+            (None, None) => Vec::new(),
+        };
+        offers.retain(is_offered_by_its_go_package);
+        Ok(GoPackage {
+            import_path: import_path.to_string(),
+            is_imported,
+            offers,
+        })
+    }
+}
+
+fn directory_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
 
 /// A question about what implements one declaration, with what it is asked of.
@@ -1111,6 +1278,22 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+
+    // After the projects of this session have opened theirs.
+    let executor = cx.background_executor().clone();
+    cx.background_spawn(async move {
+        executor.timer(Duration::from_secs(5 * 60)).await;
+        match remove_unopened(&index_directory(), SystemTime::now()) {
+            Ok(0) => {}
+            Ok(freed) => log::info!(
+                "removed the symbol indexes of projects not opened for long: {} MiB",
+                freed / (1024 * 1024)
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log::warn!("looking for old symbol indexes: {error}"),
+        }
+    })
+    .detach();
 }
 
 /// The index for `project`, building one first if this is the first time
@@ -1224,6 +1407,65 @@ fn index_file_path(index_dir: &Path, root: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     root.hash(&mut hasher);
     index_dir.join(format!("{:016x}.db", hasher.finish()))
+}
+
+/// How long the index of a project is kept after the project was last opened. It is
+/// built again when it is needed, so nothing is lost but the time that takes.
+const KEPT_UNOPENED_FOR: Duration = Duration::from_secs(45 * 24 * 60 * 60);
+
+/// Notes that the store at `kept_at` is in use, by the time on its file: opening a
+/// project in which nothing has changed writes nothing to the store itself.
+fn mark_as_opened(kept_at: &Path) -> std::io::Result<()> {
+    std::fs::File::options()
+        .write(true)
+        .open(kept_at)?
+        .set_modified(SystemTime::now())
+}
+
+/// Removes the indexes of projects nobody has opened for long, with the files SQLite
+/// keeps beside them. Returns how much room that freed.
+fn remove_unopened(index_dir: &Path, now: SystemTime) -> std::io::Result<u64> {
+    let mut freed = 0;
+    let files: Vec<(String, std::fs::Metadata)> = std::fs::read_dir(index_dir)?
+        .flatten()
+        .filter_map(|entry| {
+            Some((
+                entry.file_name().into_string().ok()?,
+                entry.metadata().ok()?,
+            ))
+        })
+        .collect();
+    let is_old = |about: &std::fs::Metadata| {
+        about
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|unopened| unopened > KEPT_UNOPENED_FOR)
+    };
+    for (name, about) in &files {
+        let Some(store) = name.strip_suffix(".db") else {
+            continue;
+        };
+        if store.len() != 16 || !store.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let beside: Vec<&(String, std::fs::Metadata)> = files
+            .iter()
+            .filter(|(other, _)| {
+                other
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|ending| matches!(ending, "" | "-wal" | "-shm" | "-journal"))
+            })
+            .collect();
+        if !is_old(about) || !beside.iter().all(|(_, about)| is_old(about)) {
+            continue;
+        }
+        for (name, about) in beside {
+            std::fs::remove_file(index_dir.join(name))?;
+            freed += about.len();
+        }
+    }
+    Ok(freed)
 }
 
 /// Opens the symbol store for `root` inside `index_dir`, creating the
@@ -1399,6 +1641,47 @@ mod tests {
         let held = tempfile::tempdir().expect("a directory for the index's own files");
         let dir = held.path().join("symbol_index");
         (held, dir)
+    }
+
+    #[test]
+    fn an_index_nobody_opened_for_long_is_removed_with_what_lies_beside_it() {
+        let (_held, dir) = a_scratch_index_dir();
+        std::fs::create_dir_all(&dir).expect("the directory");
+        let now = SystemTime::now();
+        let long_ago = now - KEPT_UNOPENED_FOR - Duration::from_secs(60);
+        let write = |name: &str, modified: SystemTime| {
+            let file = std::fs::File::create(dir.join(name)).expect("a file");
+            file.set_len(1000).expect("its size");
+            file.set_modified(modified).expect("its time");
+        };
+        for name in ["00000000000000aa.db", "00000000000000aa.db-wal"] {
+            write(name, long_ago);
+        }
+        write("00000000000000bb.db", now);
+        write("00000000000000cc.db", long_ago);
+        write("00000000000000cc.db-wal", now);
+        write("somebody_elses.db", long_ago);
+
+        assert_eq!(remove_unopened(&dir, now).expect("it is looked at"), 2000);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .expect("the directory")
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "00000000000000bb.db",
+                "00000000000000cc.db",
+                "00000000000000cc.db-wal",
+                "somebody_elses.db"
+            ]
+        );
+
+        write("00000000000000dd.db", long_ago);
+        mark_as_opened(&dir.join("00000000000000dd.db")).expect("it is marked");
+        assert_eq!(remove_unopened(&dir, now).expect("it is looked at"), 0);
     }
 
     fn open_index(
