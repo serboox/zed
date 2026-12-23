@@ -258,6 +258,13 @@ pub(crate) fn writes(driver: DatabaseDriver, text: &str) -> bool {
     }
 }
 
+/// Whether running `text` once more could change something once more. Stricter than
+/// [`writes`], which takes `SELECT nextval('s')` for a read: it is asked before the
+/// client repeats a statement that nobody asked it to repeat.
+pub(crate) fn may_change_something(driver: DatabaseDriver, text: &str) -> bool {
+    writes(driver, text) || db_client::read_only::does_more_than_it_says(driver, text)
+}
+
 /// Puts the provider of a read-only connection behind one that does not write.
 ///
 /// [`writes`] only looks at words, and it is asked where a statement is typed.
@@ -6167,6 +6174,51 @@ mod tests {
             DatabaseDriver::SqlServer,
             "SELECT [it's] FROM t"
         ));
+    }
+
+    #[test]
+    fn what_may_change_something_is_not_repeated() {
+        for (driver, text) in [
+            (DatabaseDriver::PostgreSQL, "SELECT nextval('s')"),
+            (DatabaseDriver::PostgreSQL, "SELECT pg_advisory_lock(1)"),
+            (DatabaseDriver::PostgreSQL, "UPDATE t SET a = a + 1"),
+            (
+                DatabaseDriver::PostgreSQL,
+                "WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone",
+            ),
+            (DatabaseDriver::MariaDb, "SELECT NEXT VALUE FOR s"),
+            (DatabaseDriver::SQLite, "DELETE FROM t RETURNING id"),
+            (DatabaseDriver::SqlServer, "SELECT NEXT VALUE FOR dbo.s"),
+            (DatabaseDriver::SqlServer, "SELECT 1 DELETE FROM t"),
+            (DatabaseDriver::MongoDB, "db.users.deleteOne({})"),
+            (DatabaseDriver::Redis, "INCR visits"),
+            (DatabaseDriver::Neo4j, "CREATE (n) RETURN n"),
+            (DatabaseDriver::Elasticsearch, "POST /orders/_doc\n{}"),
+            (DatabaseDriver::OpenSearch, "DELETE /orders"),
+        ] {
+            assert!(
+                super::may_change_something(driver, text),
+                "{driver}: {text}"
+            );
+        }
+        for (driver, text) in [
+            (
+                DatabaseDriver::PostgreSQL,
+                "-- by name\nSELECT name, count(*) FROM t GROUP BY name;",
+            ),
+            (DatabaseDriver::MySQL, "SHOW TABLES"),
+            (DatabaseDriver::SqlServer, "SELECT TOP 5 [update] FROM t"),
+            (DatabaseDriver::MongoDB, "db.users.find({})"),
+            (DatabaseDriver::Redis, "GET greeting"),
+            (DatabaseDriver::Neo4j, "MATCH (n) RETURN n"),
+            (DatabaseDriver::Elasticsearch, "GET /orders/_search"),
+            (DatabaseDriver::OpenSearch, "SELECT * FROM orders"),
+        ] {
+            assert!(
+                !super::may_change_something(driver, text),
+                "{driver}: {text}"
+            );
+        }
     }
 
     /// A read-only connection reads in its own language and still refuses a write,

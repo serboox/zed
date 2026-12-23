@@ -10869,7 +10869,7 @@ fn open_items(
 
 fn finish_opening_items(
     restored_items: Option<Task<Result<Vec<Option<Box<dyn ItemHandle>>>>>>,
-    mut project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
+    project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
     restoring: Option<StopRestoringOnDrop>,
     window: &Window,
     cx: &Context<Workspace>,

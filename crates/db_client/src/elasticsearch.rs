@@ -922,25 +922,37 @@ enum QueryText {
 
 impl ConsoleRequest {
     fn takes_every_document(&self) -> bool {
-        let is_narrowed_by_the_address = self.query.as_deref().is_some_and(|query| {
-            query
-                .split('&')
-                .any(|part| part.starts_with("q=") || part.starts_with("max_docs="))
-        });
-        if is_narrowed_by_the_address {
+        if self.parameter("max_docs").is_some() {
             return false;
         }
-        let Some(document) = self.documents.first() else {
-            return true;
+        let body = self
+            .documents
+            .first()
+            .cloned()
+            .or_else(|| self.parameter("source"))
+            .map(|body| serde_json::from_str::<Value>(&body));
+        let body = match body {
+            Some(Ok(body)) => body,
+            Some(Err(_)) => return false,
+            None => Value::Null,
         };
-        let Ok(body) = serde_json::from_str::<Value>(document) else {
+        if body.get("max_docs").is_some() {
             return false;
-        };
-        let takes_all = match body.get("query") {
-            Some(query) => query.get("match_all").is_some(),
-            None => true,
-        };
-        takes_all && body.get("max_docs").is_none()
+        }
+        // The query in the address replaces the one in the body.
+        match (self.parameter("q"), body.get("query")) {
+            (Some(query), _) => query_text_takes_all(&query),
+            (None, Some(query)) => query_takes_all(query),
+            (None, None) => true,
+        }
+    }
+
+    fn parameter(&self, wanted: &str) -> Option<String> {
+        let decoded = |text: &str| percent_decode(&text.replace('+', " "));
+        self.query.as_deref()?.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (decoded(name) == wanted).then(|| decoded(value))
+        })
     }
 
     fn new(method: Method, target: &str, documents: Vec<String>) -> Result<Self> {
@@ -1051,6 +1063,75 @@ impl ConsoleRequest {
     fn asks_for_columns(&self) -> bool {
         self.body_object()
             .is_some_and(|body| body.get("columnar") == Some(&Value::Bool(true)))
+    }
+}
+
+/// Whether a query written in Lucene's syntax, such as `*:*`, matches every document.
+fn query_text_takes_all(query: &str) -> bool {
+    let is_space_or_parenthesis =
+        |character: char| character.is_whitespace() || matches!(character, '(' | ')');
+    let query = query.trim_matches(is_space_or_parenthesis);
+    if matches!(query, "*" | "*:*" | "+*" | "+*:*") {
+        return true;
+    }
+    if query.contains(['"', '(', ')']) {
+        return false;
+    }
+    if let Some((one, other)) = query.split_once(" OR ") {
+        return query_text_takes_all(one) || query_text_takes_all(other);
+    }
+    query
+        .split_once(" AND ")
+        .is_some_and(|(one, other)| query_text_takes_all(one) && query_text_takes_all(other))
+}
+
+fn query_takes_all(query: &Value) -> bool {
+    let Some(query) = query.as_object() else {
+        return false;
+    };
+    query.iter().all(|(kind, content)| {
+        let inner = |name: &str| content.get(name).is_some_and(query_takes_all);
+        match kind.as_str() {
+            "match_all" => true,
+            "query_string" | "simple_query_string" => content
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(query_text_takes_all),
+            "bool" => bool_query_takes_all(content),
+            "constant_score" => inner("filter"),
+            "boosting" => inner("positive"),
+            "function_score" => {
+                content.get("min_score").is_none()
+                    && content.get("query").is_none_or(query_takes_all)
+            }
+            "dis_max" => clauses_of(content, "queries")
+                .into_iter()
+                .any(query_takes_all),
+            _ => false,
+        }
+    })
+}
+
+fn bool_query_takes_all(query: &Value) -> bool {
+    let required: Vec<&Value> = ["must", "filter"]
+        .into_iter()
+        .flat_map(|name| clauses_of(query, name))
+        .collect();
+    let alternatives = clauses_of(query, "should");
+    // Next to required clauses the alternatives only add to the score.
+    let needs_an_alternative = !alternatives.is_empty()
+        && (required.is_empty() || query.get("minimum_should_match").is_some());
+    clauses_of(query, "must_not").is_empty()
+        && required.into_iter().all(query_takes_all)
+        && (!needs_an_alternative || alternatives.into_iter().any(query_takes_all))
+}
+
+/// The clauses under `name`, where a single one may stand without a list.
+fn clauses_of<'a>(query: &'a Value, name: &str) -> Vec<&'a Value> {
+    match query.get(name) {
+        Some(Value::Array(clauses)) => clauses.iter().collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(clause) => vec![clause],
     }
 }
 
@@ -1326,6 +1407,12 @@ impl QueryText {
             }
         }
     }
+}
+
+/// Refuses `text` unless every request in it reads, whatever server it goes to.
+pub(crate) fn check_reads_only(text: &str) -> Result<()> {
+    parse_query_text(text)?
+        .check_read_only(|path| Ok(Url::parse(&format!("http://localhost{path}"))?))
 }
 
 /// `url` is what will be sent, with the dots in its path already resolved, so

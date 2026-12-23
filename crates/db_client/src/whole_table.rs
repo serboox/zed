@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::connection::DatabaseDriver;
 use crate::dialect::QueryLanguage;
 use crate::mongo_provider::{BulkWriteOp, MongoStatement, parse_mongo_shell_statement};
@@ -200,6 +202,8 @@ struct Token {
     /// Where the token stands in the characters of the text.
     start: usize,
     end: usize,
+    /// How far after a `(` the `)` that closes it stands.
+    closes_after: Option<usize>,
 }
 
 impl Token {
@@ -229,7 +233,11 @@ fn changes_in_sql(text: &str, dialect: Dialect) -> Vec<WholeTableChange> {
     let characters: Vec<char> = text.chars().collect();
     let readings = readings(dialect.language)
         .iter()
-        .map(|reading| tokens_of(&characters, dialect, *reading))
+        .map(|reading| {
+            let (mut tokens, is_whole) = tokens_of(&characters, dialect, *reading);
+            match_parentheses(&mut tokens);
+            (tokens, is_whole)
+        })
         .collect::<Vec<_>>();
     let any_is_whole = readings.iter().any(|(_, is_whole)| *is_whole);
     readings
@@ -240,32 +248,58 @@ fn changes_in_sql(text: &str, dialect: Dialect) -> Vec<WholeTableChange> {
         .unwrap_or_default()
 }
 
+/// Pairs the parentheses once for all who skip over them, so that no reader of a
+/// deeply nested statement has to count them again at every level.
+fn match_parentheses(tokens: &mut [Token]) {
+    let mut open = Vec::new();
+    let mut pairs = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::Symbol('(') => open.push(index),
+            TokenKind::Symbol(')') => pairs.extend(open.pop().map(|opening| (opening, index))),
+            TokenKind::Symbol(';') => open.clear(),
+            _ => {}
+        }
+    }
+    for (opening, closing) in pairs {
+        if let Some(token) = tokens.get_mut(opening) {
+            token.closes_after = Some(closing - opening);
+        }
+    }
+}
+
 fn changes_in_tokens(
     characters: &[char],
     tokens: &[Token],
     dialect: Dialect,
 ) -> Vec<WholeTableChange> {
     let mut changes = Vec::new();
-    for statement in tokens.split(|token| token.is_symbol(';')) {
-        if opens_a_stored_body(statement) {
+    let mut is_in_a_stored_body = false;
+    for tokens in tokens.split(|token| token.is_symbol(';')) {
+        let statements = if dialect.is_sql_server {
+            sql_server_statements(tokens, &mut is_in_a_stored_body)
+        } else if opens_a_stored_body(tokens) {
             break;
-        }
-        let (Some(first), Some(last)) = (statement.first(), statement.last()) else {
-            continue;
+        } else {
+            vec![tokens]
         };
-        let mut found = Vec::new();
-        collect_changes(statement, dialect, &mut found);
-        let text: String = characters
-            .get(first.start..last.end)
-            .unwrap_or_default()
-            .iter()
-            .collect();
-        changes.extend(found.into_iter().map(|found| WholeTableChange {
-            operation: found.operation,
-            headline: found.headline,
-            target: found.target,
-            statement: text.clone(),
-        }));
+        for statement in statements {
+            for (shown, found) in changes_in_statement(statement, dialect) {
+                let (Some(first), Some(last)) = (shown.first(), shown.last()) else {
+                    continue;
+                };
+                changes.push(WholeTableChange {
+                    operation: found.operation,
+                    headline: found.headline,
+                    target: found.target,
+                    statement: characters
+                        .get(first.start..last.end)
+                        .unwrap_or_default()
+                        .iter()
+                        .collect(),
+                });
+            }
+        }
     }
     changes
 }
@@ -341,6 +375,7 @@ fn tokens_of(characters: &[char], dialect: Dialect, reading: Reading) -> (Vec<To
                 text: rest.get(..length).unwrap_or_default().iter().collect(),
                 start,
                 end: index,
+                closes_after: None,
             });
             continue;
         }
@@ -366,6 +401,7 @@ fn tokens_of(characters: &[char], dialect: Dialect, reading: Reading) -> (Vec<To
                     text,
                     start,
                     end,
+                    closes_after: None,
                 });
                 continue;
             }
@@ -374,6 +410,7 @@ fn tokens_of(characters: &[char], dialect: Dialect, reading: Reading) -> (Vec<To
                 text,
                 start,
                 end: index,
+                closes_after: None,
             });
             continue;
         }
@@ -398,6 +435,7 @@ fn tokens_of(characters: &[char], dialect: Dialect, reading: Reading) -> (Vec<To
                 text,
                 start,
                 end,
+                closes_after: None,
             });
             continue;
         }
@@ -408,6 +446,7 @@ fn tokens_of(characters: &[char], dialect: Dialect, reading: Reading) -> (Vec<To
                 text: character.to_string(),
                 start,
                 end: index,
+                closes_after: None,
             });
         }
     }
@@ -441,115 +480,301 @@ struct Found {
 }
 
 /// Words that begin a statement in SQL Server, where no `;` has to end the one
-/// before. `END` and `IF` are not here: they also stand inside expressions.
+/// before. Nearly all are reserved, so a name spelled like one stands in brackets.
 const SQL_SERVER_STARTERS: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "DROP", "MERGE", "COMMIT", "ROLLBACK",
-    "EXEC", "EXECUTE", "PRINT", "DECLARE", "GO",
+    "ALTER",
+    "BACKUP",
+    "BEGIN",
+    "BREAK",
+    "CLOSE",
+    "COMMIT",
+    "CONTINUE",
+    "CREATE",
+    "DBCC",
+    "DEALLOCATE",
+    "DECLARE",
+    "DELETE",
+    "DENY",
+    "DROP",
+    "ELSE",
+    "END",
+    "EXEC",
+    "EXECUTE",
+    "FETCH",
+    "GO",
+    "GOTO",
+    "GRANT",
+    "IF",
+    "INSERT",
+    "KILL",
+    "MERGE",
+    "OPEN",
+    "PRINT",
+    "RAISERROR",
+    "RESTORE",
+    "RETURN",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVE",
+    "SELECT",
+    "SET",
+    "TRUNCATE",
+    "UPDATE",
+    "USE",
+    "WAITFOR",
+    "WHILE",
+    "WITH",
 ];
 
-fn collect_changes(tokens: &[Token], dialect: Dialect, found: &mut Vec<Found>) {
-    let Some(first) = tokens.first() else {
-        return;
-    };
-    let rest_from = |index: usize| tokens.get(index..).unwrap_or_default();
-    if first.is_any(&["EXPLAIN", "DESCRIBE", "DESC", "ANALYZE", "ANALYSE"]) {
-        let verb = at_top_level(tokens)
-            .find(|(_, token)| token.is_any(&["UPDATE", "DELETE", "WITH"]))
-            .map(|(index, _)| index);
-        // Without `ANALYZE` the statement is only planned.
-        if let Some(verb) = verb
-            && tokens
-                .iter()
-                .take(verb)
-                .any(|token| token.is_any(&["ANALYZE", "ANALYSE"]))
+/// Cuts a text without `;` into its statements. The body of a stored routine goes
+/// on to the end of the batch, and creating the routine does not run it.
+fn sql_server_statements<'a>(
+    tokens: &'a [Token],
+    is_in_a_stored_body: &mut bool,
+) -> Vec<&'a [Token]> {
+    // The server is only asked for the plan of what follows.
+    if tokens.first().is_some_and(|first| first.is("EXPLAIN")) {
+        return Vec::new();
+    }
+    let mut statements = Vec::new();
+    let mut start = 0;
+    let mut starter: Option<&Token> = None;
+    let mut awaits_its_verb = false;
+    let mut awaits_its_set = false;
+    let mut open_cases = 0usize;
+    for (index, token) in at_top_level(tokens) {
+        if *is_in_a_stored_body {
+            if token.is("GO") {
+                *is_in_a_stored_body = false;
+                start = index;
+                starter = Some(token);
+            }
+            continue;
+        }
+        if token.is("CASE") {
+            open_cases += 1;
+            continue;
+        }
+        if open_cases > 0 {
+            if token.is("END") {
+                open_cases -= 1;
+            }
+            continue;
+        }
+        if awaits_its_set && token.is("SET") {
+            awaits_its_set = false;
+            continue;
+        }
+        if !begins_a_sql_server_statement(tokens, index, starter) {
+            continue;
+        }
+        awaits_its_set = token.is("UPDATE")
+            && !tokens
+                .get(index + 1)
+                .is_some_and(|next| next.is("STATISTICS"));
+        if awaits_its_verb && token.is_any(&["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"]) {
+            awaits_its_verb = false;
+            starter = Some(token);
+            continue;
+        }
+        statements.push(tokens.get(start..index).unwrap_or_default());
+        start = index;
+        starter = Some(token);
+        awaits_its_verb = token.is("WITH");
+        *is_in_a_stored_body = begins_a_routine(tokens.get(index..).unwrap_or_default());
+    }
+    if !*is_in_a_stored_body {
+        statements.push(tokens.get(start..).unwrap_or_default());
+    }
+    statements
+}
+
+fn begins_a_routine(tokens: &[Token]) -> bool {
+    let kind = match tokens {
+        [create, or, alter, kind, ..]
+            if create.is("CREATE") && or.is("OR") && alter.is("ALTER") =>
         {
-            collect_changes(rest_from(verb), dialect, found);
+            kind
         }
-    } else if first.is("BEGIN") {
-        let verb = at_top_level(tokens)
-            .find(|(index, token)| {
-                *index > 0
-                    && token.is_any(&[
-                        "UPDATE", "DELETE", "TRUNCATE", "DROP", "WITH", "SELECT", "INSERT",
-                    ])
-            })
-            .map(|(index, _)| index);
-        if let Some(verb) = verb {
-            collect_changes(rest_from(verb), dialect, found);
-        }
-    } else if first.is("WITH") {
-        collect_changes_after_with(tokens, dialect, found);
-    } else if first.is_any(&["UPDATE", "DELETE", "TRUNCATE", "DROP"]) {
-        let next = at_top_level(tokens)
-            .find(|(index, token)| {
-                dialect.is_sql_server && *index > 0 && token.is_any(SQL_SERVER_STARTERS)
-            })
-            .map_or(tokens.len(), |(index, _)| index);
-        let statement = tokens.get(..next).unwrap_or_default();
-        found.extend(if first.is("UPDATE") {
-            update(statement, dialect)
-        } else if first.is("DELETE") {
-            delete(statement, dialect)
-        } else if first.is("TRUNCATE") {
-            truncate(statement, dialect)
-        } else {
-            drop_of(statement, dialect)
-        });
-        collect_changes(rest_from(next), dialect, found);
-    } else if first.is("ALTER") && dialect.language == Language::ClickHouse {
-        collect_mutations(tokens, found);
+        [verb, kind, ..] if verb.is_any(&["CREATE", "ALTER"]) => kind,
+        _ => return false,
+    };
+    kind.is_any(&["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"])
+}
+
+/// Whether the word at `index` begins a statement, and is not a part of the one
+/// that `starter` began: `ON DELETE CASCADE`, `FOR UPDATE`, `GRANT DELETE`.
+fn begins_a_sql_server_statement(tokens: &[Token], index: usize, starter: Option<&Token>) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    if !token.is_any(SQL_SERVER_STARTERS) {
+        return false;
+    }
+    let previous = index
+        .checked_sub(1)
+        .and_then(|previous| tokens.get(previous));
+    let next = tokens.get(index + 1);
+    let next_is = |word: &str| next.is_some_and(|next| next.is(word));
+    let next_opens = next.is_some_and(|next| next.is_symbol('('));
+    let second_opens = tokens
+        .get(index + 2)
+        .is_some_and(|second| second.is_symbol('('));
+    let is_part_of_another = if token.is("SET") {
+        // `ON DELETE SET NULL` and `THEN UPDATE SET`
+        previous.is_some_and(|previous| previous.is_any(&["UPDATE", "DELETE"]))
+    } else if token.is("WITH") {
+        // Anything but `WITH name AS (` and `WITH name (column) AS (` is a hint
+        // or an option.
+        next_opens || !(second_opens || tokens.get(index + 2).is_some_and(|second| second.is("AS")))
+    } else if token.is("IF") {
+        // `DROP TABLE IF EXISTS name`
+        next_is("EXISTS") && !second_opens
+    } else if token.is("UPDATE") {
+        // `IF UPDATE(column)` in a trigger
+        next_opens
+    } else if token.is("MERGE") {
+        // `INNER MERGE JOIN`
+        next_is("JOIN")
+    } else {
+        false
+    };
+    if is_part_of_another {
+        return false;
+    }
+    let Some(previous) = previous else {
+        return true;
+    };
+    match previous.kind {
+        // A label ends with a colon.
+        TokenKind::Symbol(symbol) => matches!(symbol, ')' | ':'),
+        // `SET NOCOUNT ON` is over with its `ON`.
+        TokenKind::Word if previous.is("ON") => starter.is_some_and(|starter| starter.is("SET")),
+        TokenKind::Word => !previous.is_any(&[
+            "ON", "AFTER", "OF", "FOR", "THEN", "AS", "GRANT", "DENY", "REVOKE",
+        ]),
+        TokenKind::Name | TokenKind::Text => true,
     }
 }
 
-/// `WITH name AS (...) ...`: the statement after the list, and in PostgreSQL the
-/// writes inside it, each of which has to have a condition of its own.
-fn collect_changes_after_with(tokens: &[Token], dialect: Dialect, found: &mut Vec<Found>) {
-    let mut depth = 0usize;
-    let mut body_start = None;
-    for (index, token) in tokens.iter().enumerate() {
-        if token.is_symbol('(') {
-            let opens_a_body = depth == 0
-                && index
-                    .checked_sub(1)
-                    .and_then(|previous| tokens.get(previous))
-                    .is_some_and(|previous| previous.is_any(&["AS", "MATERIALIZED"]));
-            if opens_a_body {
-                body_start = Some(index + 1);
-            }
-            depth += 1;
-        } else if token.is_symbol(')') {
-            depth = depth.saturating_sub(1);
-            if depth == 0
-                && let Some(start) = body_start.take()
+/// The changes a statement makes, each with the part of it to show. A statement
+/// nested in another is put aside instead of being gone into at once, since the
+/// nesting may be deeper than the stack.
+fn changes_in_statement(statement: &[Token], dialect: Dialect) -> Vec<(&[Token], Found)> {
+    let mut changes = Vec::new();
+    // What to show for a statement, where that is more than the statement itself.
+    let mut pending = vec![(Some(statement), statement)];
+    while let Some((shown, tokens)) = pending.pop() {
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let rest_from = |index: usize| tokens.get(index..).unwrap_or_default();
+        if first.is_any(&["EXPLAIN", "DESCRIBE", "DESC", "ANALYZE", "ANALYSE"]) {
+            let verb = at_top_level(tokens)
+                .find(|(_, token)| token.is_any(&["UPDATE", "DELETE", "WITH"]))
+                .map(|(index, _)| index);
+            // Without `ANALYZE` the statement is only planned.
+            if let Some(verb) = verb
+                && tokens
+                    .iter()
+                    .take(verb)
+                    .any(|token| token.is_any(&["ANALYZE", "ANALYSE"]))
             {
-                collect_changes(tokens.get(start..index).unwrap_or_default(), dialect, found);
+                pending.push((shown, rest_from(verb)));
             }
-        } else if depth == 0
-            && index > 0
+        } else if first.is("BEGIN") {
+            let verb = at_top_level(tokens)
+                .find(|(index, token)| {
+                    *index > 0
+                        && token.is_any(&[
+                            "UPDATE", "DELETE", "TRUNCATE", "DROP", "WITH", "SELECT", "INSERT",
+                        ])
+                })
+                .map(|(index, _)| index);
+            if let Some(verb) = verb {
+                pending.push((shown, rest_from(verb)));
+            }
+        } else if first.is("WITH") {
+            let (bodies, verb) = parts_of_with(tokens);
+            if let Some(verb) = verb {
+                pending.push((shown, rest_from(verb)));
+            }
+            pending.extend(bodies.into_iter().rev().map(|body| (None, body)));
+        } else if first.is("ALTER") && dialect.language == Language::ClickHouse {
+            let mutations = mutations_of(tokens);
+            let is_the_only_one = mutations.len() == 1;
+            changes.extend(mutations.into_iter().map(|(command, found)| {
+                let shown = shown.filter(|_| is_the_only_one).unwrap_or(command);
+                (shown, found)
+            }));
+        } else {
+            let found = if first.is("UPDATE") {
+                update(tokens, dialect)
+            } else if first.is("DELETE") {
+                delete(tokens, dialect)
+            } else if first.is("TRUNCATE") {
+                truncate(tokens, dialect)
+            } else if first.is("DROP") {
+                drop_of(tokens, dialect)
+            } else {
+                None
+            };
+            changes.extend(found.map(|found| (shown.unwrap_or(tokens), found)));
+        }
+    }
+    changes
+}
+
+/// `WITH name AS (...) ...`: what stands in the parentheses, which in PostgreSQL may
+/// be writes, each in need of a condition of its own, and where the statement after
+/// them begins.
+fn parts_of_with(tokens: &[Token]) -> (Vec<&[Token]>, Option<usize>) {
+    let mut bodies = Vec::new();
+    let mut verb = None;
+    for (index, token) in at_top_level(tokens) {
+        let next = tokens.get(index + 1);
+        if token.is_any(&["AS", "MATERIALIZED"])
+            && let Some(length) = next.and_then(|next| next.closes_after)
+        {
+            let body = tokens.get(index + 2..index + 1 + length);
+            bodies.push(body.unwrap_or_default());
+        } else if index > 0
             && token.is_any(&[
                 "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "VALUES",
             ])
-            && !tokens.get(index + 1).is_some_and(|next| next.is("AS"))
+            && !next.is_some_and(|next| next.is("AS"))
         {
-            collect_changes(tokens.get(index..).unwrap_or_default(), dialect, found);
-            return;
+            verb = Some(index);
+            break;
         }
     }
+    (bodies, verb)
 }
 
+/// The tokens outside parentheses, and not the parentheses.
 fn at_top_level(tokens: &[Token]) -> impl Iterator<Item = (usize, &Token)> {
-    let mut depth = 0usize;
-    tokens.iter().enumerate().filter(move |(_, token)| {
-        if token.is_symbol('(') {
-            depth += 1;
-            false
-        } else if token.is_symbol(')') {
-            depth = depth.saturating_sub(1);
-            false
-        } else {
-            depth == 0
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let index = next;
+            let token = tokens.get(index)?;
+            next += 1;
+            match token.kind {
+                TokenKind::Symbol('(') => next = after_parentheses(tokens, index),
+                TokenKind::Symbol(')') => {}
+                _ => return Some((index, token)),
+            }
         }
     })
+}
+
+/// The index after the `)` that closes the `(` at `opening`, or after the last token
+/// where it is left open.
+fn after_parentheses(tokens: &[Token], opening: usize) -> usize {
+    tokens
+        .get(opening)
+        .and_then(|token| token.closes_after)
+        .map_or(tokens.len(), |length| opening + length + 1)
 }
 
 fn has_at_top_level(tokens: &[Token], word: &str) -> bool {
@@ -577,28 +802,95 @@ fn missing_condition(tokens: &[Token]) -> Option<&'static str> {
                 "SETTINGS",
                 "UPDATE",
                 "DELETE",
-            ])
+            ]) || token.is_symbol(',')
         })
         .map_or(condition.len(), |(index, _)| index);
-    let condition = match condition.get(..end) {
-        // Another command of the same ClickHouse `ALTER` follows a comma.
-        Some([condition @ .., comma]) if comma.is_symbol(',') => condition,
-        Some(condition) => condition,
-        None => &[],
-    };
-    is_always_true(condition).then_some("whose WHERE is always true")
+    is_always_true(condition.get(..end).unwrap_or_default()).then_some("whose WHERE is always true")
 }
 
+/// Goes over the condition once and keeps the parentheses it is in on a stack of its
+/// own: they may be nested deeper than the calls of a program can be.
 fn is_always_true(condition: &[Token]) -> bool {
-    let condition = without_outer_parentheses(condition);
-    let alternatives = split_at(condition, "OR");
-    if alternatives.len() > 1 {
-        return alternatives.into_iter().any(is_always_true);
+    struct Level {
+        end: usize,
+        operand_start: usize,
+        /// What the parentheses that make up the operand came to.
+        operand: Option<bool>,
+        every_requirement: bool,
+        some_alternative: bool,
     }
-    let requirements = split_at(condition, "AND");
-    if requirements.len() > 1 {
-        return requirements.into_iter().all(is_always_true);
+
+    impl Level {
+        fn new(start: usize, end: usize) -> Self {
+            Self {
+                end,
+                operand_start: start,
+                operand: None,
+                every_requirement: true,
+                some_alternative: false,
+            }
+        }
+
+        fn end_operand(&mut self, condition: &[Token], index: usize) {
+            let is_true = self.operand.take().unwrap_or_else(|| {
+                let operand = condition.get(self.operand_start..index);
+                is_a_true_comparison(operand.unwrap_or_default())
+            });
+            self.every_requirement &= is_true;
+            self.operand_start = index + 1;
+        }
+
+        fn end_alternative(&mut self) {
+            self.some_alternative |= self.every_requirement;
+            self.every_requirement = true;
+        }
     }
+
+    let joins = |token: &Token| token.is_any(&["AND", "OR"]);
+    let mut level = Level::new(0, condition.len());
+    let mut outer_levels: Vec<Level> = Vec::new();
+    let mut index = 0;
+    loop {
+        if index >= level.end {
+            level.end_operand(condition, level.end);
+            level.end_alternative();
+            let Some(outer) = outer_levels.pop() else {
+                return level.some_alternative;
+            };
+            index = level.end + 1;
+            let is_true = level.some_alternative;
+            level = outer;
+            level.operand = Some(is_true);
+            continue;
+        }
+        let Some(token) = condition.get(index) else {
+            return false;
+        };
+        if joins(token) {
+            level.end_operand(condition, index);
+            if token.is("OR") {
+                level.end_alternative();
+            }
+            index += 1;
+        } else if token.is_symbol('(') {
+            let after = after_parentheses(condition, index).min(level.end);
+            let is_the_operand = index == level.operand_start
+                && token.closes_after.is_some()
+                && (after == level.end || condition.get(after).is_some_and(joins));
+            if is_the_operand {
+                outer_levels.push(level);
+                level = Level::new(index + 1, after - 1);
+                index += 1;
+            } else {
+                index = after;
+            }
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn is_a_true_comparison(condition: &[Token]) -> bool {
     if let [only] = condition {
         return only.is("TRUE")
             || (only.kind == TokenKind::Word
@@ -622,39 +914,6 @@ fn is_always_true(condition: &[Token]) -> bool {
             .all(|(left, right)| !left.is_symbol('?') && left.says_the_same_as(right))
 }
 
-fn without_outer_parentheses(mut tokens: &[Token]) -> &[Token] {
-    while let [first, inner @ .., last] = tokens {
-        let is_one_group = first.is_symbol('(')
-            && last.is_symbol(')')
-            && inner
-                .iter()
-                .try_fold(0usize, |depth, token| match token.kind {
-                    TokenKind::Symbol('(') => Some(depth + 1),
-                    TokenKind::Symbol(')') => depth.checked_sub(1),
-                    _ => Some(depth),
-                })
-                == Some(0);
-        if !is_one_group {
-            break;
-        }
-        tokens = inner;
-    }
-    tokens
-}
-
-fn split_at<'a>(tokens: &'a [Token], word: &str) -> Vec<&'a [Token]> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for (index, token) in at_top_level(tokens) {
-        if token.is(word) {
-            parts.push(tokens.get(start..index).unwrap_or_default());
-            start = index + 1;
-        }
-    }
-    parts.push(tokens.get(start..).unwrap_or_default());
-    parts
-}
-
 /// Skips `words` from `index` on, in any order.
 fn skip_words(tokens: &[Token], mut index: usize, words: &[&str]) -> usize {
     while tokens.get(index).is_some_and(|token| token.is_any(words)) {
@@ -669,11 +928,7 @@ fn skip_top(tokens: &[Token], index: usize) -> (usize, bool) {
         return (index, false);
     }
     let after = match tokens.get(index + 1) {
-        Some(token) if token.is_symbol('(') => tokens
-            .iter()
-            .skip(index)
-            .position(|token| token.is_symbol(')'))
-            .map_or(tokens.len(), |closing| index + closing + 1),
+        Some(token) if token.is_symbol('(') => after_parentheses(tokens, index + 1),
         _ => index + 2,
     };
     match tokens.get(after) {
@@ -716,8 +971,9 @@ fn names_at(tokens: &[Token], mut index: usize) -> Vec<String> {
     names
 }
 
-/// The table `name` stands for where the statement gave it as an alias.
-fn table_behind(tokens: &[Token], name: String) -> String {
+/// `names` with the table in place of a name that the statement gave it as an alias.
+fn tables_behind(tokens: &[Token], names: Vec<String>) -> Vec<String> {
+    let mut tables: HashMap<String, String> = HashMap::new();
     for (index, token) in at_top_level(tokens) {
         if !token.is_any(&["UPDATE", "FROM", "JOIN", "USING"]) && !token.is_symbol(',') {
             continue;
@@ -727,14 +983,21 @@ fn table_behind(tokens: &[Token], name: String) -> String {
             continue;
         };
         let alias = tokens.get(skip_words(tokens, after, &["AS"]));
-        if alias.is_some_and(|alias| {
-            matches!(alias.kind, TokenKind::Word | TokenKind::Name)
-                && alias.text.eq_ignore_ascii_case(&name)
-        }) {
-            return table;
+        if let Some(alias) =
+            alias.filter(|alias| matches!(alias.kind, TokenKind::Word | TokenKind::Name))
+        {
+            tables
+                .entry(alias.text.to_ascii_lowercase())
+                .or_insert(table);
         }
     }
-    name
+    names
+        .into_iter()
+        .map(|name| match tables.get(&name.to_ascii_lowercase()) {
+            Some(table) => table.clone(),
+            None => name,
+        })
+        .collect()
 }
 
 fn change(
@@ -769,10 +1032,7 @@ fn update(tokens: &[Token], dialect: Dialect) -> Option<Found> {
     }
     index = skip_words(tokens, index, &["LOW_PRIORITY", "IGNORE", "ONLY"]);
     let reason = missing_condition(tokens.get(1..).unwrap_or_default())?;
-    let tables = names_at(tokens, index)
-        .into_iter()
-        .map(|name| table_behind(tokens, name))
-        .collect();
+    let tables = tables_behind(tokens, names_at(tokens, index));
     change(
         Operation::Update,
         format!("UPDATE {reason}"),
@@ -792,10 +1052,7 @@ fn delete(tokens: &[Token], dialect: Dialect) -> Option<Found> {
     }
     let index = skip_words(tokens, index, &["FROM", "ONLY"]);
     let reason = missing_condition(tokens.get(1..).unwrap_or_default())?;
-    let tables = names_at(tokens, index)
-        .into_iter()
-        .map(|name| table_behind(tokens, name))
-        .collect();
+    let tables = tables_behind(tokens, names_at(tokens, index));
     change(
         Operation::Delete,
         format!("DELETE {reason}"),
@@ -856,43 +1113,56 @@ fn drop_of(tokens: &[Token], dialect: Dialect) -> Option<Found> {
 
 /// ClickHouse writes them as `ALTER TABLE t DELETE WHERE ...` and `ALTER TABLE t
 /// UPDATE a = 1 WHERE ...`, several to a statement if need be.
-fn collect_mutations(tokens: &[Token], found: &mut Vec<Found>) {
+fn mutations_of(tokens: &[Token]) -> Vec<(&[Token], Found)> {
     if !tokens.get(1).is_some_and(|token| token.is("TABLE")) {
-        return;
+        return Vec::new();
     }
     let Some((table, after_name)) = name_at(tokens, skip_words(tokens, 2, &["IF", "EXISTS"]))
     else {
-        return;
+        return Vec::new();
     };
     let mut first_command = after_name;
     if tokens.get(after_name).is_some_and(|token| token.is("ON")) {
         // ON CLUSTER name
         first_command = after_name + 3;
     }
-    for (index, token) in at_top_level(tokens) {
-        let begins_a_command = index == first_command
-            || (index > first_command
-                && index
-                    .checked_sub(1)
-                    .and_then(|previous| tokens.get(previous))
-                    .is_some_and(|previous| previous.is_symbol(',')));
-        let (operation, verb) = if token.is("DELETE") {
-            (Operation::Delete, "DELETE")
-        } else if token.is("UPDATE") {
-            (Operation::Update, "UPDATE")
-        } else {
-            continue;
-        };
-        if begins_a_command
-            && let Some(reason) = missing_condition(tokens.get(index + 1..).unwrap_or_default())
-        {
-            found.push(Found {
+    let starts: Vec<usize> = at_top_level(tokens)
+        .filter(|(index, token)| {
+            let begins_a_command = *index == first_command
+                || (*index > first_command
+                    && index
+                        .checked_sub(1)
+                        .and_then(|previous| tokens.get(previous))
+                        .is_some_and(|previous| previous.is_symbol(',')));
+            begins_a_command && token.is_any(&["DELETE", "UPDATE"])
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let ends = starts
+        .iter()
+        .skip(1)
+        .map(|next| next - 1)
+        .chain([tokens.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .filter_map(|(start, end)| {
+            let command = tokens.get(*start..end)?;
+            let (verb, rest) = command.split_first()?;
+            let (operation, verb) = if verb.is("DELETE") {
+                (Operation::Delete, "DELETE")
+            } else {
+                (Operation::Update, "UPDATE")
+            };
+            let reason = missing_condition(rest)?;
+            let found = Found {
                 operation,
                 headline: format!("ALTER TABLE ... {verb} {reason}"),
                 target: Some(table.clone()),
-            });
-        }
-    }
+            };
+            Some((command, found))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1384,6 +1654,202 @@ mod tests {
     }
 
     #[test]
+    fn sql_server_statements_are_found_behind_any_other() {
+        let server = DatabaseDriver::SqlServer;
+        for before in [
+            "SELECT 1",
+            "SELECT a FROM u WHERE id = 1",
+            "DECLARE @a INT = 1",
+            "IF EXISTS (SELECT 1 FROM x)",
+            "IF NOT EXISTS (SELECT 1 FROM x) PRINT 'none' ELSE",
+            "IF @a = 1",
+            "BEGIN",
+            "BEGIN TRY",
+            "WHILE @a < 3",
+            "SET NOCOUNT ON",
+            "EXEC refresh @day = 1",
+            "UPDATE STATISTICS u SET NOCOUNT ON",
+            "UPDATE u SET a = 1 WHERE id = 1 SET NOCOUNT ON",
+            "INSERT INTO log SELECT * FROM x WHERE id = 1",
+            "UPDATE u SET a = CASE WHEN b = 1 THEN 1 ELSE 2 END WHERE id = 1",
+            "CREATE TABLE u (id INT) ON [PRIMARY]",
+            "ALTER TABLE u ADD FOREIGN KEY (a) REFERENCES v (a) ON DELETE SET NULL",
+            "CREATE PROCEDURE wipe AS DELETE FROM u; DELETE FROM v\nGO",
+            "again:",
+        ] {
+            for after in ["", " END", " SELECT * FROM u WHERE id = 1", "\nGO"] {
+                let text = format!("{before} DELETE FROM t{after}");
+                asks(server, &text, Operation::Delete, "t");
+                runs_at_once(
+                    server,
+                    &format!("{before} DELETE FROM t WHERE id = 1{after}"),
+                );
+            }
+        }
+        let changes = whole_table_changes(
+            server,
+            "BEGIN DELETE FROM a IF @b = 1 UPDATE b SET c = 1 ELSE DROP TABLE IF EXISTS d END",
+        );
+        let statements: Vec<&str> = changes
+            .iter()
+            .map(|change| change.statement.as_str())
+            .collect();
+        assert_eq!(
+            statements,
+            [
+                "DELETE FROM a",
+                "UPDATE b SET c = 1",
+                "DROP TABLE IF EXISTS d"
+            ]
+        );
+        asks(
+            server,
+            "SELECT 1; WITH late AS (SELECT id FROM t WHERE id = 1) UPDATE t SET a = 1",
+            Operation::Update,
+            "t",
+        );
+    }
+
+    #[test]
+    fn a_sql_server_statement_is_not_begun_by_a_part_of_another() {
+        for text in [
+            "CREATE TABLE a (b INT REFERENCES c (id) ON DELETE CASCADE ON UPDATE CASCADE)",
+            "ALTER TABLE a ADD FOREIGN KEY (b) REFERENCES c (id) ON DELETE CASCADE ON UPDATE SET NULL",
+            "ALTER TABLE a ADD FOREIGN KEY (b) REFERENCES c (id) ON DELETE SET NULL ON UPDATE CASCADE",
+            "SELECT * FROM a FOR UPDATE",
+            "DECLARE c CURSOR FOR SELECT a FROM t FOR UPDATE OF a",
+            "CREATE TRIGGER x ON a AFTER INSERT, DELETE AS DELETE FROM log",
+            "CREATE OR ALTER TRIGGER x ON a INSTEAD OF DELETE AS IF UPDATE(b) DELETE FROM log",
+            "CREATE PROC wipe AS BEGIN DELETE FROM a; DELETE FROM b END",
+            "GRANT SELECT, DELETE ON a TO b",
+            "DENY DELETE ON a TO b",
+            "REVOKE UPDATE ON a FROM b",
+            "MERGE a USING b ON a.id = b.id WHEN MATCHED THEN DELETE",
+            "MERGE a USING b ON a.id = b.id WHEN MATCHED THEN UPDATE SET c = 1;",
+            "SELECT [delete], a.[update], @delete FROM [truncate]",
+            "SELECT 1 AS [delete]",
+            "UPDATE a SET b = 1 FROM a INNER MERGE JOIN c ON a.id = c.id WHERE c.id = 1",
+            "DELETE FROM a WITH (TABLOCK) WHERE id = 1",
+            "EXPLAIN DELETE FROM a",
+        ] {
+            runs_at_once(DatabaseDriver::SqlServer, text);
+        }
+    }
+
+    /// The question is worked out on the thread that draws, so none of these may
+    /// take a time that grows with the square of the length.
+    #[test]
+    fn a_long_script_is_read_in_reasonable_time() {
+        const LENGTH: usize = 1_000_000;
+        let nested = |open: &str, inner: &str, close: &str| {
+            let levels = LENGTH / (open.len() + close.len());
+            format!("{}{inner}{}", open.repeat(levels), close.repeat(levels))
+        };
+        let repeated = |part: &str| part.repeat(LENGTH / part.len());
+        let server = DatabaseDriver::SqlServer;
+        let mysql = DatabaseDriver::MySQL;
+        let postgres = DatabaseDriver::PostgreSQL;
+        let clickhouse = DatabaseDriver::ClickHouse;
+        let neo4j = DatabaseDriver::Neo4j;
+        for (driver, text, expected) in [
+            (
+                neo4j,
+                format!("MATCH (n) WHERE {} DELETE n", nested("(", "n.id = 1", ")")),
+                Some(0),
+            ),
+            (
+                neo4j,
+                format!("MATCH (n) WHERE {} true DELETE n", repeated("n.id = 1 OR ")),
+                Some(1),
+            ),
+            (
+                neo4j,
+                format!("{} DELETE n", repeated("MATCH (n)-->(m) WITH m AS n ")),
+                Some(1),
+            ),
+            (
+                mysql,
+                format!("DELETE FROM t WHERE {}", nested("(", "1 = 1", ")")),
+                Some(1),
+            ),
+            (
+                mysql,
+                format!("DELETE FROM t WHERE {}", nested("(", "id = 1", ")")),
+                Some(0),
+            ),
+            (
+                mysql,
+                format!(
+                    "DELETE FROM t WHERE {}",
+                    nested("(a = 1 OR (", "b = 1", "))")
+                ),
+                Some(0),
+            ),
+            (
+                mysql,
+                format!("DELETE FROM t WHERE {}", nested("f(", "id", ")")),
+                Some(0),
+            ),
+            (
+                mysql,
+                format!("DELETE FROM t WHERE {} id = 1", repeated("(a = 1) AND ")),
+                Some(0),
+            ),
+            (
+                mysql,
+                format!("DELETE FROM t WHERE {}", repeated("(")),
+                None,
+            ),
+            (
+                mysql,
+                format!("DELETE {} x FROM t", repeated("a, ")),
+                Some(1),
+            ),
+            (mysql, repeated("DELETE FROM t WHERE id = 1;"), Some(0)),
+            (
+                postgres,
+                nested("WITH a AS (", "DELETE FROM t", ") DELETE FROM t"),
+                None,
+            ),
+            (
+                postgres,
+                format!("WITH {} SELECT 1", repeated("a AS (DELETE FROM t), ")),
+                None,
+            ),
+            (server, repeated("DELETE FROM t "), None),
+            (
+                server,
+                repeated("IF @a = 1 DELETE FROM t WHERE id = 1 "),
+                Some(0),
+            ),
+            (server, repeated("SELECT CASE "), Some(0)),
+            (server, repeated("WITH a AS (SELECT 1) "), Some(0)),
+            (
+                clickhouse,
+                format!(
+                    "ALTER TABLE t {} DELETE WHERE 1",
+                    repeated("DELETE WHERE 1, ")
+                ),
+                None,
+            ),
+        ] {
+            let start = std::time::Instant::now();
+            let changes = whole_table_changes(driver, &text);
+            let shown: usize = changes.iter().map(|change| change.statement.len()).sum();
+            let beginning: String = text.chars().take(60).collect();
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(20),
+                "{driver}: {beginning}: {:?}",
+                start.elapsed()
+            );
+            assert!(shown <= 2 * text.len(), "{driver}: {beginning}: {shown}");
+            if let Some(expected) = expected {
+                assert_eq!(changes.len(), expected, "{driver}: {beginning}");
+            }
+        }
+    }
+
+    #[test]
     fn a_temporary_table_is_not_asked_about() {
         runs_at_once(DatabaseDriver::MySQL, "DROP TEMPORARY TABLE work");
     }
@@ -1509,6 +1975,41 @@ mod tests {
                 Operation::Update,
                 "orders",
             );
+            for query in [
+                "?q=*:*",
+                "?q=*",
+                "?q=%2A%3A%2A",
+                "?conflicts=proceed&q=(*:*)",
+                "?q=id:1+OR+*",
+                "\n{\"query\": {\"query_string\": {\"query\": \"*\"}}}",
+                "\n{\"query\": {\"query_string\": {\"query\": \"*:*\"}}}",
+                "\n{\"query\": {\"bool\": {}}}",
+                "\n{\"query\": {\"bool\": {\"must\": [], \"filter\": []}}}",
+                "\n{\"query\": {\"bool\": {\"must\": {\"match_all\": {}}}}}",
+                "\n{\"query\": {\"bool\": {\"should\": [{\"match_all\": {}}, {\"term\": {\"id\": 1}}]}}}",
+                "\n{\"query\": {\"constant_score\": {\"filter\": {\"match_all\": {}}}}}",
+                "?q=*:*\n{\"query\": {\"term\": {\"id\": 1}}}",
+            ] {
+                asks(
+                    driver,
+                    &format!("POST /orders/_delete_by_query{query}"),
+                    Operation::Delete,
+                    "orders",
+                );
+            }
+            for query in [
+                "?q=*:*&max_docs=10",
+                "?q=name:*",
+                "?q=*+AND+id:1",
+                "?q=id:1\n{\"query\": {\"match_all\": {}}}",
+                "\n{\"query\": {\"query_string\": {\"query\": \"id:1\"}}}",
+                "\n{\"query\": {\"bool\": {\"filter\": [{\"term\": {\"id\": 1}}]}}}",
+                "\n{\"query\": {\"bool\": {\"must\": [{\"match_all\": {}}, {\"term\": {\"id\": 1}}]}}}",
+                "\n{\"query\": {\"bool\": {\"must_not\": [{\"term\": {\"id\": 1}}]}}}",
+                "\n{\"query\": {\"bool\": {\"should\": [{\"term\": {\"id\": 1}}]}}}",
+            ] {
+                runs_at_once(driver, &format!("POST /orders/_delete_by_query{query}"));
+            }
             for text in [
                 "DELETE /orders/_doc/1",
                 "POST /orders/_delete_by_query\n{\"query\": {\"term\": {\"id\": 1}}}",
@@ -1544,6 +2045,62 @@ mod tests {
             "MERGE (n:Person) ON MATCH SET n.seen = true",
             "CREATE (n:Person) SET n.id = 1",
             "MATCH (n) RETURN n.set",
+        ] {
+            runs_at_once(neo4j, text);
+        }
+    }
+
+    #[test]
+    fn a_condition_on_another_variable_does_not_narrow_a_cypher_change() {
+        let neo4j = DatabaseDriver::Neo4j;
+        for text in [
+            "MATCH (a:Anchor) WHERE a.id = 1 MATCH (n:Example) DETACH DELETE n",
+            "MATCH (a:Anchor {id: 1}) MATCH (n:Example) DELETE n",
+            "MATCH (a:Anchor {id: 1}), (n:Example) DELETE a, n",
+            "MATCH (n), (N {id: 1}) DELETE n",
+            "MATCH (a), (n) WHERE a.id = 1 OR n.id = 1 DELETE n",
+            "MATCH (a), (n) WHERE NOT (a.id = 1 AND n.id = 1) DELETE n",
+            "MATCH (n) WHERE true DELETE n",
+            "MATCH (n) WHERE n:Example DELETE n",
+            "MATCH (n) OPTIONAL MATCH (n)-[r]-(m {id: 1}) DELETE n, r",
+            "MATCH (n) OPTIONAL MATCH (n)--(m) WHERE m.id = 1 DELETE n",
+            "MATCH (a {id: 1}) WITH a MATCH (n) WITH n AS found DELETE found",
+            "MATCH (n {id: 1}) WITH n.id AS id MATCH (n) DELETE n",
+            "MATCH (n) DELETE n RETURN count(*) LIMIT 1",
+            "MATCH (n) CALL (n) { MATCH (n)--(m) WHERE m.id = 1 RETURN count(m) AS c } DELETE n",
+            "MATCH (n) WITH collect(n) AS nodes UNWIND nodes AS node DELETE node",
+            "MATCH (n) WITH collect(n) AS nodes FOREACH (node IN nodes | DELETE node)",
+            "CALL { MATCH (n {id: 1}) RETURN n UNION MATCH (n) RETURN n } DELETE n",
+        ] {
+            asks(neo4j, text, Operation::Delete, "");
+        }
+        for text in [
+            "MATCH (a {id: 1}), (n) SET n.seen = a.seen",
+            "MATCH (a {id: 1}), (n) REMOVE n:Seen",
+            "MATCH (n) CREATE (m {id: 1}) SET m.a = 1, n.b = 2",
+        ] {
+            asks(neo4j, text, Operation::Update, "");
+        }
+        for text in [
+            "MATCH (a:Anchor {id: 1})-[r:KNOWS]->(n:Example) DELETE r, n",
+            "MATCH (a:Anchor)-->(n:Example) WHERE a.id = 1 DELETE n",
+            "MATCH (a:Anchor) WHERE a.id = 1 MATCH (a)-->(n) DELETE n",
+            "MATCH (a), (n) WHERE a.id = 1 AND n.id = 1 DELETE a, n",
+            "MATCH (n) WHERE (n.id = 1 OR n.id = 2) AND n.a STARTS WITH 'x' DELETE n",
+            "MATCH (n WHERE n.id = 1) DELETE n",
+            "MATCH (n $properties) DELETE n",
+            "MATCH (n) WHERE EXISTS { MATCH (n)-->(m) WHERE m.id = 1 } DELETE n",
+            "MATCH (n) WHERE NOT (n)--() DELETE n",
+            "MATCH (n {id: 1}) OPTIONAL MATCH (n)-[r]-() DELETE r, n",
+            "MATCH (n) OPTIONAL MATCH (n)--(m) WITH n, count(m) AS links WHERE links = 0 DELETE n",
+            "UNWIND $ids AS id MATCH (n {id: id}) SET n.seen = true",
+            "UNWIND $rows AS row MATCH (n) WHERE n.id = row.id SET n += row",
+            "LOAD CSV WITH HEADERS FROM 'file:///a.csv' AS row MATCH (n {id: row.id}) DELETE n",
+            "CALL { MATCH (n) RETURN n LIMIT 10 } DELETE n",
+            "CALL db.index.fulltext.queryNodes('names', 'x') YIELD node DELETE node",
+            "MATCH (`my node` {id: 1}) DELETE `my node`",
+            "MATCH (n {id: 1}) SET n.a = 1, n:Seen REMOVE n.b",
+            "ALTER USER reader SET PASSWORD 'x'",
         ] {
             runs_at_once(neo4j, text);
         }

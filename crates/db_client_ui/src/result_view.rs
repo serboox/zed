@@ -56,6 +56,9 @@ const FETCH_TARGET_CHOICES: [(usize, &str); 6] = [
     (usize::MAX, "All"),
 ];
 
+const ROW_LIMIT_IS_OFF: &str =
+    "This statement may change data, so it is not run again to load another number of rows";
+
 const COPY_FORMAT_CHOICES: [(CopyFormat, &str); 6] = [
     (CopyFormat::Tsv, "TSV"),
     (CopyFormat::Csv, "CSV"),
@@ -1502,6 +1505,8 @@ pub struct ResultView {
     is_loading: bool,
     // The user's statement, kept so the grid can fetch further pages.
     base_sql: Option<String>,
+    // Whether running that statement again could change something again.
+    base_sql_may_write: bool,
     // Rows to load before pausing; chosen via the page-size selector.
     fetch_target: usize,
     copy_format: CopyFormat,
@@ -2014,6 +2019,7 @@ impl ResultView {
             workspace: None,
             is_loading: false,
             base_sql: None,
+            base_sql_may_write: false,
             fetch_target: DEFAULT_FETCH_TARGET,
             copy_format: CopyFormat::Tsv,
             loaded_rows: 0,
@@ -3447,6 +3453,7 @@ impl ResultView {
                 let is_analyze = self
                     .base_sql
                     .as_deref()
+                    .map(sql_effective_start)
                     .map(crate::explain_plan::sql_requests_analyze)
                     .unwrap_or(false);
                 let query_context = self
@@ -3467,7 +3474,7 @@ impl ResultView {
                     crate::explain_plan::ExplainPlanView::new(
                         roots,
                         query_context,
-                        is_analyze,
+                        is_analyze.then_some(plan_text),
                         window,
                         cx,
                     )
@@ -3730,7 +3737,7 @@ impl ResultView {
         if !trimmed.is_empty() {
             self.pending_history = self.record_history(&trimmed, QueryOutcome::Running);
         }
-        self.base_sql = Some(base_sql);
+        self.set_base_sql(base_sql, cx);
         self.fetch_target = DEFAULT_FETCH_TARGET;
         self.sort_columns.clear();
         // Same reasoning as `set_query_result`: this is a new, unrelated
@@ -3770,7 +3777,7 @@ impl ResultView {
             );
             self.pending_history = None;
         }
-        self.base_sql = Some(base_sql);
+        self.set_base_sql(base_sql, cx);
         self.fetch_target = DEFAULT_FETCH_TARGET;
         self.sort_columns.clear();
         // Column-hide selections are per-result-shape, not a durable view
@@ -3785,6 +3792,22 @@ impl ResultView {
         // After `set_result`, which clears it: this result did come from
         // running a statement, and that statement's edge is the one to keep.
         self.statement_edge = edge;
+    }
+
+    fn set_base_sql(&mut self, base_sql: String, cx: &App) {
+        self.base_sql_may_write = crate::store::may_change_something(self.driver(cx), &base_sql);
+        self.base_sql = Some(base_sql);
+    }
+
+    /// Says so when the statement cannot be run again just to load another number
+    /// of rows.
+    fn refuses_another_row_limit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.base_sql.is_none() || !self.base_sql_may_write {
+            return false;
+        }
+        self.status_message = Some(ROW_LIMIT_IS_OFF.to_string());
+        cx.notify();
+        true
     }
 
     fn start_fill(&mut self, cx: &mut Context<Self>) {
@@ -3803,6 +3826,7 @@ impl ResultView {
         let database = self.database.clone().unwrap_or_default();
         let target = self.fetch_target;
         let driver = self.driver(cx);
+        let may_write = self.base_sql_may_write;
 
         self.result = None;
         self.reset_special_view();
@@ -3818,7 +3842,10 @@ impl ResultView {
                 if cancel.load(Ordering::SeqCst) {
                     break;
                 }
-                let page = driver.page_query(&base_sql, FETCH_BATCH, offset);
+                // Every page is one more run of the statement.
+                let page = (!may_write)
+                    .then(|| driver.page_query(&base_sql, FETCH_BATCH, offset))
+                    .flatten();
                 let pageable = page.is_some();
                 let sql = page.unwrap_or_else(|| base_sql.clone());
                 let Ok(task) = store.update(cx, |store, cx| {
@@ -3902,7 +3929,7 @@ impl ResultView {
     }
 
     fn set_fetch_target(&mut self, target: usize, cx: &mut Context<Self>) {
-        if self.fetch_target != target {
+        if self.fetch_target != target && !self.refuses_another_row_limit(cx) {
             self.fetch_target = target;
             if self.base_sql.is_some() {
                 self.start_fill(cx);
@@ -3944,6 +3971,9 @@ impl ResultView {
             return;
         };
         let changed = target != self.fetch_target;
+        if (changed || force) && self.refuses_another_row_limit(cx) {
+            return;
+        }
         self.fetch_target = target;
         if (changed || force) && self.base_sql.is_some() {
             self.start_fill(cx);
@@ -8345,7 +8375,8 @@ impl ResultView {
         let chart_open = self.chart_open;
         let heatmap_enabled = self.heatmap_enabled;
         let pinned = self.pinned;
-        let limit_editor = self.limit_editor.clone();
+        let row_limit_is_off = self.base_sql.is_some() && self.base_sql_may_write;
+        let limit_editor = self.limit_editor.clone().filter(|_| !row_limit_is_off);
         let copy_format = self.copy_format;
         let weak_this = cx.weak_entity();
         let weak_for_gutter = weak_this.clone();
@@ -8403,6 +8434,17 @@ impl ResultView {
                                 )
                             }),
                     )
+                    .when(row_limit_is_off, |el| {
+                        el.child(
+                            div().debug_selector(|| "ROW_LIMIT_OFF".to_string()).child(
+                                Button::new("row-limit-off", "Row limit")
+                                    .style(cyberpunk::Rank::Quiet.style())
+                                    .label_size(LabelSize::Small)
+                                    .disabled(true)
+                                    .tooltip(Tooltip::text(ROW_LIMIT_IS_OFF)),
+                            ),
+                        )
+                    })
                     // Row-limit control: text input + presets dropdown.
                     .when_some(limit_editor, |el, editor| {
                         let weak_for_limit = weak_this.clone();
@@ -13295,6 +13337,146 @@ mod tests {
             ResultView::compute_column_aggregates(&result, 0, &[0]),
             "COUNT 1 | NULLS 0"
         );
+    }
+
+    struct RecordingProvider {
+        statements: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl db_client::provider::DbProvider for RecordingProvider {
+        async fn ping(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> anyhow::Result<Vec<db_client::schema::DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(
+            &self,
+            _database: &str,
+        ) -> anyhow::Result<Vec<db_client::schema::TableInfo>> {
+            Ok(Vec::new())
+        }
+        async fn describe_table(
+            &self,
+            _database: &str,
+            _table: &str,
+        ) -> anyhow::Result<Vec<ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn execute_query(&self, _database: &str, sql: &str) -> anyhow::Result<QueryResult> {
+            self.statements.lock().unwrap().push(sql.to_string());
+            Ok(a_result_of(FETCH_BATCH, 2))
+        }
+        async fn get_table_ddl(&self, _database: &str, _table: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    fn recorded_result_window(
+        sql: &str,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::WindowHandle<ResultView>,
+        Entity<DatabaseStore>,
+        Arc<RecordingProvider>,
+        gpui::VisualTestContext,
+    ) {
+        let provider = Arc::new(RecordingProvider {
+            statements: std::sync::Mutex::default(),
+        });
+        let config = db_client::ConnectionConfig {
+            driver: DatabaseDriver::PostgreSQL,
+            ..Default::default()
+        };
+        let connection_id = config.id;
+        let store = cx.new(DatabaseStore::new);
+        store.update(cx, |store, cx| {
+            store.add_connected_for_test(config, provider.clone(), cx);
+        });
+        let window = cx.add_window(|_window, cx| {
+            let mut view = ResultView::new("recorded", cx);
+            view.set_query_result(
+                store.downgrade(),
+                connection_id,
+                "public".to_string(),
+                sql.to_string(),
+                sample_table_result(),
+                None,
+                cx,
+            );
+            view
+        });
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw_result_view(window, &mut cx);
+        (window, store, provider, cx)
+    }
+
+    #[gpui::test]
+    fn another_row_limit_does_not_run_a_write_again(cx: &mut gpui::TestAppContext) {
+        init_result_view_test(cx);
+        for sql in [
+            "UPDATE visits SET counter = counter + 1 WHERE id = 1 RETURNING id, name",
+            "DELETE FROM visits WHERE id < 4 RETURNING id, name",
+            "WITH gone AS (DELETE FROM visits WHERE id = 1 RETURNING *) SELECT * FROM gone",
+            "SELECT nextval('visits_id'), 'name'",
+        ] {
+            let (window, _store, provider, mut cx) = recorded_result_window(sql, cx);
+            assert!(cx.debug_bounds("ICON-ChevronDown").is_none(), "{sql}");
+            let button = debug_center(&mut cx, "ROW_LIMIT_OFF");
+            cx.simulate_click(button, gpui::Modifiers::none());
+            // What is left of the ways to it: the keyboard and a menu left open.
+            window
+                .update(&mut cx, |view, window, cx| {
+                    view.set_fetch_target(usize::MAX, cx);
+                    let editor = view.limit_editor.clone().expect("the view was drawn");
+                    editor.update(cx, |editor, cx| editor.set_text("7", window, cx));
+                    view.apply_custom_limit(true, cx);
+                    assert_eq!(view.fetch_target, DEFAULT_FETCH_TARGET, "{sql}");
+                    assert_eq!(view.status_message.as_deref(), Some(ROW_LIMIT_IS_OFF));
+                    assert_eq!(view.loaded_row_count(), 3, "{sql}: the result stays");
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let statements = provider.statements.lock().unwrap().clone();
+            assert!(statements.is_empty(), "{sql}: {statements:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn another_row_limit_loads_a_read_again(cx: &mut gpui::TestAppContext) {
+        init_result_view_test(cx);
+        let (window, _store, provider, mut cx) =
+            recorded_result_window("SELECT id, name FROM visits", cx);
+        assert!(cx.debug_bounds("ROW_LIMIT_OFF").is_none());
+        let presets = debug_center(&mut cx, "ICON-ChevronDown");
+        cx.simulate_click(presets, gpui::Modifiers::none());
+        draw_result_view(window, &mut cx);
+        let choice = debug_center(&mut cx, "MENU_ITEM-1 000");
+        cx.simulate_click(choice, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(provider.statements.lock().unwrap().len(), 2);
+    }
+
+    #[gpui::test]
+    fn a_statement_that_may_write_is_not_run_in_pages(cx: &mut gpui::TestAppContext) {
+        init_result_view_test(cx);
+        let sql = "SELECT nextval('visits_id') FROM visits";
+        let (window, store, provider, mut cx) = recorded_result_window(sql, cx);
+        window
+            .update(&mut cx, |view, _window, cx| {
+                let connection_id = view.connection_id.expect("the view has a connection");
+                view.run_sql(
+                    store.downgrade(),
+                    connection_id,
+                    "public".to_string(),
+                    sql.to_string(),
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*provider.statements.lock().unwrap(), [sql]);
     }
 
     #[gpui::test]

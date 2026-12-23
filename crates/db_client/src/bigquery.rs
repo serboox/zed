@@ -258,7 +258,6 @@ impl Credentials {
 
 #[derive(Debug)]
 struct ServiceError {
-    status: StatusCode,
     message: String,
     reason: String,
 }
@@ -268,7 +267,6 @@ impl ServiceError {
         let error = reply.get("error").unwrap_or(reply);
         let message = text_field(error, "message");
         Self {
-            status,
             message: if message.is_empty() {
                 format!("BigQuery answered with {status}")
             } else {

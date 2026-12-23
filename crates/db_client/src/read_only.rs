@@ -1,5 +1,7 @@
 use anyhow::Result;
 
+use crate::connection::DatabaseDriver;
+
 /// Why a request was refused for not being a read. A type of its own, so a
 /// caller can tell a refusal from a query that failed.
 #[derive(Debug)]
@@ -479,6 +481,38 @@ pub fn check_statement(text: &str, language: Language) -> Result<()> {
         refuse!("a quote or a comment is left open");
     }
     Ok(())
+}
+
+/// Whether `text` starts as a read and yet does more than one: it calls a
+/// function known for that, or holds a second statement.
+///
+/// It comes on top of a look at the words of the statement, which finds writes.
+/// What a function written by a user does cannot be known from here.
+pub fn does_more_than_it_says(driver: DatabaseDriver, text: &str) -> bool {
+    let language = match driver {
+        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => Language::MySql,
+        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => Language::Postgres,
+        DatabaseDriver::SQLite => Language::Sqlite,
+        DatabaseDriver::ClickHouse => Language::ClickHouse,
+        DatabaseDriver::Cassandra => Language::Cql,
+        DatabaseDriver::Trino => Language::Trino,
+        DatabaseDriver::DynamoDb => Language::PartiQl,
+        DatabaseDriver::InfluxDb => Language::InfluxDb,
+        DatabaseDriver::Snowflake => Language::Snowflake,
+        DatabaseDriver::BigQuery => Language::BigQuery,
+        DatabaseDriver::SqlServer => {
+            return crate::mssql::check_console_reads_only(text).is_err();
+        }
+        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => {
+            return crate::elasticsearch::check_reads_only(text).is_err();
+        }
+        // The look at the words of these is as strict as it gets.
+        DatabaseDriver::Redis
+        | DatabaseDriver::MongoDB
+        | DatabaseDriver::Neo4j
+        | DatabaseDriver::Aerospike => return false,
+    };
+    check_statement(text, language).is_err()
 }
 
 /// Whether a backslash escapes the character after it. In MySQL and PostgreSQL

@@ -5,6 +5,7 @@ use gpui::{
     ListHorizontalSizingBehavior, ScrollHandle, SharedString, Task, UniformListScrollHandle,
     Window, actions, prelude::*, uniform_list,
 };
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -151,6 +152,154 @@ fn key_of(projected: &[Option<String>], key_columns: &[usize]) -> Vec<Option<Str
         .collect()
 }
 
+type ProjectedRow = Vec<Option<String>>;
+
+/// The row of `right_rows` that each row of `left_rows` is compared with. A key may
+/// repeat, and then the rows that say the same go together before the rest is taken
+/// in order: otherwise a mere change of the order would read as changed rows.
+fn pair_by_key(
+    left_rows: &[ProjectedRow],
+    right_rows: &[ProjectedRow],
+    key_columns: &[usize],
+    tolerance: Option<f64>,
+) -> Vec<Option<usize>> {
+    let mut groups: HashMap<Vec<Option<String>>, (Vec<usize>, Vec<usize>)> = HashMap::new();
+    for (index, row) in left_rows.iter().enumerate() {
+        let (left, _) = groups.entry(key_of(row, key_columns)).or_default();
+        left.push(index);
+    }
+    for (index, row) in right_rows.iter().enumerate() {
+        let (_, right) = groups.entry(key_of(row, key_columns)).or_default();
+        right.push(index);
+    }
+
+    let mut partners = vec![None; left_rows.len()];
+    for (mut left, mut right) in groups.into_values() {
+        if left.len() > 1 || right.len() > 1 {
+            let mut pairs = equal_pairs(&left, &right, left_rows, right_rows);
+            take_out(&mut left, &mut right, &pairs);
+            if let Some(tolerance) = tolerance {
+                let close = close_pairs(&left, &right, left_rows, right_rows, tolerance);
+                take_out(&mut left, &mut right, &close);
+                pairs.extend(close);
+            }
+            for (left_index, right_index) in pairs {
+                partners[left_index] = Some(right_index);
+            }
+        }
+        for (left_index, right_index) in left.into_iter().zip(right) {
+            partners[left_index] = Some(right_index);
+        }
+    }
+    partners
+}
+
+fn take_out(left: &mut Vec<usize>, right: &mut Vec<usize>, pairs: &[(usize, usize)]) {
+    let (paired_left, paired_right): (HashSet<usize>, HashSet<usize>) =
+        pairs.iter().copied().unzip();
+    left.retain(|index| !paired_left.contains(index));
+    right.retain(|index| !paired_right.contains(index));
+}
+
+fn equal_pairs(
+    left: &[usize],
+    right: &[usize],
+    left_rows: &[ProjectedRow],
+    right_rows: &[ProjectedRow],
+) -> Vec<(usize, usize)> {
+    let mut right_by_value: HashMap<&ProjectedRow, VecDeque<usize>> = HashMap::new();
+    for &index in right {
+        right_by_value
+            .entry(&right_rows[index])
+            .or_default()
+            .push_back(index);
+    }
+    left.iter()
+        .filter_map(|&index| {
+            let right_index = right_by_value.get_mut(&left_rows[index])?.pop_front()?;
+            Some((index, right_index))
+        })
+        .collect()
+}
+
+/// Pairs of rows whose numbers are within `tolerance`. Both sides are walked in one
+/// order, texts before numbers. Where a row has several numbers a near one may order
+/// it away from its match, and such rows are left to be paired in order.
+fn close_pairs(
+    left: &[usize],
+    right: &[usize],
+    left_rows: &[ProjectedRow],
+    right_rows: &[ProjectedRow],
+    tolerance: f64,
+) -> Vec<(usize, usize)> {
+    struct Sorted<'a> {
+        index: usize,
+        texts: Vec<(bool, Option<&'a str>)>,
+        numbers: Vec<f64>,
+    }
+
+    fn compare(left: &Sorted, right: &Sorted) -> Ordering {
+        left.texts.cmp(&right.texts).then_with(|| {
+            left.numbers
+                .iter()
+                .zip(&right.numbers)
+                .map(|(left, right)| left.total_cmp(right))
+                .find(|ordering| ordering.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
+    }
+
+    fn sorted<'a>(indices: &[usize], rows: &'a [ProjectedRow]) -> Vec<Sorted<'a>> {
+        let mut sorted: Vec<Sorted> = indices
+            .iter()
+            .map(|&index| {
+                let mut numbers = Vec::new();
+                let texts = rows[index]
+                    .iter()
+                    .map(|cell| {
+                        let cell = cell.as_deref();
+                        match cell.and_then(|text| text.trim().parse::<f64>().ok()) {
+                            Some(number) => {
+                                numbers.push(number);
+                                (true, None)
+                            }
+                            None => (false, cell),
+                        }
+                    })
+                    .collect();
+                Sorted {
+                    index,
+                    texts,
+                    numbers,
+                }
+            })
+            .collect();
+        sorted.sort_by(compare);
+        sorted
+    }
+
+    let left = sorted(left, left_rows);
+    let right = sorted(right, right_rows);
+    let mut pairs = Vec::new();
+    let (mut left, mut right) = (left.iter().peekable(), right.iter().peekable());
+    while let (Some(left_row), Some(right_row)) = (left.peek(), right.peek()) {
+        let is_close = left_rows[left_row.index]
+            .iter()
+            .zip(&right_rows[right_row.index])
+            .all(|(left, right)| cells_equal(left, right, Some(tolerance)));
+        if is_close {
+            pairs.push((left_row.index, right_row.index));
+            left.next();
+            right.next();
+        } else if compare(left_row, right_row).is_gt() {
+            right.next();
+        } else {
+            left.next();
+        }
+    }
+    pairs
+}
+
 /// Compares two result sets. With `key_columns` (indices into the aligned
 /// column set) rows are matched by key and differing rows are reported as
 /// `Changed`; without a key, rows are matched as a multiset of values and only
@@ -179,20 +328,12 @@ pub fn compute_diff(
 
     match key_columns {
         Some(keys) => {
-            let mut right_by_key: HashMap<Vec<Option<String>>, VecDeque<usize>> = HashMap::new();
-            for (index, projected) in right_rows.iter().enumerate() {
-                right_by_key
-                    .entry(key_of(projected, keys))
-                    .or_default()
-                    .push_back(index);
-            }
-
+            let partners = pair_by_key(&left_rows, &right_rows, keys, tolerance);
             let mut matched_right = vec![false; right_rows.len()];
-            for (left_index, left_projected) in left_rows.iter().enumerate() {
-                let key = key_of(left_projected, keys);
-                if let Some(queue) = right_by_key.get_mut(&key)
-                    && let Some(right_index) = queue.pop_front()
-                {
+            for ((left_index, left_projected), partner) in
+                left_rows.iter().enumerate().zip(partners)
+            {
+                if let Some(right_index) = partner {
                     matched_right[right_index] = true;
                     let right_projected = &right_rows[right_index];
                     let mut changed_columns = Vec::new();
@@ -895,6 +1036,83 @@ mod tests {
         let lenient = compute_diff(&left, &right, Some(&[0]), Some(0.01));
         assert_eq!(lenient.changed, 0);
         assert_eq!(lenient.unchanged, 1);
+    }
+
+    #[test]
+    fn rows_of_one_key_pair_with_their_equals_first() {
+        let row = |key: &'static str, value: &'static str| vec![Some(key), Some(value)];
+        let left = result(&["id", "v"], vec![row("1", "A"), row("1", "B")]);
+        let right = result(&["id", "v"], vec![row("1", "B"), row("1", "A")]);
+        let diff = compute_diff(&left, &right, Some(&[0]), None);
+        assert_eq!((diff.unchanged, diff.changed), (2, 0));
+        assert_eq!(diff.rows[0].right_row, Some(1));
+
+        let left = result(
+            &["id", "v"],
+            vec![row("1", "A"), row("1", "B"), row("1", "C"), row("1", "D")],
+        );
+        let right = result(
+            &["id", "v"],
+            vec![row("1", "C"), row("1", "X"), row("1", "Y")],
+        );
+        let diff = compute_diff(&left, &right, Some(&[0]), None);
+        let partners: Vec<_> = diff.rows.iter().map(|row| row.right_row).collect();
+        assert_eq!(partners, [Some(1), Some(2), Some(0), None]);
+        assert_eq!(
+            (diff.unchanged, diff.changed, diff.removed, diff.added),
+            (1, 2, 1, 0)
+        );
+    }
+
+    #[test]
+    fn rows_of_one_key_pair_with_close_numbers_before_the_rest() {
+        let left = result(
+            &["id", "note", "v"],
+            vec![
+                vec![Some("1"), Some("a"), Some("1.0")],
+                vec![Some("1"), Some("a"), Some("2.0")],
+                vec![Some("1"), Some("b"), None],
+            ],
+        );
+        let right = result(
+            &["id", "note", "v"],
+            vec![
+                vec![Some("1"), Some("b"), None],
+                vec![Some("1"), Some("a"), Some("2.001")],
+                vec![Some("1"), Some("a"), Some("1.001")],
+            ],
+        );
+        let diff = compute_diff(&left, &right, Some(&[0]), Some(0.01));
+        assert_eq!((diff.unchanged, diff.changed), (3, 0));
+    }
+
+    #[test]
+    fn a_large_group_of_one_key_is_compared_in_reasonable_time() {
+        const ROWS: usize = 100_000;
+        let rows_in = |order: &mut dyn Iterator<Item = usize>, shift: f64| {
+            let mut rows = result(&["id", "v"], Vec::new());
+            rows.rows = order
+                .map(|row| {
+                    vec![
+                        Some("1".to_string()),
+                        Some((row as f64 + shift).to_string()),
+                    ]
+                })
+                .collect();
+            rows
+        };
+        let left = rows_in(&mut (0..ROWS), 0.0);
+        let start = std::time::Instant::now();
+        for (shift, tolerance) in [(0.0, None), (0.25, Some(0.3))] {
+            let right = rows_in(&mut (0..ROWS).rev(), shift);
+            let diff = compute_diff(&left, &right, Some(&[0]), tolerance);
+            assert_eq!((diff.unchanged, diff.changed), (ROWS, 0));
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

@@ -1206,7 +1206,7 @@ impl Dependencies {
         package: &str,
     ) -> Option<PathBuf> {
         let mut archives = Vec::new();
-        for root in &sources.maven {
+        if let Some(root) = &sources.maven {
             // The group is the head of the package for most of what is
             // published, and `com` alone is every company there is.
             let mut group = root.clone();
@@ -1215,7 +1215,7 @@ impl Dependencies {
             }
             source_archives_under(&group, 6, &mut archives);
         }
-        for root in &sources.gradle {
+        if let Some(root) = &sources.gradle {
             let head: Vec<&str> = package.split('.').take(2).collect();
             let head = head.join(".");
             for group in directories_in(root) {

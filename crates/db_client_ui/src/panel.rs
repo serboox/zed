@@ -7840,12 +7840,20 @@ impl DatabasePanel {
                 store.execute_query(id, database.clone(), explain_sql, cx)
             });
             let result = task.await;
-            let roots = match result {
-                Ok(result) => parse_plan_tree(&plan_text_from_result(&result)),
-                Err(error) => vec![PlanNode {
-                    text: format!("EXPLAIN failed: {error}"),
-                    children: Vec::new(),
-                }],
+            let (plan_text, roots) = match result {
+                Ok(result) => {
+                    let plan_text = plan_text_from_result(&result);
+                    let roots = parse_plan_tree(&plan_text);
+                    (plan_text, roots)
+                }
+                Err(error) => {
+                    let message = format!("EXPLAIN failed: {error}");
+                    let node = PlanNode {
+                        text: message.clone(),
+                        children: Vec::new(),
+                    };
+                    (message, vec![node])
+                }
             };
             workspace
                 .update_in(cx, |workspace, window, cx| {
@@ -7857,7 +7865,13 @@ impl DatabasePanel {
                         sql,
                     };
                     let view = cx.new(|cx| {
-                        ExplainPlanView::new(roots, Some(context), is_analyze, window, cx)
+                        ExplainPlanView::new(
+                            roots,
+                            Some(context),
+                            is_analyze.then_some(plan_text),
+                            window,
+                            cx,
+                        )
                     });
                     workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
                 })

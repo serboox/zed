@@ -431,7 +431,10 @@ pub fn supports_explain_analyze(driver: DatabaseDriver) -> bool {
 /// the "Analyze" title even without a driver-level `ExplainQueryContext`.
 pub fn sql_requests_analyze(sql: &str) -> bool {
     let upper = sql.trim_start().to_uppercase();
-    upper.starts_with("EXPLAIN") && upper.contains("ANALYZE") || is_mariadb_analyze(&upper)
+    let asks_to_analyze = ["ANALYZE", "ANALYSE"]
+        .iter()
+        .any(|word| upper.contains(word));
+    upper.starts_with("EXPLAIN") && asks_to_analyze || is_mariadb_analyze(&upper)
 }
 
 /// Whether upper-cased `sql` is MariaDB's own form, `ANALYZE FORMAT=JSON <query>`.
@@ -590,7 +593,7 @@ enum PlanViewMode {
 }
 
 /// The live connection a plan was fetched from, kept only so "Copy Native
-/// Format" can re-run the query with the driver's machine-readable EXPLAIN
+/// Format" can ask for the plan again in the driver's machine-readable EXPLAIN
 /// syntax. Absent when a plan is rendered from a result with no live
 /// connection attached (e.g. an EXPLAIN-shaped query result embedded inline
 /// in the results grid) — in that case Copy Native Format is unavailable but
@@ -609,15 +612,17 @@ pub struct ExplainPlanView {
     collapsed: HashSet<usize>,
     mode: PlanViewMode,
     query_context: Option<ExplainQueryContext>,
-    is_analyze: bool,
+    analyzed_plan: Option<String>,
     selected_row: Option<usize>,
 }
 
 impl ExplainPlanView {
+    /// `analyzed_plan` is the text the server answered with where it ran the
+    /// statement to get the plan, and `None` where it only planned it.
     pub fn new(
         roots: Vec<PlanNode>,
         query_context: Option<ExplainQueryContext>,
-        is_analyze: bool,
+        analyzed_plan: Option<String>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -627,7 +632,7 @@ impl ExplainPlanView {
             collapsed: HashSet::new(),
             mode: PlanViewMode::Tree,
             query_context,
-            is_analyze,
+            analyzed_plan,
             selected_row: None,
         }
     }
@@ -641,18 +646,16 @@ impl ExplainPlanView {
     }
 
     fn copy_native_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Asking for an analyzed plan in another format runs the statement again,
+        // and no reading of its text can say that a function in it changes nothing.
+        if let Some(plan) = &self.analyzed_plan {
+            cx.write_to_clipboard(ClipboardItem::new_string(plan.clone()));
+            return;
+        }
         let Some(context) = self.query_context.as_ref() else {
             return;
         };
-        // An analyzing EXPLAIN runs the statement, and a copy must not delete the
-        // same rows a second time.
-        let may_run_again = !crate::store::writes(context.driver, &context.sql);
-        let analyzed = (self.is_analyze && may_run_again)
-            .then(|| context.driver.native_explain_analyze_query(&context.sql))
-            .flatten();
-        let Some(native_sql) =
-            analyzed.or_else(|| context.driver.native_explain_query(&context.sql))
-        else {
+        let Some(native_sql) = context.driver.native_explain_query(&context.sql) else {
             return;
         };
         let store = context.store.clone();
@@ -729,7 +732,7 @@ impl Item for ExplainPlanView {
     type Event = DismissEvent;
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        if self.is_analyze {
+        if self.analyzed_plan.is_some() {
             "Query Plan (Analyze)".into()
         } else {
             "Query Plan".into()
@@ -895,8 +898,12 @@ impl Render for ExplainPlanView {
                 .child(
                     IconButton::new("plan-copy-native", IconName::Copy)
                         .icon_size(IconSize::XSmall)
-                        .disabled(self.query_context.is_none())
-                        .tooltip(Tooltip::text("Copy Native Format"))
+                        .disabled(self.query_context.is_none() && self.analyzed_plan.is_none())
+                        .tooltip(Tooltip::text(if self.analyzed_plan.is_some() {
+                            "Copy Plan"
+                        } else {
+                            "Copy Native Format"
+                        }))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.copy_native_format(window, cx);
                         })),
@@ -1209,6 +1216,7 @@ Operations:
     fn sql_requests_analyze_detects_the_keyword_after_explain() {
         assert!(sql_requests_analyze("EXPLAIN ANALYZE SELECT 1"));
         assert!(sql_requests_analyze("  explain analyze select 1"));
+        assert!(sql_requests_analyze("EXPLAIN ANALYSE SELECT 1"));
         assert!(sql_requests_analyze("EXPLAIN FORMAT=TREE ANALYZE SELECT 1"));
         assert!(sql_requests_analyze("ANALYZE FORMAT=JSON SELECT 1"));
         assert!(!sql_requests_analyze("ANALYZE TABLE t"));
@@ -1354,7 +1362,7 @@ Operations:
         init_test(cx);
         let store = cx.new(DatabaseStore::new);
         let window = cx
-            .add_window(|window, cx| ExplainPlanView::new(sample_roots(), None, false, window, cx));
+            .add_window(|window, cx| ExplainPlanView::new(sample_roots(), None, None, window, cx));
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let _ = store;
 
@@ -1406,7 +1414,7 @@ Operations:
     fn toggling_back_to_tree_view_still_works(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let window = cx
-            .add_window(|window, cx| ExplainPlanView::new(sample_roots(), None, false, window, cx));
+            .add_window(|window, cx| ExplainPlanView::new(sample_roots(), None, None, window, cx));
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
 
         cx.update(|window, cx| {
@@ -1475,7 +1483,7 @@ Operations:
                     driver: DatabaseDriver::PostgreSQL,
                     sql: "SELECT 1;".to_string(),
                 }),
-                false,
+                None,
                 window,
                 cx,
             )
@@ -1507,7 +1515,7 @@ Operations:
     }
 
     #[gpui::test]
-    async fn analyze_view_labels_its_tab_and_copies_the_analyze_native_format(
+    async fn analyze_view_labels_its_tab_and_copies_the_plan_it_received(
         cx: &mut gpui::TestAppContext,
     ) {
         init_test(cx);
@@ -1534,9 +1542,9 @@ Operations:
                     connection_id,
                     database: "scratch".to_string(),
                     driver: DatabaseDriver::MySQL,
-                    sql: "SELECT 1;".to_string(),
+                    sql: "SELECT nextval('orders_id');".to_string(),
                 }),
-                true,
+                Some("-> Rows fetched before execution (actual rows=1)".to_string()),
                 window,
                 cx,
             )
@@ -1560,10 +1568,16 @@ Operations:
         cx.simulate_click(target, gpui::Modifiers::none());
         cx.run_until_parked();
 
+        let queries = provider.queries.lock().unwrap().clone();
+        assert!(
+            queries.is_empty(),
+            "copying must not run the statement: {queries:?}"
+        );
         assert_eq!(
-            provider.queries.lock().unwrap().as_slice(),
-            ["EXPLAIN ANALYZE SELECT 1".to_string()],
-            "Copy Native Format must re-run the query with MySQL's analyze-tree statement"
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("-> Rows fetched before execution (actual rows=1)")
         );
     }
 
@@ -1597,7 +1611,7 @@ Operations:
                     driver: DatabaseDriver::MySQL,
                     sql: "DELETE FROM t WHERE id = 1;".to_string(),
                 }),
-                true,
+                Some("-> Delete from t (actual rows=1)".to_string()),
                 window,
                 cx,
             )
@@ -1617,9 +1631,13 @@ Operations:
         cx.run_until_parked();
 
         let queries = provider.queries.lock().unwrap().clone();
-        assert_eq!(queries.len(), 1, "{queries:?}");
-        assert!(queries[0].contains("DELETE FROM t"), "{queries:?}");
-        assert!(!queries[0].contains("ANALYZE"), "{queries:?}");
+        assert!(queries.is_empty(), "{queries:?}");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("-> Delete from t (actual rows=1)")
+        );
     }
 
     #[test]
@@ -1684,7 +1702,7 @@ Operations:
     fn plan_renders_as_a_flat_panel_without_a_dialog_header(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let window = cx
-            .add_window(|window, cx| ExplainPlanView::new(sample_roots(), None, false, window, cx));
+            .add_window(|window, cx| ExplainPlanView::new(sample_roots(), None, None, window, cx));
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| {
             window.refresh();
@@ -1712,7 +1730,7 @@ Operations:
     fn clicking_a_tree_row_selects_it(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let window = cx
-            .add_window(|window, cx| ExplainPlanView::new(sample_roots(), None, false, window, cx));
+            .add_window(|window, cx| ExplainPlanView::new(sample_roots(), None, None, window, cx));
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| {
             window.refresh();
