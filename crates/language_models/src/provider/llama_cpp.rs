@@ -43,6 +43,8 @@ static API_KEY_ENV_VAR: LazyLock<EnvVar> = env_var!(API_KEY_ENV_VAR_NAME);
 
 /// How long to wait before reconnecting to `/models/sse` after the stream ends.
 const MODEL_EVENT_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+/// How far the pause between two attempts grows while the server does not answer.
+const MODEL_EVENT_LONGEST_PAUSE: Duration = Duration::from_secs(5 * 60);
 
 /// Context length assumed for an unloaded router model (it can't be probed
 /// without loading it). Generous so early messages work; re-discovery refines
@@ -266,6 +268,8 @@ impl State {
             .clone();
 
         self.model_event_task = Some(cx.spawn(async move |this, cx| {
+            let mut pause = MODEL_EVENT_RECONNECT_INTERVAL;
+            let mut last_problem = None;
             loop {
                 if this
                     .update(cx, |_, cx| crate::ai_disabled(cx))
@@ -281,7 +285,15 @@ impl State {
                 )
                 .await
                 {
-                    Ok(mut events) => {
+                    // The server has no such events and will not grow them while it
+                    // runs. Other settings start the stream again.
+                    Ok(None) => {
+                        log::info!("the llama.cpp server does not tell about its models");
+                        return;
+                    }
+                    Ok(Some(mut events)) => {
+                        pause = MODEL_EVENT_RECONNECT_INTERVAL;
+                        last_problem = None;
                         while let Some(event) = events.next().await {
                             let Some(event) = event.log_err() else {
                                 continue;
@@ -324,9 +336,15 @@ impl State {
                             }
                         }
                     }
-                    // Endpoint missing (older build) or connection failed; retry after a backoff.
                     Err(error) => {
-                        log::warn!("llama.cpp model event stream unavailable: {error:#}");
+                        let problem = format!("{error:#}");
+                        if last_problem.as_ref() != Some(&problem) {
+                            log::warn!("llama.cpp model event stream unavailable: {problem}");
+                            last_problem = Some(problem);
+                        }
+                        cx.background_executor().timer(pause).await;
+                        pause = (pause * 2).min(MODEL_EVENT_LONGEST_PAUSE);
+                        continue;
                     }
                 }
 
@@ -2069,6 +2087,61 @@ mod tests {
                 .collect::<Vec<_>>()),
             ["test-model"]
         );
+    }
+
+    async fn event_requests_in_an_hour(status: u16, cx: &mut TestAppContext) -> usize {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                let requests = requests.clone();
+                async move {
+                    let (status, body) = match request.uri().path() {
+                        "/v1/models" => (
+                            200,
+                            r#"{"data":[{"id":"test-model","status":{"value":"loaded"}}]}"#,
+                        ),
+                        "/props" => (200, "{}"),
+                        "/models/sse" => {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            (status, r#"{"error":"no"}"#)
+                        }
+                        path => anyhow::bail!("unexpected request: {path}"),
+                    };
+                    Ok(http_client::Response::builder()
+                        .status(status)
+                        .body(http_client::AsyncBody::from(body))?)
+                }
+            }
+        });
+        let _provider = cx.update(|cx| {
+            LlamaCppLanguageModelProvider::new(
+                http_client,
+                Arc::new(FakeCredentialsProvider::default()),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        for _ in 0..720 {
+            cx.executor().advance_clock(Duration::from_secs(5));
+            cx.run_until_parked();
+        }
+        requests.load(Ordering::SeqCst)
+    }
+
+    #[gpui::test]
+    async fn a_server_without_model_events_is_asked_once(cx: &mut TestAppContext) {
+        assert_eq!(event_requests_in_an_hour(404, cx).await, 1);
+    }
+
+    #[gpui::test]
+    async fn a_server_that_fails_is_asked_less_and_less_often(cx: &mut TestAppContext) {
+        let asked = event_requests_in_an_hour(503, cx).await;
+        assert!((10..=20).contains(&asked), "{asked} requests in an hour");
     }
 
     #[gpui::test]

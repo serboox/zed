@@ -501,12 +501,20 @@ impl EventLoop {
         }
 
         for path in remove_watches_no_syscall {
+            // Forgetting a directory forgets what is below it, which the same events may
+            // name as well.
+            if !self.watches.contains_key(&path) {
+                continue;
+            }
             if let Err(err) = self.remove_watch_without_os_call(path, true) {
                 log::warn!("Unable to remove the path from the watches: {err:?}");
             }
         }
 
         for path in remove_watches {
+            if !self.watches.contains_key(&path) {
+                continue;
+            }
             if let Err(err) = self.remove_watch(path, true) {
                 log::warn!("Unable to remove the path from the watches: {err:?}");
             }

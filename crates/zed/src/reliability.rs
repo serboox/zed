@@ -118,6 +118,17 @@ fn start_memory_usage_logging(
     })
     .detach();
 
+    let (asked_whether_in_use, mut asking) =
+        futures::channel::mpsc::unbounded::<futures::channel::oneshot::Sender<bool>>();
+    cx.spawn(async move |cx| {
+        while let Some(answer) = asking.next().await {
+            answer
+                .send(cx.update(|cx| cx.active_window().is_some()))
+                .ok();
+        }
+    })
+    .detach();
+
     let executor = cx.background_executor().clone();
     cx.background_spawn(async move {
         let Some(pid) = sysinfo::get_current_pid().log_err() else {
@@ -127,6 +138,7 @@ fn start_memory_usage_logging(
         let mut system = System::new();
         let mut last_logged_resident: Option<u64> = None;
         let mut last_logged_at = Instant::now();
+        let mut memory_return = util::memory_return::MemoryReturn::default();
         loop {
             let refreshed = system.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[pid]),
@@ -137,6 +149,30 @@ fn start_memory_usage_logging(
                 && let Some(process) = system.process(pid)
             {
                 let resident = process.memory();
+                let mut is_in_use = true;
+                if memory_return.has_grown(resident) {
+                    let (answer, answered) = futures::channel::oneshot::channel();
+                    if asked_whether_in_use.unbounded_send(answer).is_err() {
+                        return;
+                    }
+                    is_in_use = answered.await.unwrap_or(true);
+                }
+                if memory_return.is_due(resident, is_in_use) {
+                    let started = Instant::now();
+                    if util::memory_return::give_free_memory_back() {
+                        log::info!(
+                            "gave free memory back to the system in {:?}",
+                            started.elapsed()
+                        );
+                    }
+                    system.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&[pid]),
+                        false,
+                        refresh_kind,
+                    );
+                    memory_return.done(system.process(pid).map_or(resident, |now| now.memory()));
+                    continue;
+                }
                 let significant_change = last_logged_resident.is_none_or(|last| {
                     resident.abs_diff(last) >= (last / 10).max(MEMORY_USAGE_MINIMUM_LOGGED_DELTA)
                 });

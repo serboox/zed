@@ -593,14 +593,14 @@ pub async fn get_props(
 }
 
 /// Opens the router's `GET /models/sse` event stream. Each item is one parsed
-/// event; the stream ends when the connection closes. Only available on builds
-/// that expose `/models/sse` (router mode).
+/// event; the stream ends when the connection closes. `None` where the server has
+/// no such endpoint: only some builds expose `/models/sse` (router mode).
 pub async fn stream_model_events(
     client: &dyn HttpClient,
     api_url: &str,
     api_key: Option<&str>,
     extra_headers: &CustomHeaders,
-) -> Result<BoxStream<'static, Result<ModelEvent>>> {
+) -> Result<Option<BoxStream<'static, Result<ModelEvent>>>> {
     let uri = format!("{api_url}/models/sse");
     let request = HttpRequest::builder()
         .method(Method::GET)
@@ -613,6 +613,14 @@ pub async fn stream_model_events(
         .body(AsyncBody::default())?;
 
     let mut response = client.send(request).await?;
+    if matches!(
+        response.status(),
+        http::StatusCode::NOT_FOUND
+            | http::StatusCode::METHOD_NOT_ALLOWED
+            | http::StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Ok(None);
+    }
     if !response.status().is_success() {
         let mut body = String::new();
         response.body_mut().read_to_string(&mut body).await?;
@@ -624,7 +632,7 @@ pub async fn stream_model_events(
     }
 
     let reader = BufReader::new(response.into_body());
-    Ok(reader
+    let events = reader
         .lines()
         .filter_map(|line| async move {
             // Each event is a single `data:` line carrying the JSON envelope;
@@ -633,7 +641,8 @@ pub async fn stream_model_events(
             let payload = line.strip_prefix("data:")?.trim_start();
             Some(serde_json::from_str::<ModelEvent>(payload).map_err(|error| anyhow!(error)))
         })
-        .boxed())
+        .boxed();
+    Ok(Some(events))
 }
 
 #[cfg(test)]

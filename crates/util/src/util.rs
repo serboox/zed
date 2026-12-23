@@ -1,7 +1,6 @@
 #[cfg(test)]
 extern crate self as util;
 
-#[cfg(not(target_family = "wasm"))]
 pub mod archive;
 #[cfg(not(target_family = "wasm"))]
 pub mod command;
@@ -9,6 +8,8 @@ pub mod command;
 pub mod fs;
 #[cfg(target_os = "linux")]
 pub mod libc_type;
+#[cfg(not(target_family = "wasm"))]
+pub mod memory_return;
 #[cfg(not(target_family = "wasm"))]
 pub mod process;
 #[cfg(not(target_family = "wasm"))]
