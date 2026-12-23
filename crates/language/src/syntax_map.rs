@@ -5,7 +5,7 @@ use crate::{
     CaptureId, File, Grammar, InjectionConfig, Language, LanguageId, LanguageRegistry,
     QUERY_CURSORS, with_parser,
 };
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use futures::FutureExt;
 use gpui::SharedString;
 use language_core::highlight_map::HighlightCaptureRef;
@@ -655,6 +655,10 @@ impl SyntaxSnapshot {
         let mut changed_regions = ChangeRegionSet::default();
         let mut queue = BinaryHeap::new();
         let mut injection_groups = HashMap::default();
+        // One injection can be found more than once: in a string that is marked as SQL and
+        // reads like it as well, or again in what a macro is given, which is read as Rust
+        // of its own. Two layers of it would only say the same twice.
+        let mut found_injections = HashSet::default();
         queue.push(ParseStep {
             depth: 0,
             language: ParseStepLanguage::Loaded {
@@ -954,6 +958,7 @@ impl SyntaxSnapshot {
                             step.depth + 1,
                             &expanded_ranges,
                             &mut injection_groups,
+                            &mut found_injections,
                             &mut queue,
                         );
                     }
@@ -1670,6 +1675,7 @@ fn get_injections(
     depth: usize,
     changed_ranges: &[Range<usize>],
     injection_groups: &mut HashMap<InjectionGroupKey, (Arc<Language>, Vec<tree_sitter::Range>)>,
+    found_injections: &mut HashSet<(LanguageId, Range<usize>)>,
     queue: &mut BinaryHeap<ParseStep>,
 ) {
     let mut query_cursor = QueryCursorHandle::new();
@@ -1771,7 +1777,7 @@ fn get_injections(
                             .or_insert_with(|| (language.clone(), Vec::new()))
                             .1
                             .extend(content_ranges);
-                    } else {
+                    } else if found_injections.insert((language.id, content_range)) {
                         queue.push(ParseStep {
                             depth,
                             language: ParseStepLanguage::Loaded { language },

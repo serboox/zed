@@ -577,9 +577,9 @@ fn test_rust_sql_macro_injection_without_registered_sql(cx: &mut App) {
     }
 
     for source in [
-        r#"fn main() { not_sql!("SELECT * FROM carts"); }"#,
-        r##"fn main() { other_macro!(r#"SELECT * FROM carts"#); }"##,
-        r#"fn main() { plain_function("SELECT * FROM carts"); }"#,
+        r#"fn main() { not_sql!("the carts"); }"#,
+        r##"fn main() { other_macro!(r#"the carts"#); }"##,
+        r#"fn main() { plain_function("the carts"); }"#,
     ] {
         let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), source);
         let mut syntax_map = SyntaxMap::new(&buffer);
@@ -588,7 +588,7 @@ fn test_rust_sql_macro_injection_without_registered_sql(cx: &mut App) {
 
         assert!(
             !syntax_map.contains_unknown_injections(),
-            "expected non-sql! code not to trigger an unknown SQL injection in {source:?}"
+            "expected text that is no SQL not to trigger an unknown SQL injection in {source:?}"
         );
     }
 }
@@ -616,7 +616,7 @@ fn test_rust_sql_macro_injection_ranges(cx: &mut App) {
                     "#
                 );
                 sql!(SELECT unquoted FROM carts);
-                not_sql!(r#"SELECT not_sql FROM carts"#);
+                not_sql!(r#"not_sql from carts"#);
             }
         "####
             .unindent(),
@@ -1326,7 +1326,7 @@ fn test_comment_triggered_injection_toggle(cx: &mut App) {
     let mut buffer = Buffer::new(
         ReplicaId::LOCAL,
         BufferId::new(1).unwrap(),
-        "#sq\ncmd = \"SELECT col1, col2 FROM tbl\"".to_string(),
+        "#sq\ncmd = \"col1, col2\"".to_string(),
     );
 
     let mut syntax_map = SyntaxMap::new(&buffer);
@@ -1362,6 +1362,33 @@ fn test_comment_triggered_injection_toggle(cx: &mut App) {
         !syntax_map.contains_unknown_injections(),
         "Expected no unknown injections after removing 'l' from #sql comment"
     );
+}
+
+#[gpui::test]
+fn test_an_injection_that_two_patterns_find_is_one_layer(cx: &mut App) {
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+    let rust = rust_lang();
+    registry.add(rust.clone());
+    registry.add(Arc::new(sql_lang()));
+    let mut buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        "fn a() { sql!(\"SELECT one FROM t\"); b(\"SELECT two FROM t\"); }",
+    );
+    let mut syntax_map = SyntaxMap::new(&buffer);
+    syntax_map.set_language_registry(registry);
+    syntax_map.reparse(rust.clone(), &buffer);
+    for text in ["one", "two"] {
+        assert_language_range_count_at_text(&syntax_map, &buffer, "SQL", text, 1);
+    }
+
+    let one = buffer.as_rope().to_string().find("one").unwrap();
+    buffer.edit([(one..one + 3, "other")]);
+    syntax_map.interpolate(&buffer);
+    syntax_map.reparse(rust, &buffer);
+    for text in ["other", "two"] {
+        assert_language_range_count_at_text(&syntax_map, &buffer, "SQL", text, 1);
+    }
 }
 
 #[gpui::test]
@@ -1447,7 +1474,7 @@ fn test_injection_grouped_by_host(cx: &mut App) {
             indoc! {r#"
                 class Queries:
                     # not sql
-                    FIRST = "SELECT first FROM tbl"
+                    FIRST = "first, second"
             "#},
             &[],
         ),

@@ -519,3 +519,340 @@ mod tests {
         assert_eq!(language_of("deploy.sh", cx), Some("Shell Script".into()));
     }
 }
+
+#[cfg(test)]
+mod languages_in_strings {
+    use gpui::{AppContext as _, TestAppContext};
+    use language::{Buffer, LanguageRegistry};
+    use std::sync::Arc;
+
+    const LANGUAGES: [&str; 10] = [
+        "go",
+        "python",
+        "java",
+        "csharp",
+        "php",
+        "ruby",
+        "rust",
+        "javascript",
+        "typescript",
+        "tsx",
+    ];
+
+    /// The expression by which the strings of a language are told to be SQL.
+    fn told_to_be_sql_by(name: &str) -> String {
+        let queries = grammars::load_queries(name)
+            .injections
+            .unwrap_or_else(|| panic!("{name} has injections"));
+        let expressions: Vec<&str> = queries
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("(#match? @_begins "))
+            .filter(|expression| expression.contains("name:"))
+            .collect();
+        let first = expressions.first().unwrap_or_else(|| panic!("{name}"));
+        assert!(expressions.iter().all(|other| other == first), "{name}");
+        first.to_string()
+    }
+
+    #[test]
+    fn every_language_looks_for_the_same_sql() {
+        for name in LANGUAGES {
+            assert_eq!(told_to_be_sql_by(name), told_to_be_sql_by("go"), "{name}");
+        }
+    }
+
+    async fn read_as_sql(name: &str, source: &str, cx: &mut TestAppContext) -> Vec<String> {
+        read_as("sql", name, source, cx).await
+    }
+
+    /// The texts of `source` that are read as another language, each with what cuts it
+    /// apart left out.
+    async fn read_as(
+        other: &str,
+        name: &str,
+        source: &str,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
+        let grammar = |name: &str| {
+            // JavaScript is read by the grammar of its superset.
+            let name = if name == "javascript" { "tsx" } else { name };
+            grammars::native_grammars()
+                .into_iter()
+                .find(|(listed, _)| *listed == name)
+                .unwrap_or_else(|| panic!("the grammar of {name}"))
+                .1
+        };
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        let other = crate::language(other, grammar(other));
+        registry.add(other.clone());
+        let language = crate::language(name, grammar(name));
+        registry.add(language.clone());
+        let buffer = cx.new(|cx| {
+            let mut buffer = Buffer::local(source, cx);
+            buffer.set_language_registry(registry);
+            buffer.set_language(Some(language), cx);
+            buffer
+        });
+        cx.run_until_parked();
+        buffer.read_with(cx, |buffer, _| {
+            let snapshot = buffer.snapshot();
+            snapshot
+                .syntax_layers()
+                .filter(|layer| layer.language.name() == other.name())
+                .map(|layer| {
+                    let text: String = match layer.included_sub_ranges {
+                        Some(pieces) => pieces
+                            .iter()
+                            .flat_map(|piece| snapshot.text_for_range(piece.clone()))
+                            .collect(),
+                        None => source
+                            .get(layer.node().byte_range())
+                            .unwrap_or_default()
+                            .to_string(),
+                    };
+                    text.trim().to_string()
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn a_statement_in_a_string_is_sql_in_every_language(cx: &mut TestAppContext) {
+        for (name, source) in [
+            (
+                "go",
+                "package a\nvar q = `SELECT id FROM t`\nvar w = \"select *, 1\"\nvar n = \"Select a file from the list\"\n",
+            ),
+            (
+                "python",
+                "q = \"\"\"SELECT id FROM t\"\"\"\nw = 'select *, 1'\nn = 'Select a file from the list'\n",
+            ),
+            (
+                "java",
+                "class A { String q = \"SELECT id FROM t\"; String w = \"select *, 1\"; String n = \"Select a file from the list\"; }",
+            ),
+            (
+                "csharp",
+                "class A { string q = \"SELECT id FROM t\"; string w = \"select *, 1\"; string n = \"Select a file from the list\"; }",
+            ),
+            (
+                "php",
+                "<?php $q = 'SELECT id FROM t'; $w = \"select *, 1\"; $n = 'Select a file from the list';",
+            ),
+            (
+                "ruby",
+                "q = 'SELECT id FROM t'\nw = \"select *, 1\"\nn = 'Select a file from the list'\n",
+            ),
+            (
+                "rust",
+                "fn a() { let q = r#\"SELECT id FROM t\"#; let w = \"select *, 1\"; let n = \"Select a file from the list\"; }",
+            ),
+            (
+                "javascript",
+                "const q = `SELECT id FROM t`; const w = 'select *, 1'; const n = 'Select a file from the list';",
+            ),
+            (
+                "typescript",
+                "const q = `SELECT id FROM t`; const w = 'select *, 1'; const n = 'Select a file from the list';",
+            ),
+            (
+                "tsx",
+                "const q = `SELECT id FROM t`; const w = 'select *, 1'; const n = 'Select a file from the list';",
+            ),
+        ] {
+            assert_eq!(
+                read_as_sql(name, source, cx).await,
+                ["SELECT id FROM t", "select *, 1"],
+                "{name}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn a_statement_that_is_cut_apart_is_read_as_one(cx: &mut TestAppContext) {
+        for (name, source, expected) in [
+            (
+                "go",
+                r#"package a
+var q = "SELECT a\nFROM t""#,
+                "SELECT aFROM t",
+            ),
+            ("python", "q = f'SELECT {a} FROM t'\n", "SELECT  FROM t"),
+            (
+                "python",
+                "# sql\nq = f'SELECT {a} FROM t'\n",
+                "SELECT  FROM t",
+            ),
+            (
+                "java",
+                "class A { String q = \"\"\"\n  SELECT \"a\" FROM t\"\"\"; }",
+                "SELECT \"a\" FROM t",
+            ),
+            (
+                "csharp",
+                "class A { string q = $\"SELECT {a} FROM t\"; }",
+                "SELECT  FROM t",
+            ),
+            (
+                "php",
+                "<?php $q = \"SELECT $a, {$b->c}, \\n FROM t\";",
+                "SELECT , ,  FROM t",
+            ),
+            ("ruby", "q = \"SELECT #{a} FROM t\"\n", "SELECT  FROM t"),
+            (
+                "rust",
+                r#"fn a() { let q = "SELECT \"a\" FROM t"; }"#,
+                "SELECT a FROM t",
+            ),
+            (
+                "javascript",
+                "const q = `SELECT ${a}, ${b} FROM ${t} WHERE id = ${id}`;",
+                "SELECT ,  FROM  WHERE id =",
+            ),
+            (
+                "typescript",
+                "const q = `SELECT ${a} FROM t`;",
+                "SELECT  FROM t",
+            ),
+            ("tsx", "const q = `SELECT ${a} FROM t`;", "SELECT  FROM t"),
+        ] {
+            assert_eq!(read_as_sql(name, source, cx).await, [expected], "{source}");
+        }
+    }
+
+    #[gpui::test]
+    async fn what_follows_an_unknown_piece_is_left_as_it_was(cx: &mut TestAppContext) {
+        // The class constant is no piece the rule knows.
+        let source = "<?php $q = \"SELECT {$a::B} FROM {$c} WHERE\";";
+        assert_eq!(read_as_sql("php", source, cx).await, ["SELECT"]);
+    }
+
+    #[gpui::test]
+    async fn heredocs_are_read_like_other_strings(cx: &mut TestAppContext) {
+        for (name, source) in [
+            ("php", "<?php $q = <<<SQL\nSELECT id FROM t\nSQL;\n"),
+            ("php", "<?php $q = <<<'SQL'\nSELECT id FROM t\nSQL;\n"),
+            ("ruby", "q = <<~SQL\n  SELECT id FROM t\nSQL\n"),
+        ] {
+            assert_eq!(
+                read_as_sql(name, source, cx).await,
+                ["SELECT id FROM t"],
+                "{source}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn json_in_a_string_is_json_where_its_quotes_are_not_escaped(cx: &mut TestAppContext) {
+        const JSON: &str = r#"{"a": [1]}"#;
+        for (name, source) in [
+            (
+                "go",
+                format!("package a\nvar q = `{JSON}`\nvar n = \"{{a: 1}}\"\n"),
+            ),
+            ("python", format!("q = '{JSON}'\nn = '{{a: 1}}'\n")),
+            (
+                "java",
+                format!("class A {{ String q = \"\"\"\n{JSON}\"\"\"; }}"),
+            ),
+            (
+                "csharp",
+                format!("class A {{ string q = \"\"\"{JSON}\"\"\"; }}"),
+            ),
+            ("php", format!("<?php $q = '{JSON}'; $n = '{{a}}';")),
+            ("ruby", format!("q = '{JSON}'\nn = '{{a}}'\n")),
+            (
+                "rust",
+                format!("fn a() {{ let q = r#\"{JSON}\"#; let n = \"{{a}}\"; }}"),
+            ),
+            (
+                "javascript",
+                format!("const q = `{JSON}`; const n = '{{a}}';"),
+            ),
+            (
+                "typescript",
+                format!("const q = `{JSON}`; const n = '{{a}}';"),
+            ),
+            ("tsx", format!("const q = `{JSON}`; const n = '{{a}}';")),
+        ] {
+            assert_eq!(read_as("json", name, &source, cx).await, [JSON], "{name}");
+        }
+        let escaped = "package a\nvar q = \"{\\\"a\\\": 1}\"\n";
+        assert!(read_as("json", "go", escaped, cx).await.is_empty());
+    }
+
+    #[gpui::test]
+    async fn patterns_and_the_steps_of_workflows_are_read_in_their_languages(
+        cx: &mut TestAppContext,
+    ) {
+        let python = "import re\na = re.compile(r'^a+$')\nb = other.compile('b+')\n";
+        assert_eq!(read_as("regex", "python", python, cx).await, ["^a+$"]);
+        let java =
+            "class A { Object a = Pattern.compile(\"^a+$\"); Object b = B.compile(\"b+\"); }";
+        assert_eq!(read_as("regex", "java", java, cx).await, ["^a+$"]);
+
+        let workflow =
+            "steps:\n  - name: build it\n    run: make all\n  - run: |\n      echo one\n";
+        let steps = read_as("bash", "yaml", workflow, cx).await;
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert_eq!(steps[0], "make all");
+        assert!(steps[1].ends_with("echo one"), "{steps:?}");
+        let pipeline = "test:\n  script:\n    - make test\n  stage: check\n";
+        assert_eq!(read_as("bash", "yaml", pipeline, cx).await, ["make test"]);
+    }
+
+    #[gpui::test]
+    async fn sql_is_told_from_words_that_only_begin_like_it(cx: &mut TestAppContext) {
+        let is_sql = async |text: &str, cx: &mut TestAppContext| {
+            let source = format!("package a\nvar q = `{text}`\n");
+            !read_as_sql("go", &source, cx).await.is_empty()
+        };
+        for text in [
+            "-- name: ListOrders :many\nselect id from orders",
+            "\n  -- all of them\n  SELECT 1",
+            "/* all */ WITH a AS (SELECT 1) SELECT * FROM a",
+            "SELECT ",
+            "select o.id, o.total from orders o where o.id = 1",
+            "select id from orders where id = ?",
+            "select count(*) from t",
+            "select id from shop.orders o order by id",
+            "insert into orders (id) values (1)",
+            "INSERT INTO orders VALUES (1)",
+            "update orders set total = 1 where id = 2",
+            "UPDATE orders o SET total = 1",
+            "delete from orders where id = 1",
+            "create table if not exists orders (id int)",
+            "CREATE UNIQUE INDEX i ON orders (id)",
+            "DROP TABLE orders",
+            "alter table orders add column a int",
+            "with recent as (select 1) select * from recent",
+            "EXPLAIN ANALYZE SELECT 1",
+            "TRUNCATE TABLE orders",
+        ] {
+            assert!(is_sql(text, cx).await, "{text:?} is SQL");
+        }
+        for text in [
+            "",
+            "Select an item from the list",
+            "select one from the list below",
+            "select red, green or blue",
+            "Update the settings",
+            "update the set of rules",
+            "UPDATE AVAILABLE",
+            "Delete from favourites",
+            "delete from the list below",
+            "Create table",
+            "Create a new table (optional)",
+            "with a heavy heart",
+            "WITH LOVE",
+            "WITHOUT ROWID",
+            "SELECTED",
+            "Insert into the document",
+            "CREATE NEW FILE",
+            "EXPLAIN THIS",
+            "drop it here",
+        ] {
+            assert!(!is_sql(text, cx).await, "{text:?} is not SQL");
+        }
+    }
+}
