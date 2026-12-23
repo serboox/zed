@@ -4524,16 +4524,14 @@ mod tests {
             let template = the_kept_configuration(&over.toolbar, index, &cx);
             runs.push(a_run_of(&template, &over, &mut cx).await);
         }
-        let before =
-            crate::process_metrics::MACHINE_READS.load(std::sync::atomic::Ordering::SeqCst);
+        let before = crate::process_metrics::MACHINE_READS.get();
 
         let stopping =
             cx.update(|_window, cx| crate::run_instances::stop_all_for_good(runs.clone(), cx));
         assert!(stopping.await, "nothing the runs started is left");
 
         assert_eq!(
-            crate::process_metrics::MACHINE_READS.load(std::sync::atomic::Ordering::SeqCst)
-                - before,
+            crate::process_metrics::MACHINE_READS.get() - before,
             1,
             "three runs, one look at the machine"
         );

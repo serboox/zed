@@ -773,7 +773,7 @@ fn render_query_status_indicator(
     let running = status == QueryExecutionStatus::Running;
     let hover_background = cx.theme().status().error_background;
     div()
-        .id(id.clone())
+        .id(id)
         .debug_selector(move || format!("SQL_QUERY_STATUS-{row}"))
         .size_5()
         .flex()
@@ -8418,7 +8418,7 @@ impl DatabasePanel {
                             excerpt: usage.excerpt.clone().into(),
                         });
                     }
-                    console_matches.push((editor.clone(), text));
+                    console_matches.push((editor, text));
                 }
             }
         }

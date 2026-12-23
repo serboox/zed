@@ -535,11 +535,12 @@ fn seconds(count: f32) -> Option<Duration> {
     }
 }
 
-/// How many times the machine has been read, for a test that counts the looks
-/// a stop takes.
 #[cfg(test)]
-pub(crate) static MACHINE_READS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// How many times the machine has been read, for a test that counts the
+    /// looks a stop takes. Of this thread alone: other tests look as well.
+    pub(crate) static MACHINE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Every process the machine will talk about, read from `/proc`, without their
 /// threads.
@@ -551,7 +552,7 @@ pub(crate) static MACHINE_READS: std::sync::atomic::AtomicUsize =
 /// mistaken for a run that has ended.
 pub fn everything_running() -> Option<Vec<Sample>> {
     #[cfg(test)]
-    MACHINE_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    MACHINE_READS.set(MACHINE_READS.get() + 1);
     let Ok(entries) = fs::read_dir("/proc") else {
         return None;
     };
@@ -1609,14 +1610,11 @@ mod tests {
 
     #[test]
     fn processes_under_each_group_come_from_one_look_at_the_machine() {
-        let before = MACHINE_READS.load(std::sync::atomic::Ordering::SeqCst);
+        let before = MACHINE_READS.get();
         let this = std::process::id();
         let groups = vec![vec![this], vec![this, 1], vec![]];
         let caught = processes_under_each(&groups);
-        assert_eq!(
-            MACHINE_READS.load(std::sync::atomic::Ordering::SeqCst) - before,
-            1
-        );
+        assert_eq!(MACHINE_READS.get() - before, 1);
         assert_eq!(caught.len(), 3);
         assert!(caught[0].iter().any(|one| one.pid == this));
         assert!(caught[2].is_empty());

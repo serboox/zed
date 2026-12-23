@@ -1772,7 +1772,7 @@ impl SemanticsProvider for IndexFirst {
             let names = self.names_bound_in(&language, &snapshot);
             let word = AskedWord {
                 range: start..start + name.len(),
-                snapshot: snapshot.clone(),
+                snapshot,
                 name,
                 language,
                 names,

@@ -3688,10 +3688,7 @@ impl RequestView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .debug_selector({
-                                let key = key.clone();
-                                move || format!("auto-header-toggle-{key}")
-                            })
+                            .debug_selector(move || format!("auto-header-toggle-{key}"))
                             .when_some(switchable, |cell, name| {
                                 cell.cursor_pointer().on_click(cx.listener(
                                     move |this, _, _window, cx| {

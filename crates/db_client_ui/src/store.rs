@@ -2936,7 +2936,7 @@ impl DatabaseStore {
                 if !conn.expanded_databases.contains_key(&db.name)
                     && let Some(provider) = provider.clone()
                 {
-                    to_fetch.push((conn.config.id, epoch, db.name.clone(), provider));
+                    to_fetch.push((conn.config.id, epoch, db.name, provider));
                 }
             }
         }

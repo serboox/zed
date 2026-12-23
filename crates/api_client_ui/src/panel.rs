@@ -2397,7 +2397,6 @@ impl ApiClientPanel {
                         this.toggle_collection_expanded(collection_id, cx);
                     }))
                     .on_drag(DraggedApiItem::Collection(collection_id), {
-                        let collection_name = collection_name.clone();
                         move |_, _, _, cx| {
                             Self::drag_preview(
                                 collection_name.clone().into(),
@@ -2528,7 +2527,6 @@ impl ApiClientPanel {
                         this.toggle_folder_expanded(folder_id, cx);
                     }))
                     .on_drag(DraggedApiItem::Folder(folder_id), {
-                        let folder_name = folder_name.clone();
                         move |_, _, _, cx| {
                             Self::drag_preview(folder_name.clone().into(), IconName::Folder, cx)
                         }
@@ -2625,7 +2623,7 @@ impl ApiClientPanel {
                         )
                     })
                     .child(RequestView::render_method_badge(
-                        method_label.clone().into(),
+                        method_label.into(),
                         method_color,
                         cx,
                     ))
@@ -2662,7 +2660,6 @@ impl ApiClientPanel {
                         this.open_request(request_id, window, cx);
                     }))
                     .on_drag(DraggedApiItem::Request(request_id), {
-                        let request_name = request_name.clone();
                         move |_, _, _, cx| {
                             Self::drag_preview(
                                 request_name.clone().into(),
