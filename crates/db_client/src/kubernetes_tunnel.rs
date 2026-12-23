@@ -173,6 +173,12 @@ pub fn kubernetes_tunnel_caveat(driver: crate::DatabaseDriver) -> Option<&'stati
              the server, or the cluster has a single node. Single-node ad hoc queries through \
              this tunnel typically work regardless.",
         ),
+        crate::DatabaseDriver::Kafka => Some(
+            "A client of Apache Kafka connects to every broker at the address the broker itself \
+             advertises, and a tunnel only opens the way to the first one. This works with a \
+             cluster of one broker, and with a larger one only where the brokers advertise \
+             addresses that can be reached from here.",
+        ),
         _ => None,
     }
 }
@@ -537,7 +543,8 @@ mod tests {
     }
 
     #[test]
-    fn kubernetes_tunnel_caveat_warns_only_for_aerospike() {
+    fn kubernetes_tunnel_caveat_warns_where_the_client_finds_the_nodes_itself() {
+        assert!(kubernetes_tunnel_caveat(crate::DatabaseDriver::Kafka).is_some());
         assert!(kubernetes_tunnel_caveat(crate::DatabaseDriver::Aerospike).is_some());
         assert!(kubernetes_tunnel_caveat(crate::DatabaseDriver::MySQL).is_none());
         assert!(kubernetes_tunnel_caveat(crate::DatabaseDriver::MongoDB).is_none());

@@ -49,8 +49,10 @@ Connections, a console, a result grid you can edit, schema inspection, entity
 diagrams, schema comparison and data comparison — for MySQL, MariaDB,
 PostgreSQL, CockroachDB, SQL Server, SQLite, ClickHouse, MongoDB, Cassandra,
 Redis, Aerospike, Elasticsearch, OpenSearch, Neo4j, Trino, DynamoDB, InfluxDB,
-Snowflake and BigQuery, reachable directly or through an SSH or Kubernetes
-tunnel.
+Snowflake, BigQuery, TiDB, StarRocks, Apache Doris, SingleStore, TimescaleDB,
+YugabyteDB, Greenplum, QuestDB, Amazon Redshift, Valkey, Couchbase, SurrealDB,
+etcd, Databricks, Oracle, SAP HANA, DuckDB and, for reading, Apache Kafka. They
+are reached directly or through an SSH or Kubernetes tunnel.
 
 ```
   upstream                          this build
@@ -67,7 +69,12 @@ tunnel.
                                     Cassandra · Redis · Aerospike
                                     Elasticsearch · OpenSearch · Neo4j
                                     Trino · DynamoDB · InfluxDB
-                                    Snowflake · BigQuery
+                                    Snowflake · BigQuery · Databricks
+                                    TiDB · StarRocks · Doris · SingleStore
+                                    TimescaleDB · YugabyteDB · Greenplum
+                                    QuestDB · Redshift · Oracle · SAP HANA
+                                    DuckDB · Couchbase · SurrealDB
+                                    Valkey · etcd · Kafka
 ```
 
 ### 3. It carries an API client

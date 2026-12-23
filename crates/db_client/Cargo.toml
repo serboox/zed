@@ -19,16 +19,31 @@ aws-config.workspace = true
 aws-sdk-dynamodb.workspace = true
 aws_http_client.workspace = true
 base64.workspace = true
+bytes.workspace = true
+# `default` would add an HTTP client to the build script. JSON, Parquet and the time
+# zones (`icu`) are compiled in, since DuckDB downloads the extensions it lacks. The
+# second number of the version is DuckDB's own: 2.0.1.
+duckdb = { version = "~1.20001.0", default-features = false, features = ["bundled", "bundled-icu", "json", "parquet"] }
 flate2 = "1.1.8"
 futures.workspace = true
 getrandom = { version = "0.4", features = ["sys_rng"] }
+hdbconnect_async = "0.33"
+http_client_tls.workspace = true
+# The messages of the protocol alone. `client` leaves out what only a broker needs,
+# and the batches are unpacked with crates that are here already.
+kafka-protocol = { version = "0.19", default-features = false, features = ["client"] }
 log.workspace = true
+lz4_flex = "0.14"
+oracledb = "=26.0.0-beta.7"
 reqwest.workspace = true
 reqwest_client.workspace = true
+ring = "0.17"
 rsa = { workspace = true, features = ["pkcs1v15"] }
+rustls-native-certs = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true
+snap = "1"
 uuid.workspace = true
 redis = { version = "0.27", features = ["tokio-comp"] }
 aerospike = { version = "3.0.0-alpha.1", default-features = false, features = [
@@ -42,9 +57,12 @@ pkcs8 = { version = "0.11", default-features = false, features = ["3des", "encry
 scylla = "1.7"
 tempfile.workspace = true
 tiberius.workspace = true
-tokio = { version = "1", features = ["net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+zstd.workspace = true
 
 [dev-dependencies]
+kafka-protocol = { version = "0.19", default-features = false, features = ["broker"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "test-util"] }
 libc.workspace = true

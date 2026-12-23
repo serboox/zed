@@ -3,8 +3,12 @@ use std::collections::HashMap;
 use crate::connection::DatabaseDriver;
 use crate::dialect::QueryLanguage;
 use crate::mongo_provider::{BulkWriteOp, MongoStatement, parse_mongo_shell_statement};
-use crate::read_only::{Language, Reading, dollar_quote, opens_a_line_comment, quoted, readings};
-use crate::{elasticsearch, neo4j};
+use crate::read_only::{
+    Language, Reading, alternative_quoted, dollar_quote, opens_a_line_comment,
+    opens_an_alternative_quote, quoted, readings,
+};
+use crate::redis_provider::command_arguments;
+use crate::{elasticsearch, etcd, neo4j, surrealql};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -74,7 +78,9 @@ pub fn whole_table_changes(driver: DatabaseDriver, text: &str) -> Vec<WholeTable
             }
             None => return Vec::new(),
         },
-        QueryLanguage::KeyValue => return Vec::new(),
+        QueryLanguage::SurrealQl => return surrealql::whole_table_changes(text),
+        QueryLanguage::EtcdCommands => return etcd::whole_table_changes(text),
+        QueryLanguage::KeyValue | QueryLanguage::TopicSelect => return Vec::new(),
     };
     vec![WholeTableChange {
         operation,
@@ -122,10 +128,10 @@ fn change_in_mongo_shell(text: &str) -> Option<(Operation, &'static str, String)
 }
 
 fn change_in_redis(text: &str) -> Option<&'static str> {
-    let command = text.split_whitespace().next()?;
-    if command.eq_ignore_ascii_case("FLUSHALL") {
+    let command = command_arguments(text).ok()?.into_iter().next()?;
+    if command.eq_ignore_ascii_case(b"FLUSHALL") {
         Some("FLUSHALL of every database")
-    } else if command.eq_ignore_ascii_case("FLUSHDB") {
+    } else if command.eq_ignore_ascii_case(b"FLUSHDB") {
         Some("FLUSHDB of the whole database")
     } else {
         None
@@ -141,8 +147,19 @@ struct Dialect {
 impl Dialect {
     fn of(driver: DatabaseDriver) -> Option<Self> {
         let language = match driver {
-            DatabaseDriver::MySQL | DatabaseDriver::MariaDb => Language::MySql,
-            DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => Language::Postgres,
+            DatabaseDriver::MySQL
+            | DatabaseDriver::MariaDb
+            | DatabaseDriver::TiDb
+            | DatabaseDriver::StarRocks
+            | DatabaseDriver::Doris
+            | DatabaseDriver::SingleStore => Language::MySql,
+            DatabaseDriver::PostgreSQL
+            | DatabaseDriver::CockroachDb
+            | DatabaseDriver::TimescaleDb
+            | DatabaseDriver::YugabyteDb
+            | DatabaseDriver::Greenplum
+            | DatabaseDriver::QuestDb
+            | DatabaseDriver::Redshift => Language::Postgres,
             // SQLite reads quotes, brackets and comments the way SQL Server does.
             DatabaseDriver::SQLite | DatabaseDriver::SqlServer => Language::Sqlite,
             DatabaseDriver::ClickHouse => Language::ClickHouse,
@@ -152,7 +169,16 @@ impl Dialect {
             DatabaseDriver::InfluxDb => Language::InfluxDb,
             DatabaseDriver::Snowflake => Language::Snowflake,
             DatabaseDriver::BigQuery => Language::BigQuery,
+            DatabaseDriver::Databricks => Language::Databricks,
+            DatabaseDriver::Oracle => Language::Oracle,
+            DatabaseDriver::SapHana => Language::SapHana,
+            DatabaseDriver::DuckDb => Language::DuckDb,
+            DatabaseDriver::Couchbase => Language::SqlPlusPlus,
             DatabaseDriver::Redis
+            | DatabaseDriver::Valkey
+            | DatabaseDriver::Kafka
+            | DatabaseDriver::Etcd
+            | DatabaseDriver::SurrealDb
             | DatabaseDriver::MongoDB
             | DatabaseDriver::Aerospike
             | DatabaseDriver::Elasticsearch
@@ -171,7 +197,11 @@ impl Dialect {
     }
 
     fn nests_block_comments(self) -> bool {
-        self.is_sql_server || self.language == Language::Postgres
+        self.is_sql_server
+            || matches!(
+                self.language,
+                Language::Postgres | Language::DuckDb | Language::Databricks
+            )
     }
 
     fn is_in_a_word(self, character: char) -> bool {
@@ -180,7 +210,11 @@ impl Dialect {
             || (character == '$'
                 && matches!(
                     self.language,
-                    Language::MySql | Language::Postgres | Language::ClickHouse
+                    Language::MySql
+                        | Language::Postgres
+                        | Language::ClickHouse
+                        | Language::Oracle
+                        | Language::SapHana
                 ))
             || (self.is_sql_server && matches!(character, '#' | '@' | '$'))
     }
@@ -307,9 +341,12 @@ fn changes_in_tokens(
 /// The `;` after such a statement's `BEGIN` separate the lines of its body, which
 /// creating it does not run.
 fn opens_a_stored_body(statement: &[Token]) -> bool {
-    statement
-        .first()
-        .is_some_and(|first| first.is_any(&["CREATE", "ALTER"]))
+    let begins_with = |words: &[&str]| statement.first().is_some_and(|first| first.is_any(words));
+    // The declarations of a package of Oracle come before its first `BEGIN`.
+    if begins_with(&["CREATE"]) && statement.iter().take(5).any(|token| token.is("PACKAGE")) {
+        return true;
+    }
+    begins_with(&["CREATE", "ALTER"])
         && statement
             .iter()
             .any(|token| token.is_any(&["PROCEDURE", "FUNCTION", "TRIGGER", "EVENT", "TASK"]))
@@ -388,11 +425,17 @@ fn tokens_of(characters: &[char], dialect: Dialect, reading: Reading) -> (Vec<To
                 .unwrap_or_default()
                 .iter()
                 .collect();
-            if language == Language::Postgres
+            let opens_an_escaped_string = matches!(language, Language::Postgres | Language::DuckDb)
                 && at(index) == Some('\'')
-                && text.eq_ignore_ascii_case("E")
-            {
-                let Some((text, end)) = quoted(characters, index, '\'', true) else {
+                && text.eq_ignore_ascii_case("E");
+            let is_an_alternative = opens_an_alternative_quote(&text, at(index), language);
+            if opens_an_escaped_string || is_an_alternative {
+                let read = if is_an_alternative {
+                    alternative_quoted(characters, index)
+                } else {
+                    quoted(characters, index, '\'', true)
+                };
+                let Some((text, end)) = read else {
                     return (tokens, false);
                 };
                 index = end;
@@ -420,7 +463,10 @@ fn tokens_of(characters: &[char], dialect: Dialect, reading: Reading) -> (Vec<To
             '`' => Some((
                 TokenKind::Name,
                 '`',
-                matches!(language, Language::ClickHouse | Language::BigQuery),
+                matches!(
+                    language,
+                    Language::ClickHouse | Language::BigQuery | Language::SqlPlusPlus
+                ),
             )),
             '[' if language == Language::Sqlite => Some((TokenKind::Name, ']', false)),
             _ => None,
@@ -680,6 +726,15 @@ fn changes_in_statement(statement: &[Token], dialect: Dialect) -> Vec<(&[Token],
                     .take(verb)
                     .any(|token| token.is_any(&["ANALYZE", "ANALYSE"]))
             {
+                pending.push((shown, rest_from(verb)));
+            }
+        } else if dialect.language == Language::MySql && first.is_any(&["PROFILE", "BATCH"]) {
+            // SingleStore runs what it profiles, and TiDB runs in pieces what stands
+            // behind `BATCH ON id LIMIT 1000`.
+            let verb = at_top_level(tokens)
+                .find(|(_, token)| token.is_any(&["UPDATE", "DELETE", "WITH"]))
+                .map(|(index, _)| index);
+            if let Some(verb) = verb {
                 pending.push((shown, rest_from(verb)));
             }
         } else if first.is("BEGIN") {
@@ -1020,7 +1075,10 @@ fn change(
 
 fn update(tokens: &[Token], dialect: Dialect) -> Option<Found> {
     // `UPDATE STATISTICS` and `ANALYZE TABLE t UPDATE HISTOGRAM` set nothing.
-    if dialect.requires_a_condition() || !has_at_top_level(tokens, "SET") {
+    if dialect.requires_a_condition()
+        || !has_at_top_level(tokens, "SET")
+        || names_its_records(tokens, dialect)
+    {
         return None;
     }
     let (mut index, takes_a_number_of_rows) = skip_top(tokens, 1);
@@ -1041,8 +1099,15 @@ fn update(tokens: &[Token], dialect: Dialect) -> Option<Found> {
     )
 }
 
+/// SQL++ takes documents by their keys: `DELETE FROM t USE KEYS "a"`.
+fn names_its_records(tokens: &[Token], dialect: Dialect) -> bool {
+    dialect.language == Language::SqlPlusPlus
+        && has_at_top_level(tokens, "USE")
+        && has_at_top_level(tokens, "KEYS")
+}
+
 fn delete(tokens: &[Token], dialect: Dialect) -> Option<Found> {
-    if dialect.requires_a_condition() {
+    if dialect.requires_a_condition() || names_its_records(tokens, dialect) {
         return None;
     }
     let index = skip_words(tokens, 1, &["LOW_PRIORITY", "QUICK", "IGNORE"]);
@@ -1091,22 +1156,38 @@ fn truncate(tokens: &[Token], dialect: Dialect) -> Option<Found> {
 }
 
 fn drop_of(tokens: &[Token], dialect: Dialect) -> Option<Found> {
+    // Only QuestDB of its family has it.
+    if dialect.language == Language::Postgres && tokens.get(1).is_some_and(|token| token.is("ALL"))
+    {
+        return Some(Found {
+            operation: Operation::DropDatabase,
+            headline: "DROP ALL TABLES".to_string(),
+            target: None,
+        });
+    }
     let index = skip_words(
         tokens,
         1,
         &["FOREIGN", "EXTERNAL", "DYNAMIC", "HYBRID", "ICEBERG"],
     );
+    let verb = tokens.first()?;
     let kind = tokens.get(index)?;
-    let operation = if kind.is_any(&["TABLE", "TABLES", "COLUMNFAMILY", "MEASUREMENT"]) {
+    let operation = if kind.is_any(&[
+        "TABLE",
+        "TABLES",
+        "COLUMNFAMILY",
+        "MEASUREMENT",
+        "COLLECTION",
+    ]) {
         Operation::DropTable
-    } else if kind.is("DATABASE") {
+    } else if kind.is_any(&["DATABASE", "CATALOG", "BUCKET", "NAMESPACE"]) {
         Operation::DropDatabase
-    } else if kind.is_any(&["SCHEMA", "KEYSPACE"]) {
+    } else if kind.is_any(&["SCHEMA", "KEYSPACE", "SCOPE"]) {
         Operation::DropSchema
     } else {
         return None;
     };
-    let headline = format!("DROP {}", kind.text.to_uppercase());
+    let headline = format!("{} {}", verb.text, kind.text).to_uppercase();
     let index = skip_words(tokens, index + 1, &["IF", "EXISTS"]);
     change(operation, headline, names_at(tokens, index), dialect)
 }
@@ -1202,7 +1283,35 @@ mod tests {
         DatabaseDriver::Trino,
         DatabaseDriver::Snowflake,
         DatabaseDriver::BigQuery,
+        DatabaseDriver::TiDb,
+        DatabaseDriver::StarRocks,
+        DatabaseDriver::Doris,
+        DatabaseDriver::SingleStore,
+        DatabaseDriver::TimescaleDb,
+        DatabaseDriver::YugabyteDb,
+        DatabaseDriver::Greenplum,
+        DatabaseDriver::QuestDb,
+        DatabaseDriver::Redshift,
+        DatabaseDriver::Databricks,
+        DatabaseDriver::SapHana,
+        DatabaseDriver::Oracle,
+        DatabaseDriver::DuckDb,
+        DatabaseDriver::Couchbase,
     ];
+
+    #[test]
+    fn dropping_all_tables_of_questdb_at_once_is_asked_about() {
+        asks(
+            DatabaseDriver::QuestDb,
+            "DROP ALL TABLES;",
+            Operation::DropDatabase,
+            "",
+        );
+        runs_at_once(
+            DatabaseDriver::QuestDb,
+            "ALTER TABLE t DROP PARTITION LIST '2026-01-01'",
+        );
+    }
 
     #[test]
     fn a_write_without_a_condition_is_found_in_every_dialect() {
@@ -1327,6 +1436,27 @@ mod tests {
             "UPDATE t SET [where] = 1",
             Operation::Update,
             "t",
+        );
+    }
+
+    #[test]
+    fn a_write_run_by_another_word_is_found() {
+        asks(
+            DatabaseDriver::SingleStore,
+            "PROFILE DELETE FROM t",
+            Operation::Delete,
+            "t",
+        );
+        asks(
+            DatabaseDriver::TiDb,
+            "BATCH ON id LIMIT 1000 DELETE FROM t WHERE TRUE",
+            Operation::Delete,
+            "t",
+        );
+        runs_at_once(DatabaseDriver::SingleStore, "PROFILE SELECT * FROM t");
+        runs_at_once(
+            DatabaseDriver::TiDb,
+            "BATCH ON id LIMIT 1000 DELETE FROM t WHERE a = 1",
         );
     }
 
@@ -1957,6 +2087,74 @@ mod tests {
         asks(redis, "flushall async", Operation::Truncate, "");
         runs_at_once(redis, "DEL FLUSHALL");
         runs_at_once(redis, "GET key");
+    }
+
+    #[test]
+    fn a_change_inside_a_block_is_found_and_a_string_hides_none() {
+        let oracle = DatabaseDriver::Oracle;
+        asks(
+            oracle,
+            "BEGIN UPDATE t SET a = q'[it's; WHERE]'; END;",
+            Operation::Update,
+            "t",
+        );
+        runs_at_once(oracle, "DELETE FROM t WHERE a = q'{it's}'");
+        runs_at_once(
+            oracle,
+            "CREATE OR REPLACE PACKAGE BODY k IS a NUMBER; PROCEDURE p IS BEGIN DELETE FROM t; \
+             END; END;",
+        );
+        asks(
+            DatabaseDriver::SapHana,
+            "DO BEGIN x = 1; DELETE FROM t; END;",
+            Operation::Delete,
+            "t",
+        );
+    }
+
+    #[test]
+    fn a_change_of_every_key_of_etcd_is_found() {
+        let etcd = DatabaseDriver::Etcd;
+        asks(
+            etcd,
+            "del /registry/ --prefix",
+            Operation::Delete,
+            "/registry/",
+        );
+        asks(etcd, "del \"\" --prefix", Operation::Delete, "");
+        asks(etcd, "etcdctl del --from-key ''", Operation::Delete, "");
+        runs_at_once(etcd, "del /config --prefix");
+        runs_at_once(etcd, "del \"\"");
+        runs_at_once(etcd, "get \"\" --prefix");
+    }
+
+    #[test]
+    fn a_record_named_by_its_key_is_not_the_whole_table() {
+        let surreal = DatabaseDriver::SurrealDb;
+        asks(surreal, "DELETE person;", Operation::Delete, "person");
+        asks(
+            surreal,
+            "UPDATE person CONTENT { a: 1 }",
+            Operation::Update,
+            "person",
+        );
+        asks(
+            surreal,
+            "REMOVE TABLE IF EXISTS person",
+            Operation::DropTable,
+            "person",
+        );
+        runs_at_once(surreal, "DELETE person:tobie");
+        runs_at_once(surreal, "UPDATE ONLY person:tobie SET a = 1");
+        runs_at_once(surreal, "DELETE person WHERE a = 1");
+        let couchbase = DatabaseDriver::Couchbase;
+        runs_at_once(couchbase, "DELETE FROM orders USE KEYS \"a\"");
+        asks(
+            couchbase,
+            "DROP COLLECTION shop.live.orders",
+            Operation::DropTable,
+            "shop.live.orders",
+        );
     }
 
     #[test]

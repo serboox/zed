@@ -1,5 +1,6 @@
 use db_client::TableName;
 use db_client::connection::{ConnectionId, DatabaseDriver};
+use db_client::couchbase::{self, NewDocument};
 use editor::Editor;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Window, prelude::*,
@@ -123,6 +124,33 @@ pub fn build_insert_statements<'a>(
         .collect::<Vec<_>>()
         .join(", ");
     let table_sql = driver.quote_table(table);
+    if driver == DatabaseDriver::Couchbase {
+        let columns: Vec<String> = included
+            .iter()
+            .filter_map(|&index| target_columns.get(index).cloned())
+            .collect();
+        return rows
+            .chunks(batch_size)
+            .map(|chunk| {
+                let documents: Vec<NewDocument> = chunk
+                    .iter()
+                    .map(|row| {
+                        let cells: Vec<Option<String>> = included
+                            .iter()
+                            .map(|&index| {
+                                let source = mapping.get(index).copied().flatten()?;
+                                row.get(source)
+                                    .filter(|value| !(value.is_empty() && null_on_empty))
+                                    .cloned()
+                            })
+                            .collect();
+                        NewDocument::from_row(&columns, &cells)
+                    })
+                    .collect();
+                couchbase::insert_statement(&table_sql, &documents)
+            })
+            .collect();
+    }
 
     let mut statements = Vec::new();
     for chunk in rows.chunks(batch_size) {
@@ -144,8 +172,8 @@ pub fn build_insert_statements<'a>(
             value_groups.push(format!("({cells})"));
         }
         statements.push(format!(
-            "INSERT INTO {table_sql} ({columns_sql}) VALUES {}",
-            value_groups.join(", ")
+            "INSERT INTO {table_sql} ({columns_sql}) {}",
+            driver.inserted_rows(&value_groups)
         ));
     }
     statements
@@ -167,7 +195,7 @@ pub fn disable_indexes_statements(driver: DatabaseDriver, table: &str) -> Option
         // Postgres has no bulk "disable indexes" statement; disabling triggers
         // (which also suspends FK-enforcement triggers) is the closest
         // equivalent a bulk load actually benefits from.
-        DatabaseDriver::PostgreSQL => Some((
+        DatabaseDriver::PostgreSQL | DatabaseDriver::TimescaleDb => Some((
             "SET session_replication_role = replica".to_string(),
             "SET session_replication_role = DEFAULT".to_string(),
         )),
@@ -186,7 +214,24 @@ pub fn disable_indexes_statements(driver: DatabaseDriver, table: &str) -> Option
         | DatabaseDriver::DynamoDb
         | DatabaseDriver::InfluxDb
         | DatabaseDriver::Snowflake
-        | DatabaseDriver::BigQuery => None,
+        | DatabaseDriver::BigQuery
+        | DatabaseDriver::TiDb
+        | DatabaseDriver::StarRocks
+        | DatabaseDriver::Doris
+        | DatabaseDriver::SingleStore
+        | DatabaseDriver::YugabyteDb
+        | DatabaseDriver::Greenplum
+        | DatabaseDriver::QuestDb
+        | DatabaseDriver::Redshift
+        | DatabaseDriver::Valkey
+        | DatabaseDriver::Kafka
+        | DatabaseDriver::Couchbase
+        | DatabaseDriver::SurrealDb
+        | DatabaseDriver::Etcd
+        | DatabaseDriver::Databricks
+        | DatabaseDriver::SapHana
+        | DatabaseDriver::Oracle
+        | DatabaseDriver::DuckDb => None,
     }
 }
 
@@ -783,6 +828,29 @@ mod tests {
         assert_eq!(statements.len(), 1);
         assert!(statements[0].contains("INSERT INTO \"people\" (\"id\", \"name\")"));
         assert!(statements[0].contains("'O''Brien'"));
+    }
+
+    #[test]
+    fn a_file_is_loaded_into_couchbase_as_documents() {
+        let target = ["META().id", "name", "age"].map(str::to_string);
+        let rows = [
+            ["k1", "Ann", "33"].map(str::to_string).to_vec(),
+            ["k2", "", "4"].map(str::to_string).to_vec(),
+        ];
+        assert_eq!(
+            build_insert_statements(
+                "people",
+                DatabaseDriver::Couchbase,
+                &target,
+                &rows,
+                &[Some(0), Some(1), Some(2)],
+                true,
+                10,
+            ),
+            [
+                "INSERT INTO `people` (KEY, VALUE) VALUES ('k1', {'name': 'Ann', 'age': 33}), ('k2', {'age': 4})"
+            ]
+        );
     }
 
     #[test]

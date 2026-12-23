@@ -112,12 +112,26 @@ fn is_searchable_trino_column_type(data_type: &str) -> bool {
     matches!(base, "char" | "varchar")
 }
 
-/// Whether the column is text in Snowflake or BigQuery. Neither compares anything
-/// else with a pattern, or it does so by reading a number as text, row by row.
+/// Whether the column is text in Snowflake, BigQuery and the others that either do not
+/// compare anything else with a pattern, or do so by reading a number as text, row by
+/// row.
 fn is_searchable_warehouse_column_type(data_type: &str) -> bool {
     let lower = data_type.trim().to_ascii_lowercase();
     let base = lower.split('(').next().unwrap_or_default().trim();
-    matches!(base, "char" | "varchar" | "text" | "string")
+    matches!(
+        base,
+        "char"
+            | "varchar"
+            | "text"
+            | "string"
+            | "nchar"
+            | "nvarchar"
+            | "varchar2"
+            | "nvarchar2"
+            | "clob"
+            | "nclob"
+            | "symbol"
+    )
 }
 
 /// Whether `data_type` is worth `LIKE`-searching for `driver`, dispatching to
@@ -127,9 +141,14 @@ fn is_searchable_for_driver(driver: DatabaseDriver, data_type: &str) -> bool {
         DatabaseDriver::ClickHouse => is_searchable_clickhouse_column_type(data_type),
         DatabaseDriver::SqlServer => is_searchable_sql_server_column_type(data_type),
         DatabaseDriver::Trino => is_searchable_trino_column_type(data_type),
-        DatabaseDriver::Snowflake | DatabaseDriver::BigQuery => {
-            is_searchable_warehouse_column_type(data_type)
-        }
+        DatabaseDriver::Snowflake
+        | DatabaseDriver::BigQuery
+        | DatabaseDriver::QuestDb
+        | DatabaseDriver::Couchbase
+        | DatabaseDriver::Databricks
+        | DatabaseDriver::SapHana
+        | DatabaseDriver::Oracle
+        | DatabaseDriver::DuckDb => is_searchable_warehouse_column_type(data_type),
         DatabaseDriver::MySQL
         | DatabaseDriver::PostgreSQL
         | DatabaseDriver::SQLite
@@ -143,7 +162,19 @@ fn is_searchable_for_driver(driver: DatabaseDriver, data_type: &str) -> bool {
         | DatabaseDriver::OpenSearch
         | DatabaseDriver::Neo4j
         | DatabaseDriver::DynamoDb
-        | DatabaseDriver::InfluxDb => is_searchable_column_type(data_type),
+        | DatabaseDriver::InfluxDb
+        | DatabaseDriver::TiDb
+        | DatabaseDriver::StarRocks
+        | DatabaseDriver::Doris
+        | DatabaseDriver::SingleStore
+        | DatabaseDriver::TimescaleDb
+        | DatabaseDriver::YugabyteDb
+        | DatabaseDriver::Greenplum
+        | DatabaseDriver::Redshift
+        | DatabaseDriver::Valkey
+        | DatabaseDriver::Kafka
+        | DatabaseDriver::SurrealDb
+        | DatabaseDriver::Etcd => is_searchable_column_type(data_type),
     }
 }
 
@@ -209,14 +240,19 @@ pub fn build_search_query<'a>(
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
-    // SQL Server also has `[a-z]` in its patterns. It, Trino and Snowflake have no
+    // SQL Server also has `[a-z]` in its patterns. It and the others below have no
     // escape character until one is named.
     if driver == DatabaseDriver::SqlServer {
         escaped_term = escaped_term.replace('[', "\\[");
     }
     let escape_clause = if matches!(
         driver,
-        DatabaseDriver::SqlServer | DatabaseDriver::Trino | DatabaseDriver::Snowflake
+        DatabaseDriver::SqlServer
+            | DatabaseDriver::Trino
+            | DatabaseDriver::Snowflake
+            | DatabaseDriver::Oracle
+            | DatabaseDriver::SapHana
+            | DatabaseDriver::DuckDb
     ) {
         format!(" ESCAPE {}", driver.quote_string("\\"))
     } else {

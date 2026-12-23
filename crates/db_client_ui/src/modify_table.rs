@@ -106,7 +106,7 @@ fn diff_changes(drafts: &[DraftSnapshot]) -> Vec<ColumnChange> {
 /// COLUMN` and `ALTER COLUMN ... TYPE` wording -- verified against a live
 /// ClickHouse 24.10 instance -- but never takes a `NULL`/`NOT NULL` clause:
 /// nullability lives in the type itself (`Nullable(T)`), so `supports_null_clause`
-/// suppresses it for ClickHouse alone.
+/// suppresses it there, and for QuestDB, where every column takes nulls.
 pub fn generate_alter_statements<'a>(
     table: impl Into<TableName<'a>>,
     driver: DatabaseDriver,
@@ -119,8 +119,12 @@ pub fn generate_alter_statements<'a>(
     if driver == DatabaseDriver::SqlServer {
         return generate_sql_server_alter_statements(table, changes);
     }
+    if matches!(driver, DatabaseDriver::Oracle | DatabaseDriver::SapHana) {
+        return generate_parenthesised_alter_statements(table, driver, changes);
+    }
     let table_ident = driver.quote_table(table);
-    let supports_null_clause = driver != DatabaseDriver::ClickHouse;
+    let supports_null_clause =
+        !matches!(driver, DatabaseDriver::ClickHouse | DatabaseDriver::QuestDb);
     let null_clause = |nullable: bool| if nullable { "NULL" } else { "NOT NULL" };
     let mut statements = Vec::new();
     for change in changes {
@@ -138,6 +142,8 @@ pub fn generate_alter_statements<'a>(
                             DatabaseDriver::Trino
                                 | DatabaseDriver::Snowflake
                                 | DatabaseDriver::BigQuery
+                                | DatabaseDriver::Databricks
+                                | DatabaseDriver::DuckDb
                         ));
                 statements.push(if has_null_clause {
                     format!(
@@ -174,18 +180,24 @@ pub fn generate_alter_statements<'a>(
                 data_type,
                 nullable,
             } => match driver {
-                DatabaseDriver::MySQL | DatabaseDriver::MariaDb => statements.push(format!(
+                driver if driver.is_mysql_family() => statements.push(format!(
                     "ALTER TABLE {table_ident} MODIFY COLUMN {} {} {};",
                     driver.quote_identifier(name),
                     data_type,
                     null_clause(*nullable)
                 )),
-                DatabaseDriver::ClickHouse => statements.push(format!(
+                DatabaseDriver::ClickHouse | DatabaseDriver::QuestDb => statements.push(format!(
                     "ALTER TABLE {table_ident} ALTER COLUMN {} TYPE {};",
                     driver.quote_identifier(name),
                     data_type
                 )),
                 // A column of these can be let hold nulls, and not the reverse.
+                // Only the length of a `varchar` can change, and nothing about nulls.
+                DatabaseDriver::Redshift => statements.push(format!(
+                    "ALTER TABLE {table_ident} ALTER COLUMN {} TYPE {};",
+                    driver.quote_identifier(name),
+                    data_type
+                )),
                 DatabaseDriver::Trino | DatabaseDriver::BigQuery => {
                     statements.push(format!(
                         "ALTER TABLE {table_ident} ALTER COLUMN {} SET DATA TYPE {};",
@@ -224,6 +236,56 @@ pub fn generate_alter_statements<'a>(
         statements = fold_mysql_rename_modify(&table_ident, driver, changes);
     }
     statements
+}
+
+/// Oracle and SAP HANA put the definition of a column in parentheses. SAP HANA renames
+/// one with a statement of its own.
+fn generate_parenthesised_alter_statements(
+    table: TableName<'_>,
+    driver: DatabaseDriver,
+    changes: &[ColumnChange],
+) -> Vec<String> {
+    let table_ident = driver.quote_table(table);
+    let is_oracle = driver == DatabaseDriver::Oracle;
+    let null_clause = |nullable: bool| if nullable { "NULL" } else { "NOT NULL" };
+    changes
+        .iter()
+        .map(|change| match change {
+            ColumnChange::Add {
+                name,
+                data_type,
+                nullable,
+            } => format!(
+                "ALTER TABLE {table_ident} ADD ({} {data_type} {});",
+                driver.quote_identifier(name),
+                null_clause(*nullable)
+            ),
+            ColumnChange::Drop { name } => format!(
+                "ALTER TABLE {table_ident} DROP ({});",
+                driver.quote_identifier(name)
+            ),
+            ColumnChange::Rename { from, to } if is_oracle => format!(
+                "ALTER TABLE {table_ident} RENAME COLUMN {} TO {};",
+                driver.quote_identifier(from),
+                driver.quote_identifier(to)
+            ),
+            ColumnChange::Rename { from, to } => format!(
+                "RENAME COLUMN {table_ident}.{} TO {};",
+                driver.quote_identifier(from),
+                driver.quote_identifier(to)
+            ),
+            ColumnChange::Modify {
+                name,
+                data_type,
+                nullable,
+            } => format!(
+                "ALTER TABLE {table_ident} {} ({} {data_type} {});",
+                if is_oracle { "MODIFY" } else { "ALTER" },
+                driver.quote_identifier(name),
+                null_clause(*nullable)
+            ),
+        })
+        .collect()
 }
 
 /// Transact-SQL adds a column without the word `COLUMN`, changes its type and
@@ -321,12 +383,24 @@ fn fold_mysql_rename_modify(
     let mut handled_modify_for: Vec<String> = Vec::new();
     for change in changes {
         if let ColumnChange::Rename { from, to } = change {
+            // SingleStore's `CHANGE` takes the two names only. StarRocks and Doris have
+            // none, and change the type of a column by its new name.
+            if driver == DatabaseDriver::SingleStore {
+                statements.push(format!(
+                    "ALTER TABLE {table_ident} CHANGE {} {};",
+                    driver.quote_identifier(from),
+                    driver.quote_identifier(to)
+                ));
+                continue;
+            }
+            let has_a_change_of_both =
+                !matches!(driver, DatabaseDriver::StarRocks | DatabaseDriver::Doris);
             let paired = changes.iter().find_map(|other| match other {
                 ColumnChange::Modify {
                     name,
                     data_type,
                     nullable,
-                } if name == to => Some((data_type.clone(), *nullable)),
+                } if name == to && has_a_change_of_both => Some((data_type.clone(), *nullable)),
                 _ => None,
             });
             if let Some((data_type, nullable)) = paired {
@@ -464,6 +538,13 @@ pub fn generate_index_statements<'a>(
     if driver == DatabaseDriver::ClickHouse {
         return generate_clickhouse_index_statements(table, changes);
     }
+    if driver == DatabaseDriver::QuestDb {
+        return generate_questdb_index_statements(table, changes);
+    }
+    // It sorts the rows of a table instead.
+    if driver == DatabaseDriver::Redshift {
+        return Vec::new();
+    }
     let table_ident = driver.quote_table(table);
     changes
         .iter()
@@ -485,7 +566,7 @@ pub fn generate_index_statements<'a>(
                 )
             }
             IndexChange::Drop { name } => match driver {
-                DatabaseDriver::MySQL | DatabaseDriver::MariaDb => format!(
+                driver if driver.is_mysql_family() => format!(
                     "ALTER TABLE {table_ident} DROP INDEX {};",
                     driver.quote_identifier(name)
                 ),
@@ -495,6 +576,28 @@ pub fn generate_index_statements<'a>(
                 ),
                 _ => format!("DROP INDEX {};", driver.quote_identifier(name)),
             },
+        })
+        .collect()
+}
+
+/// An index of QuestDB belongs to its column, whose name stands for that of the index.
+fn generate_questdb_index_statements(table: TableName<'_>, changes: &[IndexChange]) -> Vec<String> {
+    let driver = DatabaseDriver::QuestDb;
+    let table_ident = driver.quote_table(table);
+    changes
+        .iter()
+        .flat_map(|change| match change {
+            IndexChange::Add { columns, .. } => columns
+                .iter()
+                .map(|column| (column, "ADD INDEX"))
+                .collect::<Vec<_>>(),
+            IndexChange::Drop { name } => vec![(name, "DROP INDEX")],
+        })
+        .map(|(column, action)| {
+            format!(
+                "ALTER TABLE {table_ident} ALTER COLUMN {} {action};",
+                driver.quote_identifier(column)
+            )
         })
         .collect()
 }
@@ -621,13 +724,24 @@ fn fk_diff_changes(drafts: &[FkDraftSnapshot]) -> Vec<ForeignKeyChange> {
 // ClickHouse has no foreign-key concept at all: `ADD CONSTRAINT ... FOREIGN
 // KEY` is a syntax error there (verified against a live ClickHouse 24.10
 // instance -- its `ADD CONSTRAINT` only accepts `CHECK`/`ASSUME`), so it also
-// emits no statements.
+// emits no statements. DuckDB has them like SQLite, and the rest of the list like
+// ClickHouse.
 pub fn generate_foreign_key_statements<'a>(
     table: impl Into<TableName<'a>>,
     driver: DatabaseDriver,
     changes: &[ForeignKeyChange],
 ) -> Vec<String> {
-    if matches!(driver, DatabaseDriver::SQLite | DatabaseDriver::ClickHouse) {
+    if matches!(
+        driver,
+        DatabaseDriver::SQLite
+            | DatabaseDriver::ClickHouse
+            | DatabaseDriver::DuckDb
+            | DatabaseDriver::StarRocks
+            | DatabaseDriver::Doris
+            | DatabaseDriver::SingleStore
+            | DatabaseDriver::QuestDb
+            | DatabaseDriver::Couchbase
+    ) {
         return Vec::new();
     }
     let table = table.into();
@@ -648,7 +762,7 @@ pub fn generate_foreign_key_statements<'a>(
                 driver.quote_identifier(to_column),
             ),
             ForeignKeyChange::Drop { name } => match driver {
-                DatabaseDriver::MySQL | DatabaseDriver::MariaDb => format!(
+                driver if driver.is_mysql_family() => format!(
                     "ALTER TABLE {table_ident} DROP FOREIGN KEY {};",
                     driver.quote_identifier(name)
                 ),
@@ -695,13 +809,23 @@ fn check_diff_changes(drafts: &[CheckDraftSnapshot]) -> Vec<CheckChange> {
 
 // SQLite cannot add or drop a CHECK constraint on an existing table without
 // recreating it, which is out of scope here, so it emits no statements for
-// SQLite.
+// SQLite. Neither can DuckDB, and the rest of the list has no such constraint.
 pub fn generate_check_statements<'a>(
     table: impl Into<TableName<'a>>,
     driver: DatabaseDriver,
     changes: &[CheckChange],
 ) -> Vec<String> {
-    if driver == DatabaseDriver::SQLite {
+    if matches!(
+        driver,
+        DatabaseDriver::SQLite
+            | DatabaseDriver::DuckDb
+            | DatabaseDriver::StarRocks
+            | DatabaseDriver::Doris
+            | DatabaseDriver::SingleStore
+            | DatabaseDriver::QuestDb
+            | DatabaseDriver::Redshift
+            | DatabaseDriver::Couchbase
+    ) {
         return Vec::new();
     }
     let table_ident = driver.quote_table(table);
@@ -1651,6 +1775,49 @@ mod tests {
     }
 
     #[test]
+    fn an_index_of_questdb_is_a_property_of_its_column() {
+        let changes = [
+            IndexChange::Add {
+                name: "by_symbol".to_string(),
+                columns: vec!["symbol".to_string()],
+                unique: false,
+            },
+            IndexChange::Drop {
+                name: "side".to_string(),
+            },
+        ];
+        assert_eq!(
+            generate_index_statements("trades", DatabaseDriver::QuestDb, &changes),
+            [
+                "ALTER TABLE \"trades\" ALTER COLUMN \"symbol\" ADD INDEX;",
+                "ALTER TABLE \"trades\" ALTER COLUMN \"side\" DROP INDEX;",
+            ]
+        );
+        assert!(generate_index_statements("trades", DatabaseDriver::Redshift, &changes).is_empty());
+    }
+
+    #[test]
+    fn a_column_of_redshift_changes_its_length_and_not_its_nulls() {
+        let changes = [ColumnChange::Modify {
+            name: "note".to_string(),
+            data_type: "varchar(400)".to_string(),
+            nullable: false,
+        }];
+        assert_eq!(
+            generate_alter_statements("orders", DatabaseDriver::Redshift, &changes),
+            ["ALTER TABLE \"orders\" ALTER COLUMN \"note\" TYPE varchar(400);"]
+        );
+        assert_eq!(
+            generate_alter_statements("orders", DatabaseDriver::QuestDb, &changes),
+            ["ALTER TABLE \"orders\" ALTER COLUMN \"note\" TYPE varchar(400);"]
+        );
+        assert_eq!(
+            generate_alter_statements("orders", DatabaseDriver::Greenplum, &changes).len(),
+            2
+        );
+    }
+
+    #[test]
     fn drop_index_uses_alter_table_drop_index_on_mysql() {
         let changes =
             index_diff_changes(&[index_draft(Some("idx_old"), "idx_old", "", false, true)]);
@@ -2167,5 +2334,80 @@ mod tests {
     fn check_constraint_statements_are_not_generated_for_sqlite() {
         let changes = check_diff_changes(&[check_draft(None, "chk_amount", "amount >= 0", false)]);
         assert!(generate_check_statements("orders", DatabaseDriver::SQLite, &changes).is_empty());
+    }
+
+    #[test]
+    fn a_column_renamed_and_changed_at_once_takes_what_each_server_has_for_it() {
+        let changes = [
+            ColumnChange::Rename {
+                from: "a".to_string(),
+                to: "b".to_string(),
+            },
+            ColumnChange::Modify {
+                name: "b".to_string(),
+                data_type: "bigint".to_string(),
+                nullable: true,
+            },
+        ];
+        assert_eq!(
+            generate_alter_statements("t", DatabaseDriver::TiDb, &changes),
+            ["ALTER TABLE `t` CHANGE COLUMN `a` `b` bigint NULL;"]
+        );
+        for driver in [DatabaseDriver::StarRocks, DatabaseDriver::Doris] {
+            assert_eq!(
+                generate_alter_statements("t", driver, &changes),
+                [
+                    "ALTER TABLE `t` RENAME COLUMN `a` TO `b`;",
+                    "ALTER TABLE `t` MODIFY COLUMN `b` bigint NULL;",
+                ]
+            );
+        }
+        assert_eq!(
+            generate_alter_statements("t", DatabaseDriver::SingleStore, &changes),
+            [
+                "ALTER TABLE `t` CHANGE `a` `b`;",
+                "ALTER TABLE `t` MODIFY COLUMN `b` bigint NULL;",
+            ]
+        );
+    }
+
+    #[test]
+    fn oracle_and_hana_have_a_column_in_parentheses() {
+        let changes = [
+            ColumnChange::Add {
+                name: "a".to_string(),
+                data_type: "integer".to_string(),
+                nullable: false,
+            },
+            ColumnChange::Rename {
+                from: "b".to_string(),
+                to: "c".to_string(),
+            },
+            ColumnChange::Modify {
+                name: "c".to_string(),
+                data_type: "integer".to_string(),
+                nullable: true,
+            },
+        ];
+        assert_eq!(
+            generate_alter_statements("T", DatabaseDriver::Oracle, &changes),
+            [
+                "ALTER TABLE \"T\" ADD (\"a\" integer NOT NULL);",
+                "ALTER TABLE \"T\" RENAME COLUMN \"b\" TO \"c\";",
+                "ALTER TABLE \"T\" MODIFY (\"c\" integer NULL);",
+            ]
+        );
+        assert_eq!(
+            generate_alter_statements("T", DatabaseDriver::SapHana, &changes),
+            [
+                "ALTER TABLE \"T\" ADD (\"a\" integer NOT NULL);",
+                "RENAME COLUMN \"T\".\"b\" TO \"c\";",
+                "ALTER TABLE \"T\" ALTER (\"c\" integer NULL);",
+            ]
+        );
+        assert!(matches!(
+            generate_alter_statements("t", DatabaseDriver::TiDb, &changes[..1]).as_slice(),
+            [statement] if statement.starts_with("ALTER TABLE `t` ADD COLUMN")
+        ));
     }
 }

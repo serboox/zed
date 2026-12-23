@@ -62,6 +62,24 @@ pub enum DatabaseDriver {
     InfluxDb,
     Snowflake,
     BigQuery,
+    TiDb,
+    StarRocks,
+    Doris,
+    SingleStore,
+    TimescaleDb,
+    YugabyteDb,
+    Greenplum,
+    QuestDb,
+    Redshift,
+    Valkey,
+    Kafka,
+    Couchbase,
+    SurrealDb,
+    Etcd,
+    Databricks,
+    SapHana,
+    Oracle,
+    DuckDb,
 }
 
 impl fmt::Display for DatabaseDriver {
@@ -86,6 +104,24 @@ impl fmt::Display for DatabaseDriver {
             DatabaseDriver::InfluxDb => write!(formatter, "InfluxDB"),
             DatabaseDriver::Snowflake => write!(formatter, "Snowflake"),
             DatabaseDriver::BigQuery => write!(formatter, "BigQuery"),
+            DatabaseDriver::TiDb => write!(formatter, "TiDB"),
+            DatabaseDriver::StarRocks => write!(formatter, "StarRocks"),
+            DatabaseDriver::Doris => write!(formatter, "Apache Doris"),
+            DatabaseDriver::SingleStore => write!(formatter, "SingleStore"),
+            DatabaseDriver::TimescaleDb => write!(formatter, "TimescaleDB"),
+            DatabaseDriver::YugabyteDb => write!(formatter, "YugabyteDB"),
+            DatabaseDriver::Greenplum => write!(formatter, "Greenplum"),
+            DatabaseDriver::QuestDb => write!(formatter, "QuestDB"),
+            DatabaseDriver::Redshift => write!(formatter, "Amazon Redshift"),
+            DatabaseDriver::Valkey => write!(formatter, "Valkey"),
+            DatabaseDriver::Kafka => write!(formatter, "Apache Kafka"),
+            DatabaseDriver::Couchbase => write!(formatter, "Couchbase"),
+            DatabaseDriver::SurrealDb => write!(formatter, "SurrealDB"),
+            DatabaseDriver::Etcd => write!(formatter, "etcd"),
+            DatabaseDriver::Databricks => write!(formatter, "Databricks"),
+            DatabaseDriver::SapHana => write!(formatter, "SAP HANA"),
+            DatabaseDriver::Oracle => write!(formatter, "Oracle"),
+            DatabaseDriver::DuckDb => write!(formatter, "DuckDB"),
         }
     }
 }
@@ -98,16 +134,20 @@ impl DatabaseDriver {
     /// has it on by itself only since 11.4, and its accounts do not insist. Neo4j,
     /// Trino and InfluxDB are installed without it, on the ports used here, and so is
     /// DynamoDB Local; Amazon's own DynamoDB is reached over TLS whatever is chosen.
-    /// Snowflake and BigQuery are services on the internet with certificates that
-    /// anyone can check.
+    /// Snowflake, BigQuery and Databricks are services on the internet with
+    /// certificates that anyone can check. Redshift is one too, with a certificate
+    /// that is signed by Amazon's own authority.
     pub fn default_ssl_mode(self) -> SslMode {
         match self {
             DatabaseDriver::MySQL
             | DatabaseDriver::SqlServer
             | DatabaseDriver::CockroachDb
             | DatabaseDriver::Elasticsearch
-            | DatabaseDriver::OpenSearch => SslMode::Require,
-            DatabaseDriver::Snowflake | DatabaseDriver::BigQuery => SslMode::VerifyFull,
+            | DatabaseDriver::OpenSearch
+            | DatabaseDriver::Redshift => SslMode::Require,
+            DatabaseDriver::Snowflake | DatabaseDriver::BigQuery | DatabaseDriver::Databricks => {
+                SslMode::VerifyFull
+            }
             DatabaseDriver::PostgreSQL
             | DatabaseDriver::SQLite
             | DatabaseDriver::ClickHouse
@@ -119,7 +159,23 @@ impl DatabaseDriver {
             | DatabaseDriver::Neo4j
             | DatabaseDriver::Trino
             | DatabaseDriver::DynamoDb
-            | DatabaseDriver::InfluxDb => SslMode::Disabled,
+            | DatabaseDriver::InfluxDb
+            | DatabaseDriver::TiDb
+            | DatabaseDriver::StarRocks
+            | DatabaseDriver::Doris
+            | DatabaseDriver::SingleStore
+            | DatabaseDriver::TimescaleDb
+            | DatabaseDriver::YugabyteDb
+            | DatabaseDriver::Greenplum
+            | DatabaseDriver::QuestDb
+            | DatabaseDriver::Valkey
+            | DatabaseDriver::Kafka
+            | DatabaseDriver::Couchbase
+            | DatabaseDriver::SurrealDb
+            | DatabaseDriver::Etcd
+            | DatabaseDriver::SapHana
+            | DatabaseDriver::Oracle
+            | DatabaseDriver::DuckDb => SslMode::Disabled,
         }
     }
 
@@ -141,7 +197,24 @@ impl DatabaseDriver {
             DatabaseDriver::Trino => 8080,
             DatabaseDriver::DynamoDb => 8000,
             DatabaseDriver::InfluxDb => 8086,
-            DatabaseDriver::Snowflake | DatabaseDriver::BigQuery => 443,
+            DatabaseDriver::Snowflake | DatabaseDriver::BigQuery | DatabaseDriver::Databricks => {
+                443
+            }
+            DatabaseDriver::TiDb => 4000,
+            DatabaseDriver::StarRocks | DatabaseDriver::Doris => 9030,
+            DatabaseDriver::SingleStore => 3306,
+            DatabaseDriver::TimescaleDb | DatabaseDriver::Greenplum => 5432,
+            DatabaseDriver::YugabyteDb => 5433,
+            DatabaseDriver::QuestDb => 8812,
+            DatabaseDriver::Redshift => 5439,
+            DatabaseDriver::Valkey => 6379,
+            DatabaseDriver::Kafka => 9092,
+            DatabaseDriver::Couchbase => 8093,
+            DatabaseDriver::SurrealDb => 8000,
+            DatabaseDriver::Etcd => 2379,
+            DatabaseDriver::SapHana => 30015,
+            DatabaseDriver::Oracle => 1521,
+            DatabaseDriver::DuckDb => 0,
         }
     }
 
@@ -150,7 +223,7 @@ impl DatabaseDriver {
     pub fn default_host(self) -> &'static str {
         match self {
             DatabaseDriver::BigQuery => "bigquery.googleapis.com",
-            DatabaseDriver::Snowflake => "",
+            DatabaseDriver::Snowflake | DatabaseDriver::Databricks | DatabaseDriver::DuckDb => "",
             DatabaseDriver::MySQL
             | DatabaseDriver::PostgreSQL
             | DatabaseDriver::SQLite
@@ -167,12 +240,33 @@ impl DatabaseDriver {
             | DatabaseDriver::Neo4j
             | DatabaseDriver::Trino
             | DatabaseDriver::DynamoDb
-            | DatabaseDriver::InfluxDb => "127.0.0.1",
+            | DatabaseDriver::InfluxDb
+            | DatabaseDriver::TiDb
+            | DatabaseDriver::StarRocks
+            | DatabaseDriver::Doris
+            | DatabaseDriver::SingleStore
+            | DatabaseDriver::TimescaleDb
+            | DatabaseDriver::YugabyteDb
+            | DatabaseDriver::Greenplum
+            | DatabaseDriver::QuestDb
+            | DatabaseDriver::Redshift
+            | DatabaseDriver::Valkey
+            | DatabaseDriver::Kafka
+            | DatabaseDriver::Couchbase
+            | DatabaseDriver::SurrealDb
+            | DatabaseDriver::Etcd
+            | DatabaseDriver::SapHana
+            | DatabaseDriver::Oracle => "127.0.0.1",
         }
     }
 
     pub fn is_file_based(self) -> bool {
-        matches!(self, DatabaseDriver::SQLite)
+        matches!(self, DatabaseDriver::SQLite | DatabaseDriver::DuckDb)
+    }
+
+    /// Whether a file-based database can do without the file and live in memory.
+    pub fn runs_in_memory(self) -> bool {
+        matches!(self, DatabaseDriver::DuckDb)
     }
 }
 
@@ -190,6 +284,29 @@ pub enum SslMode {
     VerifyCa,
     /// Like `VerifyCa`, but also verify the server host name matches the certificate.
     VerifyFull,
+}
+
+/// How a client of Apache Kafka proves who it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaslMechanism {
+    /// The brokers let anyone in, or know the client by its TLS certificate.
+    #[default]
+    None,
+    Plain,
+    ScramSha256,
+    ScramSha512,
+}
+
+impl SaslMechanism {
+    /// The name the brokers know it by.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            SaslMechanism::None => None,
+            SaslMechanism::Plain => Some("PLAIN"),
+            SaslMechanism::ScramSha256 => Some("SCRAM-SHA-256"),
+            SaslMechanism::ScramSha512 => Some("SCRAM-SHA-512"),
+        }
+    }
 }
 
 /// How the SSH tunnel authenticates to the bastion host.
@@ -232,11 +349,17 @@ pub struct ConnectionConfig {
     pub id: ConnectionId,
     pub label: String,
     pub driver: DatabaseDriver,
-    /// Host/IP for network drivers; file path for file-based drivers (SQLite).
+    /// Host/IP for network drivers; file path for file-based drivers (SQLite,
+    /// DuckDB), where an empty one is a DuckDB database in memory. Kafka and etcd
+    /// take several separated by commas, each with a port of its own or `port`.
     pub host: String,
     pub port: u16,
+    /// Databricks has no users here: this is the warehouse, by id or HTTP path.
     pub username: String,
     pub password: String,
+    /// Where the server has levels above a table, some of them: `catalog.schema` for
+    /// Databricks, `bucket.scope` for Couchbase, `namespace/database` for SurrealDB.
+    /// Oracle's is the service name, or `:SID`.
     pub database: Option<String>,
     #[serde(default = "default_true")]
     pub auto_connect: bool,
@@ -358,15 +481,24 @@ pub struct ConnectionConfig {
     /// than this many gibibytes. Zero means no limit.
     #[serde(default = "default_billing_cap_gibibytes")]
     pub billing_cap_gibibytes: u64,
+    /// How `username` and `password` are sent to the brokers of Apache Kafka.
+    #[serde(default)]
+    pub sasl_mechanism: SaslMechanism,
 }
 
 impl ConnectionConfig {
     /// The entry of the tree that a name without a database belongs to. On SQL
     /// Server the tree lists the schemas of `database`, which is itself none of
-    /// them.
+    /// them, and so it does for PostgreSQL, DuckDB, Oracle and SAP HANA. The last two give
+    /// every user a schema of the same name, in upper case unless it was quoted.
     pub fn starting_database(&self) -> Option<String> {
         match (self.driver, self.driver.default_schema()) {
-            (DatabaseDriver::SqlServer, Some(schema)) => Some(schema.to_string()),
+            (_, Some(schema)) => Some(schema.to_string()),
+            (DatabaseDriver::Oracle | DatabaseDriver::SapHana, _) => {
+                // An administrator of Oracle signs in as `sys as sysdba`.
+                let user = self.username.split_whitespace().next()?;
+                Some(user.to_uppercase())
+            }
             _ => self.database.clone(),
         }
     }
@@ -466,6 +598,7 @@ impl Default for ConnectionConfig {
             credentials_path: None,
             billing_project: None,
             billing_cap_gibibytes: default_billing_cap_gibibytes(),
+            sasl_mechanism: SaslMechanism::None,
         }
     }
 }
@@ -498,6 +631,24 @@ mod tests {
             "InfluxDb",
             "Snowflake",
             "BigQuery",
+            "TiDb",
+            "StarRocks",
+            "Doris",
+            "SingleStore",
+            "TimescaleDb",
+            "YugabyteDb",
+            "Greenplum",
+            "QuestDb",
+            "Redshift",
+            "Valkey",
+            "Kafka",
+            "Couchbase",
+            "SurrealDb",
+            "Etcd",
+            "Databricks",
+            "SapHana",
+            "Oracle",
+            "DuckDb",
         ];
         assert_eq!(names.len(), DatabaseDriver::ALL.len());
         for (driver, name) in DatabaseDriver::ALL.into_iter().zip(names) {
@@ -520,6 +671,57 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_name_belongs_to_the_schema_of_the_user_on_oracle_and_hana() {
+        for driver in [DatabaseDriver::Oracle, DatabaseDriver::SapHana] {
+            let mut config = ConnectionConfig {
+                driver,
+                username: "reader".to_string(),
+                database: Some("ORCLPDB1".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(config.starting_database().as_deref(), Some("READER"));
+            config.username.clear();
+            assert_eq!(config.starting_database(), None);
+        }
+        let mut config = ConnectionConfig {
+            driver: DatabaseDriver::DuckDb,
+            ..Default::default()
+        };
+        assert_eq!(config.starting_database().as_deref(), Some("main"));
+        for driver in [
+            DatabaseDriver::PostgreSQL,
+            DatabaseDriver::CockroachDb,
+            DatabaseDriver::TimescaleDb,
+            DatabaseDriver::YugabyteDb,
+            DatabaseDriver::Greenplum,
+            DatabaseDriver::QuestDb,
+            DatabaseDriver::Redshift,
+        ] {
+            config.driver = driver;
+            assert_eq!(
+                config.starting_database().as_deref(),
+                Some("public"),
+                "{driver}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_driver_starts_on_a_port_or_is_a_file() {
+        for driver in DatabaseDriver::ALL {
+            assert_eq!(
+                driver.default_port() == 0,
+                driver.is_file_based(),
+                "{driver}"
+            );
+            assert!(
+                driver.is_file_based() || !driver.runs_in_memory(),
+                "{driver}"
+            );
+        }
+    }
+
+    #[test]
     fn a_connection_saved_before_the_cloud_fields_still_loads() {
         let mut saved =
             serde_json::to_value(ConnectionConfig::default()).expect("a connection is saved");
@@ -530,6 +732,7 @@ mod tests {
             "credentials_path",
             "billing_project",
             "billing_cap_gibibytes",
+            "sasl_mechanism",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
@@ -537,6 +740,7 @@ mod tests {
         assert_eq!(loaded.warehouse, None);
         assert_eq!(loaded.credentials_path, None);
         assert_eq!(loaded.billing_cap_gibibytes, 10);
+        assert_eq!(loaded.sasl_mechanism, SaslMechanism::None);
     }
 
     #[test]
@@ -553,6 +757,24 @@ mod tests {
             (DatabaseDriver::InfluxDb, 8086, "InfluxDB"),
             (DatabaseDriver::Snowflake, 443, "Snowflake"),
             (DatabaseDriver::BigQuery, 443, "BigQuery"),
+            (DatabaseDriver::TiDb, 4000, "TiDB"),
+            (DatabaseDriver::StarRocks, 9030, "StarRocks"),
+            (DatabaseDriver::Doris, 9030, "Apache Doris"),
+            (DatabaseDriver::SingleStore, 3306, "SingleStore"),
+            (DatabaseDriver::TimescaleDb, 5432, "TimescaleDB"),
+            (DatabaseDriver::YugabyteDb, 5433, "YugabyteDB"),
+            (DatabaseDriver::Greenplum, 5432, "Greenplum"),
+            (DatabaseDriver::QuestDb, 8812, "QuestDB"),
+            (DatabaseDriver::Redshift, 5439, "Amazon Redshift"),
+            (DatabaseDriver::Valkey, 6379, "Valkey"),
+            (DatabaseDriver::Kafka, 9092, "Apache Kafka"),
+            (DatabaseDriver::Couchbase, 8093, "Couchbase"),
+            (DatabaseDriver::SurrealDb, 8000, "SurrealDB"),
+            (DatabaseDriver::Etcd, 2379, "etcd"),
+            (DatabaseDriver::Databricks, 443, "Databricks"),
+            (DatabaseDriver::SapHana, 30015, "SAP HANA"),
+            (DatabaseDriver::Oracle, 1521, "Oracle"),
+            (DatabaseDriver::DuckDb, 0, "DuckDB"),
         ] {
             assert_eq!(driver.default_port(), port);
             assert_eq!(driver.to_string(), name);

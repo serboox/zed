@@ -26,7 +26,7 @@ use crate::read_only::{self, Language, NotARead};
 use crate::rsa_token::TokenSigner;
 use crate::schema::{
     ColumnInfo, DatabaseInfo, FkInfo, ProcedureInfo, ProcedureKind, QueryResult, TableInfo,
-    TableKind,
+    TableKind, UNENFORCED_KEY,
 };
 use crate::{DEFAULT_APPLICATION_NAME, MAX_RESULT_ROWS};
 
@@ -1336,10 +1336,13 @@ impl DbProvider for BigQueryProvider {
                 if is_named(clustered_by, &field.name) {
                     notes.push("clustering");
                 }
+                if is_named(keys, &field.name) {
+                    notes.push(UNENFORCED_KEY);
+                }
                 ColumnInfo {
                     data_type: field.type_name(),
                     is_nullable: !matches!(field.mode.as_deref(), Some("REQUIRED" | "REPEATED")),
-                    column_key: is_named(keys, &field.name).then(|| "PRI".to_string()),
+                    column_key: None,
                     default_value: field.default_value_expression,
                     extra: notes.join(", "),
                     name: field.name,
@@ -2046,9 +2049,9 @@ mod tests {
             .describe_table("sales", "orders")
             .await
             .expect("the columns");
-        assert_eq!(columns[0].column_key.as_deref(), Some("PRI"));
+        assert_eq!(columns[0].column_key, None);
         assert!(!columns[0].is_nullable && columns[1].is_nullable);
-        assert_eq!(columns[0].extra, "clustering");
+        assert_eq!(columns[0].extra, "clustering, primary key, not enforced");
         assert_eq!(columns[1].extra, "partitioning");
         assert_eq!(columns[1].default_value.as_deref(), Some("CURRENT_DATE()"));
         let keys = provider

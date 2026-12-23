@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use db_client::TableName;
 use db_client::connection::DatabaseDriver;
+use db_client::couchbase::{self, NewDocument};
 use db_client::provider::{DbProvider, RowSink};
 use db_client::schema::ColumnInfo;
 use futures::future::BoxFuture;
@@ -54,7 +55,11 @@ fn categorize(source_type: &str) -> TypeCategory {
 
 fn type_for_category(target: DatabaseDriver, category: TypeCategory) -> &'static str {
     match target {
-        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => match category {
+        DatabaseDriver::PostgreSQL
+        | DatabaseDriver::CockroachDb
+        | DatabaseDriver::TimescaleDb
+        | DatabaseDriver::YugabyteDb
+        | DatabaseDriver::Greenplum => match category {
             TypeCategory::Integer => "integer",
             TypeCategory::BigInteger => "bigint",
             TypeCategory::Float => "double precision",
@@ -64,7 +69,10 @@ fn type_for_category(target: DatabaseDriver, category: TypeCategory) -> &'static
             TypeCategory::DateTime => "timestamp",
             TypeCategory::Text | TypeCategory::Unknown => "text",
         },
-        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => match category {
+        DatabaseDriver::MySQL
+        | DatabaseDriver::MariaDb
+        | DatabaseDriver::TiDb
+        | DatabaseDriver::SingleStore => match category {
             TypeCategory::Integer => "int",
             TypeCategory::BigInteger => "bigint",
             TypeCategory::Float => "double",
@@ -123,6 +131,78 @@ fn type_for_category(target: DatabaseDriver, category: TypeCategory) -> &'static
             TypeCategory::DateTime => "DATETIME",
             TypeCategory::Text | TypeCategory::Unknown => "STRING",
         },
+        DatabaseDriver::StarRocks | DatabaseDriver::Doris => match category {
+            TypeCategory::Integer => "int",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "double",
+            TypeCategory::Decimal => "decimal(18,4)",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "datetime",
+            TypeCategory::Text | TypeCategory::Unknown => "string",
+        },
+        // `text` is a `varchar(256)` there.
+        DatabaseDriver::Redshift => match category {
+            TypeCategory::Integer => "integer",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "double precision",
+            TypeCategory::Decimal => "numeric(18,4)",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp",
+            TypeCategory::Text | TypeCategory::Unknown => "varchar(65535)",
+        },
+        DatabaseDriver::QuestDb => match category {
+            TypeCategory::Integer => "int",
+            TypeCategory::BigInteger => "long",
+            TypeCategory::Float => "double",
+            TypeCategory::Decimal => "double",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp",
+            TypeCategory::Text | TypeCategory::Unknown => "varchar",
+        },
+        DatabaseDriver::Databricks => match category {
+            TypeCategory::Integer => "int",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "double",
+            TypeCategory::Decimal => "decimal(18,4)",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp",
+            TypeCategory::Text | TypeCategory::Unknown => "string",
+        },
+        DatabaseDriver::SapHana => match category {
+            TypeCategory::Integer => "integer",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "double",
+            TypeCategory::Decimal => "decimal(18,4)",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp",
+            TypeCategory::Text | TypeCategory::Unknown => "nclob",
+        },
+        // `boolean` is there from version 23 on.
+        DatabaseDriver::Oracle => match category {
+            TypeCategory::Integer => "number(10)",
+            TypeCategory::BigInteger => "number(19)",
+            TypeCategory::Float => "binary_double",
+            TypeCategory::Decimal => "number(18,4)",
+            TypeCategory::Boolean => "number(1)",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp",
+            TypeCategory::Text | TypeCategory::Unknown => "clob",
+        },
+        DatabaseDriver::DuckDb => match category {
+            TypeCategory::Integer => "integer",
+            TypeCategory::BigInteger => "bigint",
+            TypeCategory::Float => "double",
+            TypeCategory::Decimal => "decimal(18,4)",
+            TypeCategory::Boolean => "boolean",
+            TypeCategory::Date => "date",
+            TypeCategory::DateTime => "timestamp",
+            TypeCategory::Text | TypeCategory::Unknown => "varchar",
+        },
         DatabaseDriver::ClickHouse
         | DatabaseDriver::Redis
         | DatabaseDriver::MongoDB
@@ -132,7 +212,12 @@ fn type_for_category(target: DatabaseDriver, category: TypeCategory) -> &'static
         | DatabaseDriver::OpenSearch
         | DatabaseDriver::Neo4j
         | DatabaseDriver::DynamoDb
-        | DatabaseDriver::InfluxDb => "text",
+        | DatabaseDriver::InfluxDb
+        | DatabaseDriver::Valkey
+        | DatabaseDriver::Kafka
+        | DatabaseDriver::Couchbase
+        | DatabaseDriver::SurrealDb
+        | DatabaseDriver::Etcd => "text",
     }
 }
 
@@ -169,6 +254,12 @@ pub fn generate_create_table_sql<'a>(
     table: impl Into<TableName<'a>>,
     columns: &[ColumnInfo],
 ) -> (String, Vec<String>) {
+    let table = table.into();
+    if target == DatabaseDriver::Couchbase {
+        // A collection has no columns to declare.
+        let sql = format!("CREATE COLLECTION {}", target.quote_table(table));
+        return (sql, Vec::new());
+    }
     let mut warnings = Vec::new();
     let column_defs = columns
         .iter()
@@ -188,7 +279,14 @@ pub fn generate_create_table_sql<'a>(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!("CREATE TABLE {} ({column_defs})", target.quote_table(table));
+    let mut sql = format!("CREATE TABLE {} ({column_defs})", target.quote_table(table));
+    if target == DatabaseDriver::Doris {
+        // Without the property the first columns become the key, and text cannot be in one.
+        sql.push_str(
+            " DISTRIBUTED BY RANDOM BUCKETS AUTO \
+             PROPERTIES (\"enable_duplicate_without_keys_by_default\" = \"true\")",
+        );
+    }
     (sql, warnings)
 }
 
@@ -216,6 +314,14 @@ pub fn build_copy_insert_statement<'a>(
     if rows.is_empty() || columns.is_empty() {
         return None;
     }
+    if target == DatabaseDriver::Couchbase {
+        let documents: Vec<NewDocument> = rows
+            .iter()
+            .map(|row| NewDocument::from_row(columns, row))
+            .collect();
+        let table = target.quote_table(table);
+        return Some(couchbase::insert_statement(&table, &documents));
+    }
     let columns_sql = columns
         .iter()
         .map(|name| target.quote_identifier(name))
@@ -234,12 +340,37 @@ pub fn build_copy_insert_statement<'a>(
                 .join(", ");
             format!("({cells})")
         })
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
     Some(format!(
-        "INSERT INTO {} ({columns_sql}) VALUES {value_groups}",
-        target.quote_table(table)
+        "INSERT INTO {} ({columns_sql}) {}",
+        target.quote_table(table),
+        target.inserted_rows(&value_groups)
     ))
+}
+
+/// Which cell of a streamed document belongs to which column of the target. The
+/// columns of a collection are worked out from a sample of it, so documents come with
+/// others, in another order.
+struct DocumentLayout {
+    wanted: Vec<String>,
+    found: Vec<String>,
+}
+
+impl DocumentLayout {
+    fn in_wanted_order(&self, row: &[Option<String>]) -> Result<Vec<Option<String>>> {
+        let mut cells = vec![None; self.wanted.len()];
+        for (name, cell) in self.found.iter().zip(row) {
+            let place = self.wanted.iter().position(|wanted| wanted == name);
+            match place.and_then(|place| cells.get_mut(place)) {
+                Some(place) => *place = cell.clone(),
+                None if cell.is_none() => {}
+                None => anyhow::bail!(
+                    "a document has a field that the sample of the collection did not show (`{name}`), so it has no column to be copied to"
+                ),
+            }
+        }
+        Ok(cells)
+    }
 }
 
 /// Collects streamed source rows into fixed-size batches and hands them to the
@@ -248,6 +379,7 @@ pub fn build_copy_insert_statement<'a>(
 /// is waited for in `ready_for_more` and never in `write_row`: blocking the
 /// thread there would also stop the inserts that empty the channel.
 struct TableCopySink {
+    documents: Option<DocumentLayout>,
     buffer: Vec<Vec<Option<String>>>,
     full_batches: VecDeque<Vec<Vec<Option<String>>>>,
     sender: smol::channel::Sender<Vec<Vec<Option<String>>>>,
@@ -275,7 +407,10 @@ impl TableCopySink {
 }
 
 impl RowSink for TableCopySink {
-    fn write_columns(&mut self, _columns: &[String]) -> Result<()> {
+    fn write_columns(&mut self, columns: &[String]) -> Result<()> {
+        if let Some(documents) = &mut self.documents {
+            documents.found = columns.to_vec();
+        }
         Ok(())
     }
 
@@ -283,7 +418,10 @@ impl RowSink for TableCopySink {
         if self.cancelled.load(Ordering::Relaxed) {
             anyhow::bail!("table copy cancelled");
         }
-        self.buffer.push(row.to_vec());
+        self.buffer.push(match &self.documents {
+            Some(documents) => documents.in_wanted_order(row)?,
+            None => row.to_vec(),
+        });
         if self.buffer.len() >= COPY_BATCH_SIZE {
             self.full_batches
                 .push_back(std::mem::take(&mut self.buffer));
@@ -344,19 +482,36 @@ pub fn spawn_table_copy(
                 .map_err(|error| error.to_string())?;
         }
 
-        let column_names: Vec<String> = source_columns.iter().map(|c| c.name.clone()).collect();
+        // Cells would lose what tells the values of a document apart.
+        let copies_documents = source_driver == DatabaseDriver::Couchbase
+            && target_driver == DatabaseDriver::Couchbase;
+        let column_names: Vec<String> = if copies_documents {
+            [couchbase::KEY_COLUMN, couchbase::DOCUMENT_COLUMN]
+                .map(str::to_string)
+                .to_vec()
+        } else {
+            source_columns.iter().map(|c| c.name.clone()).collect()
+        };
         let (sender, receiver) = smol::channel::bounded(4);
         let mut sink = TableCopySink {
+            documents: (source_driver == DatabaseDriver::Couchbase).then(|| DocumentLayout {
+                wanted: column_names.clone(),
+                found: Vec::new(),
+            }),
             buffer: Vec::new(),
             full_batches: VecDeque::new(),
             sender,
             cancelled: cancelled.clone(),
         };
 
-        let select_sql = format!(
-            "SELECT * FROM {}",
-            source_driver.quote_table(TableName::new(&source_database, &source_table))
-        );
+        let source = TableName::new(&source_database, &source_table);
+        let select_sql = if copies_documents {
+            couchbase::select_documents_statement(&source_driver.quote_table(source))
+        } else if source_driver == DatabaseDriver::Couchbase {
+            couchbase::select_all_statement(&source_driver.quote_table(source))
+        } else {
+            format!("SELECT * FROM {}", source_driver.quote_table(source))
+        };
         let producer = async move {
             source_provider
                 .execute_query_streaming(&source_database, &select_sql, &mut sink)
@@ -519,6 +674,22 @@ mod tests {
     }
 
     #[test]
+    fn a_table_created_in_doris_says_how_it_is_distributed() {
+        let columns = [column("name", "varchar(20)", true)];
+        let sql =
+            |target| generate_create_table_sql(DatabaseDriver::MySQL, target, "people", &columns).0;
+        assert_eq!(
+            sql(DatabaseDriver::Doris),
+            "CREATE TABLE `people` (`name` string) DISTRIBUTED BY RANDOM BUCKETS AUTO \
+             PROPERTIES (\"enable_duplicate_without_keys_by_default\" = \"true\")"
+        );
+        assert_eq!(
+            sql(DatabaseDriver::StarRocks),
+            "CREATE TABLE `people` (`name` string)"
+        );
+    }
+
+    #[test]
     fn create_table_sql_warns_on_fallback_types() {
         let columns = vec![column("payload", "jsonb", true)];
         let (_, warnings) = generate_create_table_sql(
@@ -545,6 +716,46 @@ mod tests {
 
         let fewer = vec![column("id", "int", false)];
         assert!(!columns_look_compatible(&source, &fewer));
+    }
+
+    #[test]
+    fn a_table_becomes_a_collection_of_documents() {
+        let target = DatabaseDriver::Couchbase;
+        let columns = [column("id", "int", false), column("name", "text", true)];
+        assert_eq!(
+            generate_create_table_sql(DatabaseDriver::MySQL, target, "people", &columns).0,
+            "CREATE COLLECTION `people`"
+        );
+        assert_eq!(
+            build_copy_insert_statement(
+                target,
+                "people",
+                &["id".to_string(), "name".to_string()],
+                &[vec![Some("1".to_string()), None]],
+            )
+            .as_deref(),
+            Some("INSERT INTO `people` (KEY, VALUE) VALUES (UUID(), {'id': 1})")
+        );
+    }
+
+    #[test]
+    fn documents_are_copied_by_the_names_of_their_fields() {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let layout = DocumentLayout {
+            wanted: names(&["META().id", "a", "b"]),
+            found: names(&["META().id", "b", "_other_fields"]),
+        };
+        let cell = |text: &str| Some(text.to_string());
+        assert_eq!(
+            layout
+                .in_wanted_order(&[cell("k"), cell("1"), None])
+                .expect("every field has its column"),
+            [cell("k"), None, cell("1")]
+        );
+        let error = layout
+            .in_wanted_order(&[cell("k"), None, cell("{\"c\":1}")])
+            .expect_err("a field would be lost");
+        assert!(error.to_string().contains("did not show"), "{error}");
     }
 
     #[test]

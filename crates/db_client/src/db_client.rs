@@ -3,35 +3,49 @@ pub mod bigquery;
 pub mod cassandra_provider;
 pub mod clickhouse;
 pub mod connection;
+pub mod couchbase;
+pub mod databricks;
 pub mod dialect;
 mod document_rows;
+pub mod duckdb_provider;
 pub mod dynamodb;
 pub mod elasticsearch;
 mod epoch_time;
+pub mod etcd;
 mod http_api;
 pub mod influxdb;
 pub mod interrupt;
+pub mod kafka;
 pub mod kubernetes_tunnel;
 pub mod mongo_provider;
 pub mod mssql;
 pub mod mysql;
+mod mysql_family;
 pub mod neo4j;
+pub mod oracle_provider;
 pub mod postgres;
+mod postgres_family;
 pub mod provider;
 pub mod read_only;
 pub mod redis_provider;
 mod rsa_token;
 pub mod runtime;
+pub mod sap_hana;
 pub mod schema;
 pub mod snowflake;
+pub mod sql_script;
 pub mod sqlite;
 pub mod ssh_tunnel;
+pub mod surrealdb;
+pub mod surrealql;
+mod tls;
 pub mod trino;
 pub mod whole_table;
 
 pub use connection::{
     ConnectionConfig, ConnectionId, DatabaseDriver, Folder, FolderId, KubernetesRelayCommandKind,
-    KubernetesTargetKind, KubernetesTunnelModeKind, MAX_FOLDER_DEPTH, SshAuthMethod, SslMode,
+    KubernetesTargetKind, KubernetesTunnelModeKind, MAX_FOLDER_DEPTH, SaslMechanism, SshAuthMethod,
+    SslMode,
 };
 pub use dialect::{QueryLanguage, RowSelection, TableName};
 pub use kubernetes_tunnel::{

@@ -22,7 +22,7 @@ use crate::read_only::{self, Language};
 use crate::rsa_token::TokenSigner;
 use crate::schema::{
     ColumnInfo, DatabaseInfo, ProcedureInfo, ProcedureKind, QueryResult, SequenceInfo, TableInfo,
-    TableKind,
+    TableKind, UNENFORCED_KEY, add_note,
 };
 use crate::{DEFAULT_APPLICATION_NAME, MAX_RESULT_ROWS};
 
@@ -1044,13 +1044,19 @@ impl DbProvider for SnowflakeProvider {
             .await
             .with_context(|| format!("Failed to describe {table}"))?
             .iter()
-            .map(|column| ColumnInfo {
-                name: column.text("name").unwrap_or_default().to_string(),
-                data_type: column.text("type").unwrap_or_default().to_string(),
-                is_nullable: column.text("null?") != Some("N"),
-                column_key: (column.text("primary key") == Some("Y")).then(|| "PRI".to_string()),
-                default_value: column.filled("default"),
-                extra: column.filled("expression").unwrap_or_default(),
+            .map(|column| {
+                let mut extra = column.filled("expression").unwrap_or_default();
+                if column.text("primary key") == Some("Y") {
+                    add_note(&mut extra, UNENFORCED_KEY);
+                }
+                ColumnInfo {
+                    name: column.text("name").unwrap_or_default().to_string(),
+                    data_type: column.text("type").unwrap_or_default().to_string(),
+                    is_nullable: column.text("null?") != Some("N"),
+                    column_key: None,
+                    default_value: column.filled("default"),
+                    extra,
+                }
             })
             .collect())
     }
@@ -1082,6 +1088,10 @@ impl DbProvider for SnowflakeProvider {
                 continue;
             }
             let (data_type, is_nullable) = type_name(column.text("data_type").unwrap_or_default());
+            let mut extra = column.filled("autoincrement").unwrap_or_default();
+            if keys.contains(&(table, name)) {
+                add_note(&mut extra, UNENFORCED_KEY);
+            }
             described
                 .entry(table.to_string())
                 .or_default()
@@ -1089,9 +1099,9 @@ impl DbProvider for SnowflakeProvider {
                     name: name.to_string(),
                     data_type,
                     is_nullable,
-                    column_key: keys.contains(&(table, name)).then(|| "PRI".to_string()),
+                    column_key: None,
                     default_value: column.filled("default"),
-                    extra: column.filled("autoincrement").unwrap_or_default(),
+                    extra,
                 });
         }
         if columns.len() >= SHOW_LIMIT {
@@ -1748,7 +1758,8 @@ mod tests {
         assert_eq!(described.len(), 1);
         let id = &described["ORDERS"][0];
         assert_eq!(id.data_type, "NUMBER(38,0)");
-        assert_eq!(id.column_key.as_deref(), Some("PRI"));
+        assert_eq!(id.column_key, None);
+        assert_eq!(id.extra, UNENFORCED_KEY);
         assert!(!id.is_nullable && id.default_value.is_none());
         let ddl = provider
             .get_table_ddl("SHOP.\"raw data\"", "it's")

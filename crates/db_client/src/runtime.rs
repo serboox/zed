@@ -230,6 +230,10 @@ impl DbProvider for RuntimeProvider {
         self.inner.holds_transactions()
     }
 
+    fn take_notes(&self, sql: &str) -> Vec<String> {
+        self.inner.take_notes(sql)
+    }
+
     fn can_interrupt(&self) -> bool {
         self.inner.can_interrupt()
     }
@@ -574,6 +578,10 @@ impl DbProvider for ReadOnlyProvider {
 
     fn transaction_open_since(&self) -> Option<std::time::Instant> {
         self.inner.transaction_open_since()
+    }
+
+    fn take_notes(&self, sql: &str) -> Vec<String> {
+        self.inner.take_notes(sql)
     }
 
     fn can_interrupt(&self) -> bool {

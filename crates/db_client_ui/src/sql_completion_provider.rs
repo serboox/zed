@@ -1,9 +1,10 @@
 use crate::console_statements::statement_separators;
+use crate::dialect_words::{data_types_for, functions_for, keywords_for};
 use crate::sql_ast::dialect_for_driver;
 use crate::sql_binder::{self, ScopeBinding};
 use crate::store::DatabaseStore;
 use db_client::schema::TableKind;
-use db_client::{ConnectionId, DatabaseDriver, QueryLanguage};
+use db_client::{ConnectionId, DatabaseDriver, QueryLanguage, couchbase, etcd};
 use editor::{CompletionContext, CompletionProvider, Editor};
 use gpui::{App, Context, Entity, Hsla, Task, WeakEntity, Window};
 use language::{Anchor, Buffer, CodeLabel, ToOffset};
@@ -16,657 +17,6 @@ use std::ops::Range;
 use std::rc::Rc;
 use theme::ActiveTheme as _;
 use ui::IconName;
-
-pub(crate) const CORE_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WHERE",
-    "JOIN",
-    "LEFT",
-    "RIGHT",
-    "INNER",
-    "OUTER",
-    "FULL",
-    "CROSS",
-    "ON",
-    "USING",
-    "AND",
-    "OR",
-    "NOT",
-    "IN",
-    "IS",
-    "NULL",
-    "AS",
-    "DISTINCT",
-    "ORDER",
-    "GROUP",
-    "BY",
-    "HAVING",
-    "LIMIT",
-    "OFFSET",
-    "INSERT",
-    "INTO",
-    "VALUES",
-    "UPDATE",
-    "SET",
-    "DELETE",
-    "CREATE",
-    "TABLE",
-    "VIEW",
-    "INDEX",
-    "DROP",
-    "ALTER",
-    "ADD",
-    "COLUMN",
-    "PRIMARY",
-    "KEY",
-    "UNIQUE",
-    "REFERENCES",
-    "FOREIGN",
-    "CONSTRAINT",
-    "DEFAULT",
-    "SHOW",
-    "DESCRIBE",
-    "EXPLAIN",
-    "USE",
-    "LIKE",
-    "BETWEEN",
-    "EXISTS",
-    "UNION",
-    "ALL",
-    "CASE",
-    "WHEN",
-    "THEN",
-    "ELSE",
-    "END",
-    "CAST",
-    "ASC",
-    "DESC",
-    "WITH",
-    "TRUNCATE",
-];
-
-const CORE_FUNCTIONS: &[&str] = &[
-    "COUNT",
-    "SUM",
-    "AVG",
-    "MIN",
-    "MAX",
-    "COALESCE",
-    "NULLIF",
-    "ABS",
-    "ROUND",
-    "FLOOR",
-    "CEIL",
-    "LENGTH",
-    "LOWER",
-    "UPPER",
-    "TRIM",
-    "REPLACE",
-    "SUBSTRING",
-    "CONCAT",
-    "NOW",
-];
-
-const MYSQL_KEYWORDS: &[&str] = &[
-    "AUTO_INCREMENT",
-    "ENGINE",
-    "UNSIGNED",
-    "ZEROFILL",
-    "DUPLICATE",
-    "IGNORE",
-    "REGEXP",
-    "STRAIGHT_JOIN",
-];
-const MYSQL_FUNCTIONS: &[&str] = &[
-    "IFNULL",
-    "IF",
-    "GROUP_CONCAT",
-    "DATE_FORMAT",
-    "UNIX_TIMESTAMP",
-    "JSON_EXTRACT",
-    "CURDATE",
-];
-
-const POSTGRES_KEYWORDS: &[&str] = &[
-    "RETURNING",
-    "ILIKE",
-    "SIMILAR",
-    "LATERAL",
-    "ARRAY",
-    "SERIAL",
-    "BIGSERIAL",
-    "JSONB",
-    "USING",
-    "CONFLICT",
-    "DO",
-    "RECURSIVE",
-];
-const POSTGRES_FUNCTIONS: &[&str] = &[
-    "COALESCE",
-    "GREATEST",
-    "LEAST",
-    "JSONB_BUILD_OBJECT",
-    "JSON_AGG",
-    "ARRAY_AGG",
-    "TO_CHAR",
-    "GENERATE_SERIES",
-    "STRING_AGG",
-];
-
-const SQLITE_KEYWORDS: &[&str] = &[
-    "AUTOINCREMENT",
-    "WITHOUT",
-    "ROWID",
-    "PRAGMA",
-    "VACUUM",
-    "GLOB",
-    "ATTACH",
-    "DETACH",
-];
-const SQLITE_FUNCTIONS: &[&str] = &["IFNULL", "TYPEOF", "DATETIME", "STRFTIME", "JSON_EXTRACT"];
-
-const CLICKHOUSE_KEYWORDS: &[&str] = &[
-    "ENGINE",
-    "PARTITION",
-    "PREWHERE",
-    "FINAL",
-    "SAMPLE",
-    "MATERIALIZED",
-    "TTL",
-    "ARRAY",
-    "FORMAT",
-    "SETTINGS",
-    "TOTALS",
-];
-const CLICKHOUSE_FUNCTIONS: &[&str] = &[
-    "toDateTime",
-    "toDate",
-    "uniq",
-    "arrayJoin",
-    "groupArray",
-    "quantile",
-    "countIf",
-    "arrayMap",
-    "arrayFilter",
-    "groupUniqArray",
-    "sumIf",
-    "avgIf",
-    "uniqExact",
-    "uniqCombined",
-    "toStartOfDay",
-    "toStartOfMonth",
-    "multiIf",
-];
-
-// CQL overlaps heavily with CORE_KEYWORDS (SELECT/FROM/WHERE/INSERT/UPDATE/...)
-// but has its own clauses with no SQL equivalent.
-const CASSANDRA_KEYWORDS: &[&str] = &[
-    "ALLOW",
-    "FILTERING",
-    "KEYSPACE",
-    "CONTAINS",
-    "MATERIALIZED",
-    "COUNTER",
-    "STATIC",
-    "FROZEN",
-    "IF",
-];
-const CASSANDRA_FUNCTIONS: &[&str] = &["TOKEN", "TTL", "WRITETIME", "UUID", "NOW", "TOJSON"];
-
-const MARIADB_KEYWORDS: &[&str] = &[
-    "AUTO_INCREMENT",
-    "ENGINE",
-    "UNSIGNED",
-    "ZEROFILL",
-    "DUPLICATE",
-    "IGNORE",
-    "REGEXP",
-    "STRAIGHT_JOIN",
-    "RETURNING",
-    "RECURSIVE",
-    "SEQUENCE",
-    "PERSISTENT",
-    "VERSIONING",
-];
-const MARIADB_FUNCTIONS: &[&str] = &[
-    "IFNULL",
-    "IF",
-    "GROUP_CONCAT",
-    "DATE_FORMAT",
-    "UNIX_TIMESTAMP",
-    "JSON_EXTRACT",
-    "JSON_VALUE",
-    "JSON_QUERY",
-    "CURDATE",
-    "NEXTVAL",
-    "LASTVAL",
-];
-
-const COCKROACH_KEYWORDS: &[&str] = &[
-    "RETURNING",
-    "ILIKE",
-    "SIMILAR",
-    "LATERAL",
-    "ARRAY",
-    "SERIAL",
-    "JSONB",
-    "USING",
-    "CONFLICT",
-    "DO",
-    "RECURSIVE",
-    "UPSERT",
-    "STRING",
-    "STORING",
-    "CANCEL",
-    "JOBS",
-    "SYSTEM",
-    "LOCALITY",
-];
-const COCKROACH_FUNCTIONS: &[&str] = &[
-    "GREATEST",
-    "LEAST",
-    "JSONB_BUILD_OBJECT",
-    "JSON_AGG",
-    "ARRAY_AGG",
-    "TO_CHAR",
-    "GENERATE_SERIES",
-    "STRING_AGG",
-    "GEN_RANDOM_UUID",
-    "UNIQUE_ROWID",
-    "CLUSTER_LOGICAL_TIMESTAMP",
-];
-
-const SQL_SERVER_KEYWORDS: &[&str] = &[
-    "TOP",
-    "OUTPUT",
-    "INSERTED",
-    "DELETED",
-    "IDENTITY",
-    "NVARCHAR",
-    "MERGE",
-    "APPLY",
-    "PIVOT",
-    "UNPIVOT",
-    "OVER",
-    "PARTITION",
-    "OFFSET",
-    "ROWS",
-    "FETCH",
-    "NEXT",
-    "ONLY",
-    "EXEC",
-    "DECLARE",
-    "NOLOCK",
-];
-const SQL_SERVER_FUNCTIONS: &[&str] = &[
-    "ISNULL",
-    "IIF",
-    "LEN",
-    "GETDATE",
-    "SYSUTCDATETIME",
-    "DATEADD",
-    "DATEDIFF",
-    "DATEPART",
-    "EOMONTH",
-    "CONVERT",
-    "TRY_CONVERT",
-    "TRY_CAST",
-    "CHARINDEX",
-    "PATINDEX",
-    "STUFF",
-    "STRING_AGG",
-    "FORMAT",
-    "NEWID",
-    "SCOPE_IDENTITY",
-    "OBJECT_ID",
-    "ROW_NUMBER",
-    "JSON_VALUE",
-];
-
-const TRINO_KEYWORDS: &[&str] = &[
-    "UNNEST",
-    "ORDINALITY",
-    "OFFSET",
-    "FETCH",
-    "RECURSIVE",
-    "TABLESAMPLE",
-    "ROLLUP",
-    "CUBE",
-    "MATCH_RECOGNIZE",
-    "ARRAY",
-    "MAP",
-    "ROW",
-    "CATALOGS",
-    "SCHEMAS",
-    "SESSION",
-];
-const TRINO_FUNCTIONS: &[&str] = &[
-    "TRY",
-    "TRY_CAST",
-    "IF",
-    "DATE_TRUNC",
-    "DATE_ADD",
-    "DATE_DIFF",
-    "DATE_FORMAT",
-    "FROM_UNIXTIME",
-    "APPROX_DISTINCT",
-    "APPROX_PERCENTILE",
-    "ARBITRARY",
-    "MAX_BY",
-    "MIN_BY",
-    "ARRAY_AGG",
-    "MAP_AGG",
-    "CARDINALITY",
-    "ELEMENT_AT",
-    "JSON_EXTRACT",
-    "JSON_EXTRACT_SCALAR",
-    "REGEXP_LIKE",
-    "SPLIT_PART",
-    "ROW_NUMBER",
-];
-
-const SNOWFLAKE_KEYWORDS: &[&str] = &[
-    "QUALIFY",
-    "ILIKE",
-    "LATERAL",
-    "FLATTEN",
-    "PIVOT",
-    "UNPIVOT",
-    "SAMPLE",
-    "TOP",
-    "OFFSET",
-    "FETCH",
-    "ASOF",
-    "MATCH_CONDITION",
-    "MATCH_RECOGNIZE",
-    "CLONE",
-    "TRANSIENT",
-    "VARIANT",
-    "WAREHOUSE",
-    "WAREHOUSES",
-    "SCHEMAS",
-    "OBJECTS",
-];
-const SNOWFLAKE_FUNCTIONS: &[&str] = &[
-    "IFF",
-    "NVL",
-    "ZEROIFNULL",
-    "TRY_CAST",
-    "TRY_TO_NUMBER",
-    "TO_VARCHAR",
-    "TO_DATE",
-    "TO_TIMESTAMP",
-    "CONVERT_TIMEZONE",
-    "DATEADD",
-    "DATEDIFF",
-    "DATE_TRUNC",
-    "PARSE_JSON",
-    "GET_PATH",
-    "OBJECT_CONSTRUCT",
-    "ARRAY_AGG",
-    "LISTAGG",
-    "APPROX_COUNT_DISTINCT",
-    "REGEXP_SUBSTR",
-    "SPLIT_PART",
-    "ROW_NUMBER",
-    "GET_DDL",
-    "RESULT_SCAN",
-];
-
-const BIGQUERY_KEYWORDS: &[&str] = &[
-    "QUALIFY",
-    "UNNEST",
-    "STRUCT",
-    "ARRAY",
-    "EXCEPT DISTINCT",
-    "INTERSECT DISTINCT",
-    "TABLESAMPLE",
-    "SYSTEM_TIME",
-    "OFFSET",
-    "WINDOW",
-    "PIVOT",
-    "UNPIVOT",
-    "RECURSIVE",
-    "PARTITION",
-    "CLUSTER",
-    "OPTIONS",
-    "INT64",
-    "FLOAT64",
-    "STRING",
-    "BYTES",
-];
-const BIGQUERY_FUNCTIONS: &[&str] = &[
-    "IF",
-    "IFNULL",
-    "SAFE_CAST",
-    "SAFE_DIVIDE",
-    "SAFE_OFFSET",
-    "DATE_TRUNC",
-    "DATE_DIFF",
-    "DATE_ADD",
-    "TIMESTAMP_TRUNC",
-    "TIMESTAMP_DIFF",
-    "FORMAT_DATE",
-    "PARSE_DATE",
-    "GENERATE_ARRAY",
-    "GENERATE_DATE_ARRAY",
-    "ARRAY_AGG",
-    "ARRAY_LENGTH",
-    "ARRAY_TO_STRING",
-    "STRING_AGG",
-    "APPROX_COUNT_DISTINCT",
-    "APPROX_QUANTILES",
-    "COUNTIF",
-    "ANY_VALUE",
-    "JSON_VALUE",
-    "JSON_QUERY",
-    "TO_JSON_STRING",
-    "REGEXP_CONTAINS",
-    "REGEXP_EXTRACT",
-    "ROW_NUMBER",
-];
-
-/// PartiQL as DynamoDB takes it is a few statements on one table.
-const PARTIQL_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WHERE",
-    "AND",
-    "OR",
-    "NOT",
-    "IN",
-    "BETWEEN",
-    "IS",
-    "NULL",
-    "MISSING",
-    "ORDER",
-    "BY",
-    "ASC",
-    "DESC",
-    "LIMIT",
-    "INSERT",
-    "INTO",
-    "VALUE",
-    "UPDATE",
-    "SET",
-    "REMOVE",
-    "DELETE",
-    "RETURNING",
-];
-const PARTIQL_FUNCTIONS: &[&str] = &["attribute_type", "begins_with", "contains", "size"];
-
-const INFLUXDB_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WHERE",
-    "AND",
-    "OR",
-    "GROUP",
-    "BY",
-    "FILL",
-    "ORDER",
-    "ASC",
-    "DESC",
-    "LIMIT",
-    "OFFSET",
-    "SHOW",
-    "DATABASES",
-    "MEASUREMENTS",
-    "TAG",
-    "FIELD",
-    "KEYS",
-    "VALUES",
-    "SERIES",
-    "TABLES",
-    "COLUMNS",
-    "EXPLAIN",
-];
-const INFLUXDB_FUNCTIONS: &[&str] = &[
-    "COUNT",
-    "SUM",
-    "MEAN",
-    "AVG",
-    "MIN",
-    "MAX",
-    "FIRST",
-    "LAST",
-    "MEDIAN",
-    "PERCENTILE",
-    "STDDEV",
-    "DERIVATIVE",
-    "DIFFERENCE",
-    "DATE_BIN",
-    "NOW",
-];
-
-const CYPHER_KEYWORDS: &[&str] = &[
-    "MATCH",
-    "OPTIONAL",
-    "WHERE",
-    "RETURN",
-    "WITH",
-    "UNWIND",
-    "ORDER",
-    "BY",
-    "ASC",
-    "DESC",
-    "SKIP",
-    "LIMIT",
-    "DISTINCT",
-    "AS",
-    "AND",
-    "OR",
-    "XOR",
-    "NOT",
-    "IN",
-    "IS",
-    "NULL",
-    "STARTS",
-    "ENDS",
-    "CONTAINS",
-    "CASE",
-    "WHEN",
-    "THEN",
-    "ELSE",
-    "END",
-    "UNION",
-    "CALL",
-    "YIELD",
-    "CREATE",
-    "MERGE",
-    "ON",
-    "SET",
-    "REMOVE",
-    "DELETE",
-    "DETACH",
-    "FOREACH",
-    "SHOW",
-    "INDEX",
-    "CONSTRAINT",
-    "EXPLAIN",
-    "PROFILE",
-];
-const CYPHER_FUNCTIONS: &[&str] = &[
-    "count",
-    "collect",
-    "sum",
-    "avg",
-    "min",
-    "max",
-    "labels",
-    "type",
-    "properties",
-    "keys",
-    "elementId",
-    "startNode",
-    "endNode",
-    "nodes",
-    "relationships",
-    "length",
-    "size",
-    "coalesce",
-    "shortestPath",
-    "date",
-    "datetime",
-    "duration",
-    "toInteger",
-    "toFloat",
-    "toString",
-    "toLower",
-    "toUpper",
-    "split",
-    "range",
-];
-
-fn keywords_for(driver: DatabaseDriver) -> Vec<&'static str> {
-    let extra = match driver {
-        DatabaseDriver::MySQL => MYSQL_KEYWORDS,
-        DatabaseDriver::PostgreSQL => POSTGRES_KEYWORDS,
-        DatabaseDriver::SQLite => SQLITE_KEYWORDS,
-        DatabaseDriver::ClickHouse => CLICKHOUSE_KEYWORDS,
-        DatabaseDriver::Cassandra => CASSANDRA_KEYWORDS,
-        DatabaseDriver::Redis => &[],
-        DatabaseDriver::MongoDB => &[],
-        DatabaseDriver::Aerospike => &[],
-        DatabaseDriver::SqlServer => SQL_SERVER_KEYWORDS,
-        DatabaseDriver::MariaDb => MARIADB_KEYWORDS,
-        DatabaseDriver::CockroachDb => COCKROACH_KEYWORDS,
-        DatabaseDriver::Trino => TRINO_KEYWORDS,
-        DatabaseDriver::Snowflake => SNOWFLAKE_KEYWORDS,
-        DatabaseDriver::BigQuery => BIGQUERY_KEYWORDS,
-        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => &[],
-        // None of these has all the words that the dialects of SQL have in common.
-        DatabaseDriver::Neo4j => return CYPHER_KEYWORDS.to_vec(),
-        DatabaseDriver::DynamoDb => return PARTIQL_KEYWORDS.to_vec(),
-        DatabaseDriver::InfluxDb => return INFLUXDB_KEYWORDS.to_vec(),
-    };
-    CORE_KEYWORDS.iter().chain(extra.iter()).copied().collect()
-}
-
-fn functions_for(driver: DatabaseDriver) -> Vec<&'static str> {
-    let extra = match driver {
-        DatabaseDriver::MySQL => MYSQL_FUNCTIONS,
-        DatabaseDriver::PostgreSQL => POSTGRES_FUNCTIONS,
-        DatabaseDriver::SQLite => SQLITE_FUNCTIONS,
-        DatabaseDriver::ClickHouse => CLICKHOUSE_FUNCTIONS,
-        DatabaseDriver::Cassandra => CASSANDRA_FUNCTIONS,
-        DatabaseDriver::Redis => &[],
-        DatabaseDriver::MongoDB => &[],
-        DatabaseDriver::Aerospike => &[],
-        DatabaseDriver::SqlServer => SQL_SERVER_FUNCTIONS,
-        DatabaseDriver::MariaDb => MARIADB_FUNCTIONS,
-        DatabaseDriver::CockroachDb => COCKROACH_FUNCTIONS,
-        DatabaseDriver::Trino => TRINO_FUNCTIONS,
-        DatabaseDriver::Snowflake => SNOWFLAKE_FUNCTIONS,
-        DatabaseDriver::BigQuery => BIGQUERY_FUNCTIONS,
-        DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => &[],
-        DatabaseDriver::Neo4j => return CYPHER_FUNCTIONS.to_vec(),
-        DatabaseDriver::DynamoDb => return PARTIQL_FUNCTIONS.to_vec(),
-        DatabaseDriver::InfluxDb => return INFLUXDB_FUNCTIONS.to_vec(),
-    };
-    CORE_FUNCTIONS.iter().chain(extra.iter()).copied().collect()
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextKind {
@@ -698,12 +48,13 @@ enum ItemKind {
     Trigger,
     Keyword,
     Function,
+    Parameter,
 }
 
 impl ItemKind {
     fn rank(self) -> u8 {
         match self {
-            ItemKind::Column => 0,
+            ItemKind::Column | ItemKind::Parameter => 0,
             ItemKind::Table => 1,
             ItemKind::View => 2,
             ItemKind::Schema => 3,
@@ -722,6 +73,7 @@ impl ItemKind {
             ItemKind::Trigger => "trigger",
             ItemKind::Keyword => "keyword",
             ItemKind::Function => "function",
+            ItemKind::Parameter => "parameter",
         }
     }
 }
@@ -1072,78 +424,18 @@ const MONGO_SHELL_METHODS: &[&str] = &[
     "renameCollection",
 ];
 
-// A curated set of the most frequently used Redis commands, offered as
-// completion candidates. Unlike `MONGO_SHELL_METHODS`, this is not an
-// exhaustive "supported" list -- `RedisProvider::execute_query` forwards any
-// command name straight to the `redis` crate, so an unlisted command still
-// works, it just won't be suggested.
-const REDIS_COMMANDS: &[&str] = &[
-    "GET",
-    "SET",
-    "DEL",
-    "EXISTS",
-    "EXPIRE",
-    "TTL",
-    "PERSIST",
-    "TYPE",
-    "KEYS",
-    "SCAN",
-    "INCR",
-    "DECR",
-    "APPEND",
-    "STRLEN",
-    "MGET",
-    "MSET",
-    "HGET",
-    "HSET",
-    "HGETALL",
-    "HDEL",
-    "HKEYS",
-    "HVALS",
-    "HLEN",
-    "HEXISTS",
-    "LPUSH",
-    "RPUSH",
-    "LPOP",
-    "RPOP",
-    "LRANGE",
-    "LLEN",
-    "LINDEX",
-    "SADD",
-    "SREM",
-    "SMEMBERS",
-    "SISMEMBER",
-    "SCARD",
-    "SUNION",
-    "SINTER",
-    "SDIFF",
-    "ZADD",
-    "ZRANGE",
-    "ZRANGEBYSCORE",
-    "ZSCORE",
-    "ZRANK",
-    "ZCARD",
-    "ZCOUNT",
-    "ZREM",
-    "RENAME",
-    "COPY",
-    "DUMP",
-    "RESTORE",
-    "OBJECT",
-    "DBSIZE",
-    "FLUSHDB",
-    "PING",
-    "ECHO",
-];
-
 /// Redis commands (`COMMAND key [args...]`) are whitespace-tokenized, not
 /// SQL, so the SQL-shaped `ParsedContext`/keyword tables above don't apply.
 /// This offers command names at the start of a statement, and known key
 /// names (from the connection's schema snapshot) right after the command.
-fn redis_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<CandidateItem> {
+fn redis_completions(
+    text_before: &str,
+    schema: &SchemaSnapshot,
+    driver: DatabaseDriver,
+) -> Vec<CandidateItem> {
     let statement = current_statement(text_before).trim_start();
     match statement.split_once(char::is_whitespace) {
-        None => REDIS_COMMANDS
+        None => keywords_for(driver)
             .iter()
             .map(|command| CandidateItem {
                 text: (*command).to_string(),
@@ -1167,6 +459,254 @@ fn redis_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<Candidat
                 })
                 .collect()
         }
+    }
+}
+
+/// A command first, then the words of a command that has commands of its own, and
+/// after that keys and the flags of this very command.
+fn etcd_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<CandidateItem> {
+    let line = text_before
+        .rsplit(['\n', ';'])
+        .next()
+        .unwrap_or_default()
+        .trim_start();
+    let line = line.strip_prefix("etcdctl ").unwrap_or(line).trim_start();
+    let offer = |text: String, kind: ItemKind| CandidateItem {
+        text,
+        kind,
+        detail: None,
+    };
+    let Some((command, arguments)) = line.split_once(char::is_whitespace) else {
+        return etcd::COMMANDS
+            .iter()
+            .map(|word| offer(word.to_string(), ItemKind::Function))
+            .collect();
+    };
+    let arguments = arguments.trim_start();
+    if let Some((_, subcommands)) = etcd::SUBCOMMANDS.iter().find(|(name, _)| *name == command) {
+        if arguments.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        return subcommands
+            .iter()
+            .map(|word| offer(word.to_string(), ItemKind::Keyword))
+            .collect();
+    }
+    let flags = match command {
+        "get" => etcd::GET_FLAGS,
+        "put" => etcd::PUT_FLAGS,
+        "del" => etcd::DELETE_FLAGS,
+        _ => return Vec::new(),
+    };
+    let word = arguments
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    // Only the letters under the cursor are replaced, and not the dashes before.
+    let after_dashes = word.starts_with("--");
+    let flags = flags.iter().map(|flag| {
+        let flag = if after_dashes {
+            flag.trim_start_matches('-')
+        } else {
+            flag
+        };
+        offer(flag.to_string(), ItemKind::Keyword)
+    });
+    let keys = schema
+        .tables
+        .iter()
+        .filter(|_| !word.starts_with('-'))
+        .map(|(name, _)| offer(name.clone(), ItemKind::Table));
+    keys.chain(flags).collect()
+}
+
+/// What SurrealQL itself gives a value to, without the `$` that is typed before.
+const SURREALQL_PARAMETERS: &[&str] = &[
+    "access", "after", "auth", "before", "event", "input", "parent", "session", "this", "token",
+    "value",
+];
+
+/// Parameters after `$`, the rest of a function's name after `string::`, types where a
+/// type is expected, and otherwise fields, tables, functions and keywords.
+fn surrealql_completions(
+    context: &ParsedContext,
+    schema: &SchemaSnapshot,
+    text_before: &str,
+) -> Vec<CandidateItem> {
+    let driver = DatabaseDriver::SurrealDb;
+    let offer = |text: &str, kind: ItemKind| CandidateItem {
+        text: text.to_string(),
+        kind,
+        detail: None,
+    };
+    let before_word = text_before.trim_end_matches(is_identifier_char);
+    if before_word.ends_with('$') {
+        return SURREALQL_PARAMETERS
+            .iter()
+            .map(|name| offer(name, ItemKind::Column))
+            .collect();
+    }
+    if before_word.ends_with("::") {
+        // Only the letters after the last `::` are replaced.
+        let start = before_word
+            .trim_end_matches(|character: char| is_identifier_char(character) || character == ':')
+            .len();
+        let path = &before_word[start..];
+        return functions_for(driver)
+            .into_iter()
+            .filter_map(|function| function.strip_prefix(path))
+            .map(|rest| offer(rest, ItemKind::Function))
+            .collect();
+    }
+    // The id of a record, which nobody here knows.
+    if before_word
+        .strip_suffix(':')
+        .is_some_and(|table| table.ends_with(is_identifier_char))
+    {
+        return Vec::new();
+    }
+    let word_before = before_word
+        .trim_end()
+        .rsplit(|character: char| !is_identifier_char(character))
+        .next()
+        .unwrap_or_default();
+    if before_word.ends_with('<') || word_before.eq_ignore_ascii_case("TYPE") {
+        return data_types_for(driver)
+            .into_iter()
+            .map(|name| offer(name, ItemKind::Keyword))
+            .collect();
+    }
+    let mut items: Vec<CandidateItem> = tables_offering_columns(context)
+        .iter()
+        .filter_map(|table| schema.columns_by_table.get(table))
+        .flatten()
+        .map(|(name, data_type)| CandidateItem {
+            text: name.clone(),
+            kind: ItemKind::Column,
+            detail: Some(data_type.clone()),
+        })
+        .collect();
+    if context.qualifier.is_some() {
+        return dedup_sorted(items);
+    }
+    items.extend(schema.tables.iter().map(|(name, is_view)| {
+        offer(
+            name,
+            if *is_view {
+                ItemKind::View
+            } else {
+                ItemKind::Table
+            },
+        )
+    }));
+    items.extend(
+        functions_for(driver)
+            .into_iter()
+            .map(|name| offer(name, ItemKind::Function)),
+    );
+    items.extend(
+        keywords_for(driver)
+            .into_iter()
+            .map(|name| offer(name, ItemKind::Keyword)),
+    );
+    dedup_sorted(items)
+}
+
+/// The columns of every topic, with what they hold.
+const TOPIC_COLUMNS: &[(&str, &str)] = &[
+    ("partition", "int"),
+    ("offset", "bigint"),
+    ("timestamp", "timestamp"),
+    ("key", "text"),
+    ("value", "text"),
+    ("headers", "json"),
+];
+
+/// Topics after the words that a topic follows, columns where a condition or a list
+/// of columns is written, and the words of the language everywhere.
+fn topic_select_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<CandidateItem> {
+    let statement = current_statement(text_before);
+    let is_in_a_text = statement.matches('\'').count() % 2 == 1;
+    if is_in_a_text {
+        return Vec::new();
+    }
+    // A name with dots and dashes is several words to the editor, which replaces only
+    // the last one: what was typed before it is left out of the offer.
+    let open_quote = (statement.matches('"').count() % 2 == 1)
+        .then(|| statement.rfind('"'))
+        .flatten();
+    let before_name = match open_quote {
+        Some(quote) => &statement[..quote],
+        None => statement.trim_end_matches(is_identifier_char),
+    };
+    let words = upper_words(before_name);
+    let ends_a_word = before_name.ends_with(|last: char| last.is_whitespace());
+    let wants_a_topic = ends_a_word
+        && match words.last().map(String::as_str) {
+            Some("FROM" | "DESCRIBE" | "TOPIC") => true,
+            // At the end of a query it is a direction.
+            Some("DESC") => words.len() == 1,
+            _ => false,
+        };
+    if let Some(quote) = open_quote {
+        let typed = &statement[quote + 1..];
+        let kept = typed.trim_end_matches(is_identifier_char);
+        return schema
+            .tables
+            .iter()
+            .filter(|_| wants_a_topic)
+            .filter_map(|(name, _)| name.strip_prefix(kept))
+            .map(|rest| CandidateItem {
+                text: rest.to_string(),
+                kind: ItemKind::Table,
+                detail: None,
+            })
+            .collect();
+    }
+    let mut items = Vec::new();
+    if wants_a_topic {
+        items.extend(schema.tables.iter().map(|(name, _)| CandidateItem {
+            text: DatabaseDriver::Kafka.quote_identifier(name),
+            kind: ItemKind::Table,
+            detail: None,
+        }));
+    } else if clause_kind(before_name) == ContextKind::Columns {
+        items.extend(TOPIC_COLUMNS.iter().map(|(name, holds)| CandidateItem {
+            text: name.to_string(),
+            kind: ItemKind::Column,
+            detail: Some(holds.to_string()),
+        }));
+        items.extend(
+            functions_for(DatabaseDriver::Kafka)
+                .into_iter()
+                .map(|function| CandidateItem {
+                    text: function.to_string(),
+                    kind: ItemKind::Function,
+                    detail: None,
+                }),
+        );
+    }
+    items.extend(
+        keywords_for(DatabaseDriver::Kafka)
+            .into_iter()
+            .map(|keyword| CandidateItem {
+                text: keyword.to_string(),
+                kind: ItemKind::Keyword,
+                detail: topic_clause_detail(keyword).map(str::to_string),
+            }),
+    );
+    dedup_sorted(items)
+}
+
+/// What a clause does to a scan, which no other SQL tells.
+fn topic_clause_detail(keyword: &str) -> Option<&'static str> {
+    match keyword {
+        "ORDER" => Some("by timestamp: reads all and sorts; without it the last written first"),
+        "SCAN" => Some("SCAN n or SCAN ALL: how many messages to look at"),
+        "DEFAULT" | "PARTITIONER" => {
+            Some("DEFAULT PARTITIONER: look for the key only where the default partitioner puts it")
+        }
+        _ => None,
     }
 }
 
@@ -1252,14 +792,16 @@ fn cypher_completions(text_before: &str, schema: &SchemaSnapshot) -> Vec<Candida
             })
             .collect();
     }
-    let keywords = CYPHER_KEYWORDS.iter().map(|word| (word, ItemKind::Keyword));
-    let functions = CYPHER_FUNCTIONS
-        .iter()
+    let keywords = keywords_for(DatabaseDriver::Neo4j)
+        .into_iter()
+        .map(|word| (word, ItemKind::Keyword));
+    let functions = functions_for(DatabaseDriver::Neo4j)
+        .into_iter()
         .map(|word| (word, ItemKind::Function));
     keywords
         .chain(functions)
         .map(|(word, kind)| CandidateItem {
-            text: (*word).to_string(),
+            text: word.to_string(),
             kind,
             detail: None,
         })
@@ -1325,11 +867,20 @@ fn build_candidates(
     if driver == DatabaseDriver::MongoDB {
         return mongo_completions(text_before, schema);
     }
-    if driver == DatabaseDriver::Redis {
-        return redis_completions(text_before, schema);
+    if driver.query_language() == QueryLanguage::RedisCommands {
+        return redis_completions(text_before, schema, driver);
+    }
+    if driver.query_language() == QueryLanguage::EtcdCommands {
+        return etcd_completions(text_before, schema);
+    }
+    if driver.query_language() == QueryLanguage::SurrealQl {
+        return surrealql_completions(context, schema, text_before);
     }
     if driver.query_language() == QueryLanguage::SearchRequests {
         return search_request_completions(text_before, schema);
+    }
+    if driver.query_language() == QueryLanguage::TopicSelect {
+        return topic_select_completions(text_before, schema);
     }
     if driver.query_language() == QueryLanguage::Cypher {
         return cypher_completions(text_before, schema);
@@ -1358,6 +909,10 @@ fn build_candidates(
                 continue;
             };
             for (name, data_type) in columns {
+                // `hotel.META().id` is no SQL++; the key is `META(hotel).id`.
+                if name == couchbase::KEY_COLUMN {
+                    continue;
+                }
                 items.push(CandidateItem {
                     text: name.clone(),
                     kind: ItemKind::Column,
@@ -1488,7 +1043,7 @@ fn icon_for(kind: ItemKind) -> Option<IconName> {
         ItemKind::Column => Some(IconName::SquareDot),
         ItemKind::Trigger => Some(IconName::BoltFilled),
         ItemKind::Function => Some(IconName::Code),
-        ItemKind::Keyword => None,
+        ItemKind::Keyword | ItemKind::Parameter => None,
     }
 }
 
@@ -1497,12 +1052,66 @@ fn icon_color_for(kind: ItemKind, colors: &IconColors) -> Option<Hsla> {
         ItemKind::Schema | ItemKind::Table | ItemKind::View => Some(colors.accent),
         ItemKind::Column => Some(colors.muted),
         ItemKind::Trigger | ItemKind::Function => Some(colors.default),
-        ItemKind::Keyword => None,
+        ItemKind::Keyword | ItemKind::Parameter => None,
+    }
+}
+
+/// What stands after a `:` in Oracle and SAP HANA: the parameters used elsewhere in the
+/// console, and the two rows that a trigger of Oracle sees. `None` anywhere else.
+fn parameter_completions(
+    text_before: &str,
+    full_text: &str,
+    driver: DatabaseDriver,
+) -> Option<Vec<CandidateItem>> {
+    if !matches!(driver, DatabaseDriver::Oracle | DatabaseDriver::SapHana) {
+        return None;
+    }
+    let before_word = text_before.trim_end_matches(is_identifier_char);
+    let before_mark = before_word.strip_suffix(':')?;
+    if before_mark.ends_with(':') {
+        return None;
+    }
+    let typed = &text_before[before_word.len()..];
+    let mut names = crate::panel::extract_query_parameters(full_text);
+    names.retain(|name| name != typed);
+    let is_in_a_trigger = upper_words(full_text).iter().any(|word| word == "TRIGGER");
+    if driver == DatabaseDriver::Oracle && is_in_a_trigger {
+        names.extend(["NEW".to_string(), "OLD".to_string()]);
+    }
+    let items = names.into_iter().map(|text| CandidateItem {
+        text,
+        kind: ItemKind::Parameter,
+        detail: None,
+    });
+    Some(dedup_sorted(items.collect()))
+}
+
+/// What accepting `item` writes. A name from the catalogue is put in quotes where the
+/// database would not find it without them, unless the quote is typed already; a name
+/// that the query itself gives, listed in `as_typed`, stays as it is.
+fn text_to_write(
+    item: &CandidateItem,
+    driver: DatabaseDriver,
+    text_before: &str,
+    as_typed: &HashSet<String>,
+) -> String {
+    let is_from_the_catalogue = matches!(
+        item.kind,
+        ItemKind::Schema | ItemKind::Table | ItemKind::View | ItemKind::Column | ItemKind::Trigger
+    ) && !as_typed.contains(&item.text);
+    let is_in_quotes = text_before
+        .trim_end_matches(is_identifier_char)
+        .ends_with('"');
+    if is_from_the_catalogue && !is_in_quotes {
+        driver.write_identifier(&item.text)
+    } else {
+        item.text.clone()
     }
 }
 
 fn make_completion(
     item: &CandidateItem,
+    new_text: String,
     replace_range: Range<Anchor>,
     colors: &IconColors,
 ) -> Completion {
@@ -1512,7 +1121,7 @@ fn make_completion(
     };
     Completion {
         replace_range,
-        new_text: item.text.clone(),
+        new_text,
         label: CodeLabel::plain(item.text.clone(), None),
         documentation: Some(CompletionDocumentation::SingleLine(detail.into())),
         source: CompletionSource::Custom,
@@ -1590,9 +1199,11 @@ fn read_schema_snapshot(
                 objects.insert(view.clone(), true);
             }
         }
+        // Found by the name as it was typed, whatever case the catalogue has it in.
+        let typed = context.qualifier.as_deref().unwrap_or(schema_name);
         snapshot
             .schema_objects
-            .insert(schema_name.to_string(), objects.into_iter().collect());
+            .insert(typed.to_string(), objects.into_iter().collect());
     }
 
     // Only what the context asks for: a connection can hold the columns of a
@@ -1683,31 +1294,29 @@ impl CompletionProvider for SqlCompletionProvider {
         // per-keystroke database round-trip. A full prefetch fills the index in
         // the background on connect; if it has not landed for this connection
         // yet, trigger it once here and answer with whatever is cached now.
-        let qualifier_is_schema = context
-            .qualifier
-            .as_ref()
-            .map(|qualifier| {
-                store
-                    .read(cx)
-                    .connections()
-                    .iter()
-                    .find(|c| c.config.id == connection_id)
-                    .and_then(|c| c.databases.as_ref())
-                    .map(|dbs| dbs.iter().any(|d| d.name.eq_ignore_ascii_case(qualifier)))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        let qualifier_schema = if qualifier_is_schema {
-            context.qualifier.as_deref()
-        } else {
-            None
-        };
+        let qualifier_schema = context.qualifier.as_ref().and_then(|qualifier| {
+            let databases = store
+                .read(cx)
+                .connections()
+                .iter()
+                .find(|c| c.config.id == connection_id)
+                .and_then(|c| c.databases.as_ref())?;
+            databases
+                .iter()
+                .find(|database| database.name == *qualifier)
+                .or_else(|| {
+                    databases
+                        .iter()
+                        .find(|database| database.name.eq_ignore_ascii_case(qualifier))
+                })
+                .map(|database| database.name.clone())
+        });
 
         let mut snapshot = read_schema_snapshot(
             store.read(cx),
             connection_id,
             &database,
-            qualifier_schema,
+            qualifier_schema.as_deref(),
             &context,
         );
         let has_columns = store
@@ -1726,7 +1335,9 @@ impl CompletionProvider for SqlCompletionProvider {
         // from, so its own projected names are injected as a synthetic
         // entry keyed by the alias — the data type is unknowable for a
         // computed projection, so it is left blank rather than guessed.
+        let mut as_typed: HashSet<String> = context.cte_names.iter().cloned().collect();
         for (alias, columns) in extra_columns {
+            as_typed.extend(columns.iter().cloned());
             snapshot.columns_by_table.insert(
                 alias.to_lowercase(),
                 columns
@@ -1736,9 +1347,14 @@ impl CompletionProvider for SqlCompletionProvider {
             );
         }
 
-        let completions = build_candidates(&context, &snapshot, driver, &text_before)
+        let candidates = parameter_completions(&text_before, &full_text, driver)
+            .unwrap_or_else(|| build_candidates(&context, &snapshot, driver, &text_before));
+        let completions = candidates
             .iter()
-            .map(|item| make_completion(item, replace_range.clone(), &icon_colors))
+            .map(|item| {
+                let new_text = text_to_write(item, driver, &text_before, &as_typed);
+                make_completion(item, new_text, replace_range.clone(), &icon_colors)
+            })
             .collect();
 
         Task::ready(Ok(vec![CompletionResponse {
@@ -2039,6 +1655,60 @@ mod tests {
     }
 
     #[test]
+    fn valkey_is_offered_the_commands_of_redis_and_its_own() {
+        let items = build_candidates(&ctx(""), &sample_schema(), DatabaseDriver::Valkey, "");
+        for command in ["GET", "COMMANDLOG"] {
+            assert!(items.iter().any(|item| item.text == command), "{command}");
+        }
+        assert!(!items.iter().any(|item| item.text == "SELECT"));
+    }
+
+    #[test]
+    fn a_command_of_etcd_is_completed_word_by_word() {
+        let schema = sample_schema();
+        let texts = |before: &str| -> Vec<String> {
+            build_candidates(&ctx(""), &schema, DatabaseDriver::Etcd, before)
+                .into_iter()
+                .map(|item| item.text)
+                .collect()
+        };
+        assert!(texts("get a\nm").contains(&"member".to_string()));
+        assert!(texts("member ").contains(&"list".to_string()));
+        assert!(texts("get ").contains(&"users".to_string()));
+        assert!(texts("get users ").contains(&"--prefix".to_string()));
+        assert!(!texts("put users ").contains(&"--prefix".to_string()));
+        assert_eq!(texts("alarm "), ["list"]);
+        let after_dashes = texts("get users --pr");
+        assert!(after_dashes.contains(&"prefix".to_string()));
+        assert!(!after_dashes.contains(&"users".to_string()));
+    }
+
+    #[test]
+    fn surrealql_is_completed_by_what_stands_before_the_cursor() {
+        let schema = sample_schema();
+        let texts = |before: &str| -> Vec<String> {
+            build_candidates(&ctx(before), &schema, DatabaseDriver::SurrealDb, before)
+                .into_iter()
+                .map(|item| item.text)
+                .collect()
+        };
+        let has = |before: &str, wanted: &str| texts(before).iter().any(|text| text == wanted);
+        assert!(has("SEL", "SELECT"));
+        assert!(has("SELECT * FROM us", "users"));
+        assert!(has("SELECT * FROM users WHERE em", "email"));
+        assert!(has("SELECT str", "string::len"));
+        assert!(has("SELECT string::le", "len"));
+        assert!(has("SELECT string::", "is::email"));
+        assert!(!has("SELECT string::", "string::len"));
+        assert!(has("RETURN $va", "value"));
+        assert!(!has("RETURN $va", "VALUE"));
+        assert!(has("DEFINE FIELD a ON users TYPE str", "string"));
+        assert!(has("DEFINE FIELD a ON users TYPE option<", "datetime"));
+        assert!(texts("SELECT * FROM users:to").is_empty());
+        assert!(!has("SEL", "AUTO_INCREMENT"));
+    }
+
+    #[test]
     fn a_search_request_is_completed_on_its_first_line_only() {
         let schema = sample_schema();
         let context = ctx("");
@@ -2081,6 +1751,74 @@ mod tests {
     }
 
     #[test]
+    fn a_query_of_kafka_is_completed_with_topics_and_columns() {
+        let mut schema = sample_schema();
+        schema.tables = vec![
+            ("orders".to_string(), false),
+            ("shop.orders-v2".to_string(), false),
+        ];
+        let context = ctx("");
+        let offered = |before: &str, kind: ItemKind| -> Vec<String> {
+            build_candidates(&context, &schema, DatabaseDriver::Kafka, before)
+                .into_iter()
+                .filter(|item| item.kind == kind)
+                .map(|item| item.text)
+                .collect()
+        };
+        let topics = ["\"orders\"", "\"shop.orders-v2\""];
+        for before in [
+            "SELECT * FROM ",
+            "SELECT * FROM o",
+            "DESCRIBE ",
+            "DESC ",
+            "SHOW CONFIG FROM ",
+        ] {
+            assert_eq!(offered(before, ItemKind::Table), topics, "{before}");
+        }
+        assert!(offered("SELECT * FROM t ORDER BY offset DESC ", ItemKind::Table).is_empty());
+        assert_eq!(
+            offered("SELECT * FROM \"", ItemKind::Table),
+            ["orders", "shop.orders-v2"]
+        );
+        assert_eq!(
+            offered("SELECT * FROM \"shop.or", ItemKind::Table),
+            ["orders-v2"]
+        );
+        let columns: Vec<&str> = TOPIC_COLUMNS.iter().map(|(name, _)| *name).collect();
+        for before in [
+            "SELECT ",
+            "SELECT key, va",
+            "SELECT * FROM \"orders\" WHERE ",
+            "SELECT * FROM \"orders\" WHERE key = 'a' AND ",
+            "SELECT * FROM \"orders\" ORDER BY ",
+        ] {
+            let mut found = offered(before, ItemKind::Column);
+            found.sort_by_key(|name| columns.iter().position(|column| column == name));
+            assert_eq!(found, columns, "{before}");
+            assert!(offered(before, ItemKind::Table).is_empty(), "{before}");
+        }
+        let clause = build_candidates(
+            &context,
+            &schema,
+            DatabaseDriver::Kafka,
+            "SELECT * FROM t WHERE key = 'a' ",
+        )
+        .into_iter()
+        .find(|item| item.text == "DEFAULT")
+        .expect("the clause is offered");
+        assert!(clause.detail.is_some_and(|detail| detail.contains("only")));
+        assert_eq!(
+            offered("SELECT * FROM t WHERE timestamp > ", ItemKind::Function),
+            ["NOW"]
+        );
+        assert!(offered("", ItemKind::Keyword).contains(&"SHOW".to_string()));
+        assert!(!offered("", ItemKind::Keyword).contains(&"JOIN".to_string()));
+        for kind in [ItemKind::Keyword, ItemKind::Column, ItemKind::Table] {
+            assert!(offered("SELECT * FROM t WHERE key = 'us", kind).is_empty());
+        }
+    }
+
+    #[test]
     fn partiql_is_offered_no_joins() {
         assert!(keywords_for(DatabaseDriver::DynamoDb).contains(&"MISSING"));
         assert!(!keywords_for(DatabaseDriver::DynamoDb).contains(&"JOIN"));
@@ -2089,6 +1827,10 @@ mod tests {
         assert!(keywords_for(DatabaseDriver::Trino).contains(&"SELECT"));
         assert!(keywords_for(DatabaseDriver::Snowflake).contains(&"QUALIFY"));
         assert!(functions_for(DatabaseDriver::BigQuery).contains(&"SAFE_CAST"));
+        assert!(keywords_for(DatabaseDriver::Couchbase).contains(&"UNNEST"));
+        assert!(functions_for(DatabaseDriver::Couchbase).contains(&"META"));
+        assert!(keywords_for(DatabaseDriver::Databricks).contains(&"QUALIFY"));
+        assert!(functions_for(DatabaseDriver::Databricks).contains(&"FROM_JSON"));
     }
 
     #[gpui::test]
@@ -2156,6 +1898,85 @@ mod tests {
             columns_by_table,
             schema_objects,
             triggers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_name_of_oracle_is_quoted_only_where_it_has_to_be() {
+        let item = |text: &str, kind| CandidateItem {
+            text: text.to_string(),
+            kind,
+            detail: None,
+        };
+        let as_typed = HashSet::from(["recent".to_string()]);
+        let written = |text: &str, kind, before: &str| {
+            text_to_write(&item(text, kind), DatabaseDriver::Oracle, before, &as_typed)
+        };
+        let before = "SELECT * FROM ord";
+        assert_eq!(written("ORDERS", ItemKind::Table, before), "ORDERS");
+        assert_eq!(written("Orders", ItemKind::Table, before), "\"Orders\"");
+        assert_eq!(written("DATE", ItemKind::Column, "SELECT "), "\"DATE\"");
+        assert_eq!(written("recent", ItemKind::Table, before), "recent");
+        assert_eq!(written("SELECT", ItemKind::Keyword, before), "SELECT");
+        assert_eq!(
+            written("Orders", ItemKind::Table, "SELECT * FROM \"Or"),
+            "Orders",
+            "the quote is typed already"
+        );
+        assert_eq!(
+            text_to_write(
+                &item("Orders", ItemKind::Table),
+                DatabaseDriver::MySQL,
+                before,
+                &as_typed
+            ),
+            "Orders"
+        );
+    }
+
+    #[test]
+    fn a_colon_of_oracle_offers_the_parameters_of_the_console() {
+        let offered = |before: &str, text: &str, driver| {
+            parameter_completions(before, text, driver).map(|items| {
+                items
+                    .into_iter()
+                    .map(|item| item.text)
+                    .collect::<Vec<String>>()
+            })
+        };
+        let text = "SELECT * FROM t WHERE a = :first AND b = :se";
+        assert_eq!(
+            offered(text, text, DatabaseDriver::Oracle),
+            Some(vec!["first".to_string()])
+        );
+        assert_eq!(offered("SELECT a", text, DatabaseDriver::Oracle), None);
+        assert_eq!(offered(text, text, DatabaseDriver::PostgreSQL), None);
+        let trigger = "CREATE TRIGGER r BEFORE INSERT ON t FOR EACH ROW BEGIN :";
+        assert_eq!(
+            offered(trigger, trigger, DatabaseDriver::Oracle),
+            Some(vec!["NEW".to_string(), "OLD".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_block_of_oracle_is_completed_with_its_own_words() {
+        for (driver, keywords, function) in [
+            (
+                DatabaseDriver::Oracle,
+                ["ELSIF", "EXCEPTION", "PRAGMA"],
+                "LISTAGG",
+            ),
+            (
+                DatabaseDriver::SapHana,
+                ["ELSEIF", "HANDLER", "SQLSCRIPT"],
+                "STRING_AGG",
+            ),
+        ] {
+            let offered = keywords_for(driver);
+            for keyword in keywords {
+                assert!(offered.contains(&keyword), "{driver}: {keyword}");
+            }
+            assert!(functions_for(driver).contains(&function), "{driver}");
         }
     }
 

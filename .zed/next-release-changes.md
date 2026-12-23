@@ -20,13 +20,32 @@
   list.
 - Assignments of a module and of a class are in the outline.
 
-**Database Explorer**
+**Database Explorer: eighteen more databases**
+- TiDB, StarRocks, Apache Doris, SingleStore, TimescaleDB, YugabyteDB, Greenplum,
+  QuestDB, Amazon Redshift, Valkey, Apache Kafka, Couchbase, SurrealDB, etcd,
+  Databricks, Oracle, SAP HANA and DuckDB. Redshift, Databricks and SAP HANA have
+  not been tried against a real server.
+- Kafka is read only: `SELECT` over a topic with conditions on the key, the time,
+  the partition and JSON fields, the settings of topics and the lag of consumer
+  groups.
+- DuckDB opens its own files and folders of Parquet, CSV and JSON as tables.
+- A server saved as MySQL or PostgreSQL that is really one of these is recognised
+  and handled as what it is.
+- Queries are coloured and completed by the dialect of their database. The consoles
+  of Redis, Neo4j and the search engines had no colours before, and a name in double
+  quotes is no longer shown as a string in PostgreSQL.
+
+**Database Explorer: other changes**
 - A statement that changes a whole table asks first: `UPDATE` and `DELETE` without
   a condition, `TRUNCATE`, `DROP`, and their counterparts in MongoDB, Redis,
   Elasticsearch and Neo4j. `database_console.confirm_whole_table_changes` turns
   it off.
 - Compare the rows of two open results, from any two connections, in the View
   menu of a result.
+- PostgreSQL: rows can be edited by their primary key, views are listed, and a name
+  without a schema is looked for in `public`.
+- MySQL: a user without a password can connect.
+- Redis: an argument in quotes keeps its spaces, and connections can use TLS.
 - Copying the plan of an analyzed `UPDATE` or `DELETE` no longer runs the
   statement a second time.
 

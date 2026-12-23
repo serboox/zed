@@ -178,6 +178,12 @@ pub trait DbProvider: Send + Sync {
         Ok(result.rows.len() as u64)
     }
 
+    /// What the reader should know about the result that `sql` has just returned:
+    /// that it is not all there is, for one. Each note is handed out once.
+    fn take_notes(&self, _sql: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether `interrupt` can have this connection's server stop a running
     /// statement. Where it cannot, whoever is waiting for the statement stops
     /// waiting instead, and the server may well finish it.

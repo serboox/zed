@@ -3,7 +3,10 @@ use crate::panel::{ComparePickCallback, ComparePickerView};
 use crate::store::DatabaseStore;
 use db_client::{
     ConnectionId, DatabaseDriver, RowSelection, TableName,
+    couchbase::{self, NewDocument},
+    etcd,
     schema::{ColumnInfo, FkInfo, QueryResult, QueryTiming},
+    surrealql,
 };
 use editor::{CompletionContext, CompletionProvider, Editor, EditorEvent, MinimapVisibility};
 use futures::FutureExt as _;
@@ -1402,6 +1405,97 @@ fn statement_outcome(
     (headline.to_string(), elapsed)
 }
 
+/// Puts the rows of the next page under those that are there. A page of documents has
+/// the columns its own documents need, which may be other ones, in another order.
+fn add_page(result: &mut QueryResult, page: QueryResult) {
+    match (&mut result.raw_documents, page.raw_documents) {
+        (Some(documents), Some(more)) => documents.extend(more),
+        (documents, _) => *documents = None,
+    }
+    if result.columns == page.columns {
+        result.rows.extend(page.rows);
+        return;
+    }
+    let places: Vec<usize> = page
+        .columns
+        .into_iter()
+        .map(|name| {
+            let known = result.columns.iter().position(|column| *column == name);
+            known.unwrap_or_else(|| {
+                result.columns.push(name);
+                result.columns.len() - 1
+            })
+        })
+        .collect();
+    let width = result.columns.len();
+    for row in &mut result.rows {
+        row.resize(width, None);
+    }
+    result.rows.extend(page.rows.into_iter().map(|cells| {
+        let mut row = vec![None; width];
+        for (cell, place) in cells.into_iter().zip(&places) {
+            if let Some(target) = row.get_mut(*place) {
+                *target = cell;
+            }
+        }
+        row
+    }));
+}
+
+/// The columns of a result that find the row of `table` an edit is meant for: its
+/// primary key, unless `sql` calls something else by that name.
+fn row_address(
+    driver: DatabaseDriver,
+    sql: &str,
+    table: &str,
+    table_columns: &[ColumnInfo],
+    result_columns: &[String],
+) -> Vec<String> {
+    let key: Vec<String> = table_columns
+        .iter()
+        .filter(|column| column.column_key.as_deref() == Some("PRI"))
+        .map(|column| column.name.clone())
+        .collect();
+    let is_genuine = !key
+        .iter()
+        .any(|column| crate::sql_ast::gives_another_value_the_name(sql, driver, column));
+    if !key.is_empty() && is_genuine {
+        return key;
+    }
+    if driver != DatabaseDriver::DuckDb {
+        return Vec::new();
+    }
+    duckdb_row_id(sql, table, table_columns, result_columns)
+        .into_iter()
+        .collect()
+}
+
+/// The column that tells the rows of a DuckDB table without a key apart, where the
+/// query has asked for it: `SELECT rowid, * FROM t`. A column of the table's own by that
+/// name hides it, and says nothing about the row.
+fn duckdb_row_id(
+    sql: &str,
+    table: &str,
+    table_columns: &[ColumnInfo],
+    result_columns: &[String],
+) -> Option<String> {
+    const ROW_ID: &str = "rowid";
+
+    let is_hidden = table_columns
+        .iter()
+        .any(|column| column.name.eq_ignore_ascii_case(ROW_ID));
+    if table_columns.is_empty()
+        || is_hidden
+        || !crate::sql_ast::selects_system_column(sql, DatabaseDriver::DuckDb, table, ROW_ID)
+    {
+        return None;
+    }
+    let mut found = result_columns
+        .iter()
+        .filter(|column| column.eq_ignore_ascii_case(ROW_ID));
+    found.next().filter(|_| found.next().is_none()).cloned()
+}
+
 fn detect_special_result(sql: Option<&str>, columns: &[String]) -> SpecialResult {
     if let Some(sql) = sql {
         let upper = sql_effective_start(sql).to_ascii_uppercase();
@@ -1412,7 +1506,7 @@ fn detect_special_result(sql: Option<&str>, columns: &[String]) -> SpecialResult
             // many columns; flattening those cells into a plan tree yields a
             // meaningless one-value-per-line list, so show it as a normal grid.
             // `columns` is only empty before a result exists.
-            if columns.len() > 1 {
+            if columns.len() > 1 && !crate::explain_plan::is_a_tree_in_columns(columns) {
                 return SpecialResult::None;
             }
             return SpecialResult::ExplainPlan;
@@ -3313,10 +3407,16 @@ impl ResultView {
 
         cx.spawn_in(window, async move |this, cx| {
             let outcome = task.await;
+            let notes = store
+                .read_with(cx, |store, _| store.last_notes(conn_id))
+                .unwrap_or_default();
             this.update(cx, |this, cx| {
                 this.is_loading = false;
                 match outcome {
-                    Ok(result) => this.set_result(result, cx),
+                    Ok(result) => {
+                        this.set_result(result, cx);
+                        this.show_notes(&notes, cx);
+                    }
                     Err(err) => this.set_error(format_query_error(&err), cx),
                 }
             })
@@ -3794,6 +3894,14 @@ impl ResultView {
         self.statement_edge = edge;
     }
 
+    /// Shows beside the number of rows what the driver said about them.
+    pub fn show_notes(&mut self, notes: &[String], cx: &mut Context<Self>) {
+        if !notes.is_empty() {
+            self.status_message = Some(notes.join(" "));
+            cx.notify();
+        }
+    }
+
     fn set_base_sql(&mut self, base_sql: String, cx: &App) {
         self.base_sql_may_write = crate::store::may_change_something(self.driver(cx), &base_sql);
         self.base_sql = Some(base_sql);
@@ -3832,6 +3940,8 @@ impl ResultView {
         self.reset_special_view();
         self.error = None;
         self.cancelled = None;
+        // What was said about the rows that are being replaced.
+        self.status_message = None;
         self.loaded_rows = 0;
         self.is_loading = true;
         cx.notify();
@@ -3855,6 +3965,9 @@ impl ResultView {
                 };
                 match task.await {
                     Ok(batch) => {
+                        let notes = store
+                            .read_with(cx, |store, _| store.last_notes(connection_id))
+                            .unwrap_or_default();
                         // A newer fill (a re-run, a page-size change, or a query
                         // dispatched straight into this view) may have started
                         // and cancelled this one while the batch was in flight.
@@ -3865,7 +3978,10 @@ impl ResultView {
                         }
                         let fetched = batch.rows.len();
                         if this
-                            .update(cx, |view, cx| view.append_batch(batch, cx))
+                            .update(cx, |view, cx| {
+                                view.append_batch(batch, cx);
+                                view.show_notes(&notes, cx);
+                            })
                             .is_err()
                         {
                             break;
@@ -3899,7 +4015,13 @@ impl ResultView {
             self.add_history_page_time(id, batch.execution_time_ms);
         }
         match &mut self.result {
-            Some(existing) => Arc::make_mut(existing).rows.extend(batch.rows),
+            Some(existing) => {
+                let known_columns = existing.columns.len();
+                add_page(Arc::make_mut(existing), batch);
+                if existing.columns.len() != known_columns {
+                    self.recompute_layout();
+                }
+            }
             None => {
                 self.result = Some(Arc::new(batch));
                 self.recompute_layout();
@@ -4323,12 +4445,16 @@ impl ResultView {
                 let (columns, fks) = futures::join!(col_task, fk_task);
                 this.update(cx, |this, cx| {
                     let all_cols = columns.unwrap_or_default();
-                    let keys = all_cols
-                        .iter()
-                        .filter(|col| col.column_key.as_deref() == Some("PRI"))
-                        .map(|col| col.name.clone())
-                        .collect::<Vec<_>>();
-                    this.primary_key_columns = Some(keys);
+                    this.primary_key_columns = Some(row_address(
+                        this.driver(cx),
+                        this.base_sql.as_deref().unwrap_or_default(),
+                        this.table_name.as_deref().unwrap_or_default(),
+                        &all_cols,
+                        this.result
+                            .as_ref()
+                            .map(|result| result.columns.as_slice())
+                            .unwrap_or_default(),
+                    ));
                     // Keyed by RESULT column index and matched by name. The
                     // table's column order is not the statement's, so keying
                     // this by the position describe_table returned put the
@@ -5581,6 +5707,22 @@ impl ResultView {
         let mut deleted: Vec<usize> = self.deleted_rows.iter().copied().collect();
         deleted.sort_unstable();
 
+        if matches!(driver, DatabaseDriver::SurrealDb | DatabaseDriver::Etcd) {
+            let changes = PendingChanges {
+                columns: &result.columns,
+                rows: &result.rows,
+                edits: &edits,
+                deleted: &deleted,
+                added: &self.added_rows,
+            };
+            return if driver == DatabaseDriver::Etcd {
+                etcd_statements(&changes)
+            } else {
+                let kinds = self.column_infos.as_deref().unwrap_or_default();
+                surrealql_statements(table.table_name(), kinds, &changes)
+            };
+        }
+
         let updates = build_pending_updates(
             driver,
             table,
@@ -5621,6 +5763,26 @@ impl ResultView {
             }
         };
 
+        let driver = self.driver(cx);
+        if self.transaction_mode == TransactionMode::Manual && driver == DatabaseDriver::Etcd {
+            self.status_message = Some(
+                "The commands of etcd run one by one and cannot be staged: choose Auto to write them."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        if self.transaction_mode == TransactionMode::Manual
+            && matches!(driver, DatabaseDriver::StarRocks | DatabaseDriver::Doris)
+        {
+            self.status_message = Some(format!(
+                "{driver} does not keep changes of rows in a transaction, so they cannot be staged: choose Auto to write them."
+            ));
+            cx.notify();
+            return;
+        }
+
         // Manual mode does not touch the database here; it stages the SQL so the
         // grid keeps showing the pending highlights until an explicit Commit.
         if self.transaction_mode == TransactionMode::Manual {
@@ -5654,8 +5816,12 @@ impl ResultView {
             .pending_edits
             .values()
             .any(|edit| matches!(edit.new_value, CellValue::Default));
-        let refresh =
-            !self.deleted_rows.is_empty() || !self.added_rows.is_empty() || has_default_edit;
+        // A key of etcd has another revision after every write, and the next edit is
+        // written only over the revision that the grid knows.
+        let refresh = !self.deleted_rows.is_empty()
+            || !self.added_rows.is_empty()
+            || has_default_edit
+            || driver == DatabaseDriver::Etcd;
 
         cx.spawn_in(window, async move |this, cx| {
             for sql in statements {
@@ -5962,6 +6128,13 @@ impl ResultView {
         if result.rows.is_empty() {
             return String::new();
         }
+        if driver == DatabaseDriver::Couchbase {
+            let table = driver.quote_identifier(table);
+            return NewDocument::from_result(result)
+                .into_iter()
+                .map(|document| format!("{};\n", couchbase::insert_statement(&table, &[document])))
+                .collect();
+        }
         let cols = result
             .columns
             .iter()
@@ -5988,6 +6161,15 @@ impl ResultView {
     ) -> String {
         if result.rows.is_empty() {
             return String::new();
+        }
+        // They take one row after `VALUES`.
+        if matches!(driver, DatabaseDriver::Oracle | DatabaseDriver::SapHana) {
+            return Self::export_sql_insert(result, table, driver);
+        }
+        if driver == DatabaseDriver::Couchbase {
+            let documents = NewDocument::from_result(result);
+            let table = driver.quote_identifier(table);
+            return format!("{};\n", couchbase::insert_statement(&table, &documents));
         }
         let cols = result
             .columns
@@ -6346,11 +6528,31 @@ impl ResultView {
             return None;
         }
 
+        let names: Vec<String> = columns
+            .iter()
+            .filter_map(|col_idx| result.columns.get(*col_idx).cloned())
+            .collect();
+        // What was edited since is in the cells alone.
+        let raw_documents = result
+            .raw_documents
+            .as_ref()
+            .filter(|documents| documents.len() == result.rows.len())
+            .and_then(|documents| {
+                rows.iter()
+                    .map(|abs_idx| {
+                        let is_unchanged = columns
+                            .iter()
+                            .all(|col_idx| self.pending_cell_value(*abs_idx, *col_idx).is_none());
+                        is_unchanged
+                            .then(|| documents.get(*abs_idx))
+                            .flatten()
+                            .and_then(|document| couchbase::only_fields(document, &names))
+                    })
+                    .collect::<Option<Vec<String>>>()
+            });
+
         Some(QueryResult {
-            columns: columns
-                .iter()
-                .filter_map(|col_idx| result.columns.get(*col_idx).cloned())
-                .collect(),
+            columns: names,
             rows: rows
                 .into_iter()
                 .map(|abs_idx| {
@@ -6363,7 +6565,7 @@ impl ResultView {
             rows_affected: 0,
             execution_time_ms: 0,
             timing: None,
-            raw_documents: None,
+            raw_documents,
         })
     }
 
@@ -12254,6 +12456,19 @@ fn is_sql_number(text: &str) -> bool {
     seen_digit
 }
 
+/// The key of the only document that an edit is meant for, where the database takes
+/// documents by their keys. It is text even when it reads as a number.
+fn document_key(driver: DatabaseDriver, key: &[(String, Option<String>)]) -> Option<&str> {
+    match key {
+        [(column, Some(value))]
+            if driver == DatabaseDriver::Couchbase && column == couchbase::KEY_COLUMN =>
+        {
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
 // Builds an `UPDATE table SET col = value WHERE <key predicate>` statement. Pure
 // and side-effect free so it can be unit tested. The caller must ensure the key
 // predicate uniquely identifies the row.
@@ -12264,6 +12479,21 @@ fn build_update_sql<'a>(
     new_value: &CellValue,
     key_columns: &[(String, Option<String>)],
 ) -> String {
+    let table = table.into();
+    if let Some(key) = document_key(driver, key_columns) {
+        let table = driver.quote_table(table);
+        let statement = match new_value {
+            CellValue::Null => couchbase::update_statement(&table, set_column, None, key),
+            CellValue::Text(text) => {
+                couchbase::update_statement(&table, set_column, Some(text), key)
+            }
+            // A field of a document has no default but not to be there.
+            CellValue::Default | CellValue::Untouched => {
+                couchbase::unset_statement(&table, set_column, key)
+            }
+        };
+        return format!("-- name: UpdateResultCell :exec\n{statement}");
+    }
     let predicate: Vec<String> = key_columns
         .iter()
         .map(|(col, value)| match value {
@@ -12353,6 +12583,11 @@ fn build_delete_sql<'a>(
     table: impl Into<TableName<'a>>,
     key_columns: &[(String, Option<String>)],
 ) -> String {
+    let table = table.into();
+    if let Some(key) = document_key(driver, key_columns) {
+        let statement = couchbase::delete_statement(&driver.quote_table(table), key);
+        return format!("-- name: DeleteResultRow :exec\n{statement}");
+    }
     let predicate: Vec<String> = key_columns
         .iter()
         .map(|(col, value)| match value {
@@ -12386,6 +12621,11 @@ fn build_pending_deletes<'a>(
     if deleted.is_empty() {
         return Ok(Vec::new());
     }
+    if driver == DatabaseDriver::QuestDb {
+        return Err(
+            "Edit kept in grid: QuestDB cannot delete rows, only whole partitions.".to_string(),
+        );
+    }
     if primary_key_columns.is_empty() {
         return Err(
             "Edit kept in grid: this table has no primary key to target a single row.".to_string(),
@@ -12411,6 +12651,26 @@ fn build_insert_sql<'a>(
     columns: &[String],
     values: &[CellValue],
 ) -> String {
+    if driver == DatabaseDriver::Couchbase {
+        let mut document = NewDocument::default();
+        for (column, value) in columns.iter().zip(values) {
+            let value = match value {
+                CellValue::Untouched | CellValue::Default => continue,
+                CellValue::Null => None,
+                CellValue::Text(text) => Some(text.clone()),
+            };
+            if column == couchbase::KEY_COLUMN {
+                document.key = value;
+            } else {
+                document.fields.push((column.clone(), value));
+            }
+        }
+        let table = driver.quote_table(table);
+        return format!(
+            "-- name: InsertResultRow :exec\n{}",
+            couchbase::insert_statement(&table, &[document])
+        );
+    }
     let mut column_list: Vec<String> = Vec::with_capacity(columns.len());
     let mut value_list: Vec<String> = Vec::with_capacity(columns.len());
     for (idx, column) in columns.iter().enumerate() {
@@ -12420,6 +12680,20 @@ fn build_insert_sql<'a>(
         }
         column_list.push(driver.quote_identifier(column));
         value_list.push(sql_value_literal(value, driver));
+    }
+    // None of them has a row of defaults only, and one column that says so is enough.
+    if column_list.is_empty()
+        && matches!(
+            driver,
+            DatabaseDriver::Oracle
+                | DatabaseDriver::SapHana
+                | DatabaseDriver::StarRocks
+                | DatabaseDriver::Doris
+        )
+        && let Some(column) = columns.first()
+    {
+        column_list.push(driver.quote_identifier(column));
+        value_list.push("DEFAULT".to_string());
     }
     if column_list.is_empty() {
         let body = driver.default_row_values();
@@ -12440,6 +12714,152 @@ fn build_insert_sql<'a>(
 // a re-inserted unique key cannot collide with a row about to be removed; then
 // UPDATE on the surviving loaded rows; then INSERT of the new rows last. Pure so
 // the shipped ordering is the tested ordering.
+struct PendingChanges<'a> {
+    columns: &'a [String],
+    rows: &'a [Vec<Option<String>>],
+    edits: &'a [((usize, usize), CellValue)],
+    deleted: &'a [usize],
+    added: &'a [Vec<CellValue>],
+}
+
+impl PendingChanges<'_> {
+    fn cell(&self, row: usize, column: &str) -> Result<&str, String> {
+        let position = self
+            .columns
+            .iter()
+            .position(|name| name == column)
+            .ok_or_else(|| {
+                format!("Edit kept in grid: the column {column} is not in the result.")
+            })?;
+        self.rows
+            .get(row)
+            .and_then(|cells| cells.get(position)?.as_deref())
+            .ok_or_else(|| "Edit kept in grid: row is no longer in the result.".to_string())
+    }
+
+    fn column(&self, position: usize) -> Result<&str, String> {
+        self.columns
+            .get(position)
+            .map(String::as_str)
+            .ok_or_else(|| "Edit kept in grid: column is not in the result.".to_string())
+    }
+}
+
+fn surrealql_value(value: &CellValue) -> surrealql::NewValue<'_> {
+    match value {
+        CellValue::Null => surrealql::NewValue::Null,
+        CellValue::Default | CellValue::Untouched => surrealql::NewValue::Default,
+        CellValue::Text(text) => surrealql::NewValue::Text(text),
+    }
+}
+
+/// A record is changed by its id, and every value is written by the type of its column.
+fn surrealql_statements(
+    table: &str,
+    kinds: &[ColumnInfo],
+    changes: &PendingChanges<'_>,
+) -> Result<Vec<String>, String> {
+    const ID: &str = "id";
+    let kind_of = |name: &str| {
+        kinds
+            .iter()
+            .find(|column| column.name == name)
+            .map(|column| column.data_type.as_str())
+    };
+    let mut deletes = Vec::new();
+    for row in changes.deleted {
+        deletes.push(surrealql::delete_statement(changes.cell(*row, ID)?));
+    }
+    let mut updates = Vec::new();
+    for ((row, position), value) in changes.edits {
+        let column = changes.column(*position)?;
+        let kind = match kind_of(column) {
+            Some(kind) => kind,
+            // The type of a value that is there would have to be guessed.
+            None if changes.cell(*row, column).is_ok() => {
+                return Err(format!(
+                    "Edit kept in grid: the type of {column} is not known; change it in the console."
+                ));
+            }
+            None => "",
+        };
+        let statement = surrealql::update_statement(
+            changes.cell(*row, ID)?,
+            column,
+            kind,
+            surrealql_value(value),
+        )
+        .map_err(|problem| format!("Edit kept in grid: {column}: {problem}"))?;
+        updates.push(statement);
+    }
+    let mut creates = Vec::new();
+    for row in changes.added {
+        let values: Vec<(&str, &str, surrealql::NewValue<'_>)> = changes
+            .columns
+            .iter()
+            .zip(row)
+            .map(|(name, value)| {
+                (
+                    name.as_str(),
+                    kind_of(name).unwrap_or_default(),
+                    surrealql_value(value),
+                )
+            })
+            .collect();
+        let statement = surrealql::create_statement(table, &values)
+            .map_err(|problem| format!("Edit kept in grid: {problem}"))?;
+        creates.push(statement);
+    }
+    Ok(combine_row_statements(deletes, updates, creates))
+}
+
+/// A key is written or deleted only if it still has the revision that the grid shows.
+fn etcd_statements(changes: &PendingChanges<'_>) -> Result<Vec<String>, String> {
+    let revision = "mod_revision";
+    let mut deletes = Vec::new();
+    for row in changes.deleted {
+        deletes.push(etcd::delete_statement(
+            changes.cell(*row, "key")?,
+            changes.cell(*row, revision)?,
+        ));
+    }
+    let mut updates = Vec::new();
+    for ((row, position), value) in changes.edits {
+        if changes.column(*position)? != "value" {
+            return Err("Edit kept in grid: only the value of a key can be changed.".to_string());
+        }
+        let CellValue::Text(value) = value else {
+            return Err(
+                "Edit kept in grid: a key always has a value, which may be empty.".to_string(),
+            );
+        };
+        updates.push(etcd::update_statement(
+            changes.cell(*row, "key")?,
+            changes.cell(*row, revision)?,
+            value,
+        ));
+    }
+    let mut creates = Vec::new();
+    for row in changes.added {
+        let typed = |column: &str| {
+            let position = changes.columns.iter().position(|name| name == column)?;
+            match row.get(position)? {
+                CellValue::Text(text) => Some(text.as_str()),
+                _ => None,
+            }
+        };
+        let key = typed("key")
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| "Edit kept in grid: a new row needs a key.".to_string())?;
+        creates.push(etcd::create_statement(
+            key,
+            typed("value").unwrap_or_default(),
+            typed("lease"),
+        ));
+    }
+    Ok(combine_row_statements(deletes, updates, creates))
+}
+
 fn combine_row_statements(
     mut deletes: Vec<String>,
     updates: Vec<String>,
@@ -12454,12 +12874,18 @@ fn combine_row_statements(
 // applies them atomically. Each statement keeps its `-- name:` marker; a
 // trailing semicolon separates them.
 fn wrap_in_transaction(statements: &[String], driver: DatabaseDriver) -> String {
-    let mut out = format!("{};\n", driver.begin_transaction_statement());
+    // A block is one statement, with no `;` after its first word.
+    let is_a_block = matches!(
+        driver,
+        DatabaseDriver::Databricks | DatabaseDriver::Oracle | DatabaseDriver::SapHana
+    );
+    let separator = if is_a_block { "\n" } else { ";\n" };
+    let mut out = format!("{}{separator}", driver.begin_transaction_statement());
     for statement in statements {
         out.push_str(statement);
         out.push_str(";\n");
     }
-    out.push_str("COMMIT;");
+    out.push_str(if is_a_block { "END;" } else { "COMMIT;" });
     out
 }
 
@@ -12925,6 +13351,93 @@ mod tests {
         assert_eq!(
             wrap_in_transaction(&statements, DatabaseDriver::MySQL),
             "BEGIN;\nDELETE FROM [orders];\nCOMMIT;"
+        );
+    }
+
+    #[test]
+    fn a_document_of_couchbase_is_edited_by_its_key() {
+        let driver = DatabaseDriver::Couchbase;
+        let columns = [couchbase::KEY_COLUMN.to_string(), "name".to_string()];
+        let rows = [vec![Some("42".to_string()), Some("Ann".to_string())]];
+        let key = [couchbase::KEY_COLUMN.to_string()];
+        let update = |value: CellValue| {
+            build_pending_updates(driver, "people", &columns, &key, &rows, &[((0, 1), value)])
+                .expect("the row has a key")
+                .remove(0)
+        };
+        assert_eq!(
+            update(CellValue::Text("Zoë".to_string())),
+            "-- name: UpdateResultCell :exec\nUPDATE `people` USE KEYS '42' SET `name` = 'Zoë'"
+        );
+        assert_eq!(
+            update(CellValue::Default),
+            "-- name: UpdateResultCell :exec\nUPDATE `people` USE KEYS '42' UNSET `name`"
+        );
+        assert_eq!(
+            build_pending_deletes(driver, "people", &columns, &key, &rows, &[0]),
+            Ok(vec![
+                "-- name: DeleteResultRow :exec\nDELETE FROM `people` USE KEYS '42'".to_string()
+            ])
+        );
+        assert_eq!(
+            build_insert_sql(
+                driver,
+                "people",
+                &columns,
+                &[CellValue::Untouched, CellValue::Text("7".to_string())]
+            ),
+            "-- name: InsertResultRow :exec\nINSERT INTO `people` (KEY, VALUE) VALUES (UUID(), {'name': 7})"
+        );
+    }
+
+    #[test]
+    fn staged_edits_of_databricks_are_one_statement() {
+        assert_eq!(
+            wrap_in_transaction(
+                &["DELETE FROM t WHERE a = 1".to_string()],
+                DatabaseDriver::Databricks
+            ),
+            "BEGIN ATOMIC\nDELETE FROM t WHERE a = 1;\nEND;"
+        );
+    }
+
+    #[test]
+    fn staged_edits_of_oracle_and_sap_hana_are_one_block() {
+        let statements = [
+            "DELETE FROM \"T\" WHERE \"A\" = 1".to_string(),
+            "UPDATE \"T\" SET \"B\" = 'x' WHERE \"A\" = 2".to_string(),
+        ];
+        for (driver, opening) in [
+            (DatabaseDriver::Oracle, "BEGIN"),
+            (DatabaseDriver::SapHana, "DO BEGIN"),
+        ] {
+            assert_eq!(
+                wrap_in_transaction(&statements, driver),
+                format!(
+                    "{opening}\nDELETE FROM \"T\" WHERE \"A\" = 1;\n\
+                     UPDATE \"T\" SET \"B\" = 'x' WHERE \"A\" = 2;\nEND;"
+                )
+            );
+            assert_eq!(
+                build_insert_sql(driver, "T", &["A".to_string(), "B".to_string()], &[]),
+                "-- name: InsertResultRow :exec\nINSERT INTO \"T\" (\"A\") VALUES (DEFAULT)"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_are_copied_for_oracle_one_statement_each() {
+        let result = QueryResult {
+            columns: vec!["A".to_string()],
+            rows: vec![vec![Some("1".to_string())], vec![None]],
+            rows_affected: 2,
+            execution_time_ms: 0,
+            timing: None,
+            raw_documents: None,
+        };
+        assert_eq!(
+            ResultView::export_sql_multi_insert(&result, "T", DatabaseDriver::Oracle),
+            "INSERT INTO \"T\" (\"A\") VALUES (1);\nINSERT INTO \"T\" (\"A\") VALUES (NULL);\n"
         );
     }
 
@@ -13609,6 +14122,142 @@ mod tests {
         );
     }
 
+    fn document_page(
+        columns: &[&str],
+        rows: &[&[Option<&str>]],
+        documents: &[&str],
+    ) -> QueryResult {
+        QueryResult {
+            columns: columns.iter().map(|column| column.to_string()).collect(),
+            rows: rows
+                .iter()
+                .map(|row| row.iter().map(|cell| cell.map(str::to_string)).collect())
+                .collect(),
+            rows_affected: 0,
+            execution_time_ms: 0,
+            timing: None,
+            raw_documents: Some(documents.iter().map(|text| text.to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn the_next_page_of_documents_goes_under_the_right_columns() {
+        let mut result = document_page(&["id", "name"], &[&[Some("1"), Some("a")]], &["{}"]);
+        let page = document_page(
+            &["id", "age", "name"],
+            &[&[Some("2"), Some("5"), Some("b")]],
+            &["{}"],
+        );
+        add_page(&mut result, page);
+        assert_eq!(result.columns, ["id", "name", "age"]);
+        let cell = |text: &str| Some(text.to_string());
+        assert_eq!(result.rows[0], [cell("1"), cell("a"), None]);
+        assert_eq!(result.rows[1], [cell("2"), cell("b"), cell("5")]);
+        assert_eq!(
+            result.raw_documents.map(|documents| documents.len()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn couchbase_documents_are_exported_as_they_were_read() {
+        let result = document_page(
+            &["META().id", "code", "gone"],
+            &[&[Some("k"), Some("123"), None]],
+            &[r#"{"META().id": "k", "code": "123", "gone": null}"#],
+        );
+        let expected =
+            "INSERT INTO `t` (KEY, VALUE) VALUES ('k', {\"code\":\"123\",\"gone\":null});\n";
+        assert_eq!(
+            ResultView::export_sql_insert(&result, "t", DatabaseDriver::Couchbase),
+            expected
+        );
+        assert_eq!(
+            ResultView::export_sql_multi_insert(&result, "t", DatabaseDriver::Couchbase),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_duckdb_table_without_a_key_is_edited_by_its_row_id() {
+        let column = |name: &str| ColumnInfo {
+            name: name.to_string(),
+            data_type: "INTEGER".to_string(),
+            is_nullable: true,
+            column_key: None,
+            default_value: None,
+            extra: String::new(),
+        };
+        let address = |sql: &str, table_columns: &[ColumnInfo], result_columns: &[&str]| {
+            let result_columns: Vec<String> = result_columns
+                .iter()
+                .map(|column| column.to_string())
+                .collect();
+            row_address(
+                DatabaseDriver::DuckDb,
+                sql,
+                "orders",
+                table_columns,
+                &result_columns,
+            )
+        };
+        let with_row_id = "SELECT rowid, * FROM orders";
+        let result = ["rowid", "total"];
+        assert_eq!(
+            address(with_row_id, &[column("total")], &result),
+            ["rowid".to_string()]
+        );
+        let nothing: [String; 0] = [];
+        assert_eq!(
+            address("SELECT * FROM orders", &[column("total")], &["total"]),
+            nothing
+        );
+        assert_eq!(
+            address(with_row_id, &[column("RowId"), column("total")], &result),
+            nothing,
+            "the table has a column of that name itself"
+        );
+        assert_eq!(address(with_row_id, &[], &result), nothing);
+        assert_eq!(
+            address(
+                "SELECT 0 AS rowid, * FROM orders",
+                &[column("total")],
+                &result
+            ),
+            nothing,
+            "every edit would go to the first row"
+        );
+        assert_eq!(
+            address(with_row_id, &[column("total")], &["rowid", "rowid"]),
+            nothing
+        );
+    }
+
+    #[test]
+    fn a_primary_key_is_no_address_where_the_query_puts_something_else_there() {
+        let key = ColumnInfo {
+            name: "id".to_string(),
+            data_type: "int".to_string(),
+            is_nullable: false,
+            column_key: Some("PRI".to_string()),
+            default_value: None,
+            extra: String::new(),
+        };
+        let result = ["id".to_string()];
+        let address = |sql: &str| {
+            row_address(
+                DatabaseDriver::MySQL,
+                sql,
+                "orders",
+                std::slice::from_ref(&key),
+                &result,
+            )
+        };
+        assert_eq!(address("SELECT id FROM orders"), ["id".to_string()]);
+        assert_eq!(address(""), ["id".to_string()], "nothing says otherwise");
+        assert!(address("SELECT 0 AS id, note FROM orders").is_empty());
+    }
+
     #[test]
     fn build_pending_updates_rejects_empty_primary_key() {
         let columns = vec!["id".to_string(), "name".to_string()];
@@ -13771,6 +14420,20 @@ mod tests {
     }
 
     #[test]
+    fn a_row_of_questdb_is_not_deleted_and_the_reader_is_told() {
+        let refusal = build_pending_deletes(
+            DatabaseDriver::QuestDb,
+            "trades",
+            &["ts".to_string()],
+            &["ts".to_string()],
+            &[vec![Some("2026-01-01".to_string())]],
+            &[0],
+        )
+        .expect_err("it has no DELETE");
+        assert!(refusal.contains("cannot delete rows"), "{refusal}");
+    }
+
+    #[test]
     fn build_pending_deletes_emits_one_delete_per_row_in_order() {
         let columns = vec!["id".to_string(), "name".to_string()];
         let rows = vec![
@@ -13824,6 +14487,128 @@ mod tests {
         )
         .expect_err("no primary key must be rejected");
         assert!(err.contains("no primary key"));
+    }
+
+    #[test]
+    fn a_record_of_surrealdb_is_changed_by_its_id_and_the_types_of_its_columns() {
+        let column = |name: &str, data_type: &str| ColumnInfo {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            is_nullable: true,
+            column_key: None,
+            default_value: None,
+            extra: String::new(),
+        };
+        let kinds = [
+            column("id", "record<person>"),
+            column("code", "string"),
+            column("boss", "option<record<person>>"),
+            column("extra", "object"),
+        ];
+        let columns = ["id", "code", "boss", "extra"].map(str::to_string);
+        let rows = [
+            vec![Some("person:1".to_string()), None, None, None],
+            vec![Some("person:2".to_string()), None, None, None],
+        ];
+        let edits = [
+            ((0, 1), CellValue::Text("007".to_string())),
+            ((0, 2), CellValue::Text("person:2".to_string())),
+        ];
+        let added = [vec![
+            CellValue::Untouched,
+            CellValue::Text("5".to_string()),
+            CellValue::Null,
+            CellValue::Untouched,
+        ]];
+        let changes = PendingChanges {
+            columns: &columns,
+            rows: &rows,
+            edits: &edits,
+            deleted: &[1],
+            added: &added,
+        };
+        assert_eq!(
+            surrealql_statements("person", &kinds, &changes).expect("the statements"),
+            [
+                "-- name: DeleteResultRow :exec\nDELETE r'person:2'",
+                "-- name: UpdateResultCell :exec\nIF record::exists(r'person:1') { UPDATE ONLY r'person:1' SET `code` = '007' } ELSE { THROW 'The record is gone' }",
+                "-- name: UpdateResultCell :exec\nIF record::exists(r'person:1') { UPDATE ONLY r'person:1' SET `boss` = r'person:2' } ELSE { THROW 'The record is gone' }",
+                "-- name: InsertResultRow :exec\nCREATE `person` SET `code` = '5', `boss` = NONE",
+            ]
+        );
+        let nested = [((0, 3), CellValue::Text("{}".to_string()))];
+        let note = surrealql_statements(
+            "person",
+            &kinds,
+            &PendingChanges {
+                edits: &nested,
+                ..changes
+            },
+        )
+        .expect_err("what is nested has types the grid does not know");
+        assert!(note.contains("console"), "{note}");
+        let seen = [vec![
+            Some("person:1".to_string()),
+            Some("2026-01-02T03:04:05Z".to_string()),
+            None,
+            None,
+        ]];
+        let edits = [((0, 1), CellValue::Text("tomorrow".to_string()))];
+        let changes = PendingChanges {
+            rows: &seen,
+            edits: &edits,
+            ..changes
+        };
+        surrealql_statements("person", &[], &changes)
+            .expect_err("nobody said that the text is a date");
+    }
+
+    #[test]
+    fn a_key_of_etcd_is_written_over_the_revision_that_was_read() {
+        let columns = [
+            "key",
+            "value",
+            "version",
+            "create_revision",
+            "mod_revision",
+            "lease",
+        ]
+        .map(str::to_string);
+        let row = |key: &str, revision: &str| -> Vec<Option<String>> {
+            [key, "v", "1", "2", revision]
+                .into_iter()
+                .map(|cell| Some(cell.to_string()))
+                .chain([None])
+                .collect()
+        };
+        let rows = [row("/a/x", "7"), row("/a/y z", "9")];
+        let edits = [((0, 1), CellValue::Text("new value".to_string()))];
+        let mut new_row = vec![CellValue::Untouched; 6];
+        new_row[0] = CellValue::Text("/a/n".to_string());
+        let added = [new_row];
+        let changes = PendingChanges {
+            columns: &columns,
+            rows: &rows,
+            edits: &edits,
+            deleted: &[1],
+            added: &added,
+        };
+        assert_eq!(
+            etcd_statements(&changes).expect("the commands"),
+            [
+                "del \"/a/y z\" --if-mod-revision 9",
+                "put /a/x \"new value\" --ignore-lease --if-mod-revision 7",
+                "put /a/n \"\" --if-mod-revision 0",
+            ]
+        );
+        let renamed = [((0, 0), CellValue::Text("/a/z".to_string()))];
+        assert!(
+            etcd_statements(&PendingChanges {
+                edits: &renamed,
+                ..changes
+            })
+            .is_err()
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use sqlx::AssertSqlSafe;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlSslMode};
 use sqlx::{Column as _, Connection as _, Row as _, TypeInfo as _};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::MAX_RESULT_ROWS;
@@ -14,8 +14,9 @@ use crate::MAX_RESULT_ROWS;
 use crate::connection::{ConnectionConfig, DatabaseDriver, SslMode};
 use crate::interrupt::{
     BETWEEN_LOOKS, CONTROL_TIMEOUT, HOW_LONG_TO_LOOK_FOR_THE_STATEMENT, Interrupt, Interrupted,
-    RunningGuard, StatementCancelled, StatementTracker, tag_comment,
+    RunningGuard, StatementCancelled, StatementTracker, is_interruption, tag_comment,
 };
+use crate::mysql_family::{self, NamedRow, RunningThread, Server, ServerSession};
 use crate::provider::DbProvider;
 use crate::schema::{
     CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo,
@@ -58,9 +59,11 @@ enum WhatItDoesToTheTransaction {
 /// everything but name, and one nothing would otherwise be watching.
 fn what_it_does_to_the_transaction(sql: &str) -> WhatItDoesToTheTransaction {
     let words = words_of(sql);
-    if words == "BEGIN"
-        || words == "BEGIN WORK"
-        || starts_the_statement(&words, "START TRANSACTION")
+    if matches!(
+        words.as_str(),
+        // The last two are TiDB's.
+        "BEGIN" | "BEGIN WORK" | "BEGIN PESSIMISTIC" | "BEGIN OPTIMISTIC"
+    ) || starts_the_statement(&words, "START TRANSACTION")
         || turns_this_session_autocommit_off(&words)
     {
         return WhatItDoesToTheTransaction::Opens;
@@ -190,8 +193,15 @@ fn is_a_read_query(sql: &str) -> bool {
 }
 
 pub struct MySqlProvider {
-    /// MySQL itself or MariaDB, whose information schema differs in places.
+    /// What the connection was saved as.
     driver: DatabaseDriver,
+    /// What answers on it, which need not be the same.
+    server: Server,
+    /// Where the pool's connection is, for a server whose list of running statements
+    /// may leave out the comment that marks one.
+    pool_session: Arc<Mutex<Option<ServerSession>>>,
+    /// The same of the connection a transaction is held on.
+    held_session: Mutex<Option<ServerSession>>,
     pool: RwLock<MySqlPool>,
     connect_options: MySqlConnectOptions,
     // Serializes every DB operation on the provider. The pool is already
@@ -342,9 +352,13 @@ pub(crate) fn mysql_connect_options(config: &ConnectionConfig) -> MySqlConnectOp
         .host(&config.host)
         .port(config.port)
         .username(&config.username)
-        .password(&config.password)
         .database(config.database.as_deref().unwrap_or(""))
         .ssl_mode(mysql_ssl_mode(config.ssl_mode));
+    // An empty password is still one to the driver, and the server refuses it for a
+    // user that has none.
+    if !config.password.is_empty() {
+        opts = opts.password(&config.password);
+    }
     if let Some(ca_path) = &config.ssl_ca_path {
         opts = opts.ssl_ca(ca_path);
     }
@@ -357,23 +371,179 @@ pub(crate) fn mysql_connect_options(config: &ConnectionConfig) -> MySqlConnectOp
     opts
 }
 
+/// Codes of a refusal that has to do with who connects and to what, and nothing with
+/// the settings sent on connecting. Trying again would only count as a failed login.
+const REFUSED_FOR_GOOD: &[u16] = &[1040, 1044, 1045, 1049, 1129, 1130, 1203, 1226, 1862];
+
+/// How long the server may take to say what it is.
+const IDENTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn pool_options(server: Server, session: &Arc<Mutex<Option<ServerSession>>>) -> MySqlPoolOptions {
+    let options = MySqlPoolOptions::new().max_connections(1);
+    if server != Server::SingleStore {
+        return options;
+    }
+    let session = session.clone();
+    options.after_connect(move |connection, _| {
+        let session = session.clone();
+        Box::pin(async move {
+            let opened = settle_a_singlestore_session(connection).await;
+            *session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = opened;
+            Ok(())
+        })
+    })
+}
+
+/// Has vectors sent as text, which they are not by default, and asks where the session
+/// is. A server too old for either is used without.
+async fn settle_a_singlestore_session(
+    connection: &mut sqlx::MySqlConnection,
+) -> Option<ServerSession> {
+    if let Err(error) = sqlx::raw_sql("SET vector_type_project_format = JSON")
+        .execute(&mut *connection)
+        .await
+    {
+        log::debug!("the server does not say vectors as text: {error:#}");
+    }
+    match sqlx::raw_sql("SELECT AGGREGATOR_ID(), CONNECTION_ID()")
+        .fetch_one(&mut *connection)
+        .await
+    {
+        Ok(row) => Some(ServerSession {
+            node: cell_text(&row, 0)?,
+            id: cell_text(&row, 1)?,
+        }),
+        Err(error) => {
+            log::debug!("the server does not say which session this is: {error:#}");
+            None
+        }
+    }
+}
+
+/// Asks the server what it is. `None` where it is MySQL or MariaDB or does not say.
+///
+/// `resembles_mysql_only` is for a server that refused what MySQL takes: only then are
+/// questions asked that MySQL answers with an error.
+async fn which_server(pool: &MySqlPool, resembles_mysql_only: bool) -> Option<Server> {
+    let answer = |sql: &'static str| async move {
+        match tokio::time::timeout(IDENTIFICATION_TIMEOUT, sqlx::raw_sql(sql).fetch_one(pool)).await
+        {
+            Ok(Ok(row)) => Some(row),
+            Ok(Err(error)) => {
+                log::debug!("asking the server what it is with `{sql}`: {error:#}");
+                None
+            }
+            Err(_) => None,
+        }
+    };
+    let (version, comment) = match answer("SELECT VERSION(), @@version_comment").await {
+        Some(row) => (
+            cell_text(&row, 0).unwrap_or_default(),
+            cell_text(&row, 1).unwrap_or_default(),
+        ),
+        None => Default::default(),
+    };
+    if let Some(server) = Server::from_version(&version, &comment) {
+        return Some(server);
+    }
+    for server in [Server::StarRocks, Server::SingleStore] {
+        let is_worth_asking = resembles_mysql_only
+            || (server == Server::StarRocks && Server::may_be_a_build_of_starrocks(&comment));
+        if is_worth_asking
+            && let Some(question) = server.telling_question()
+            && answer(question).await.is_some()
+        {
+            return Some(server);
+        }
+    }
+    None
+}
+
+/// Whether the server refused something other than the login itself.
+fn refused_the_settings(error: &sqlx::Error) -> bool {
+    let sqlx::Error::Database(database) = error else {
+        return false;
+    };
+    database
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .is_none_or(|error| !REFUSED_FOR_GOOD.contains(&error.number()))
+}
+
+/// Opens the pool with the settings that suit the server at the other end, which a
+/// connection saved as MySQL need not say.
+async fn open_the_pool(
+    options: MySqlConnectOptions,
+    expected: Server,
+    session: &Arc<Mutex<Option<ServerSession>>>,
+) -> sqlx::Result<(MySqlPool, MySqlConnectOptions, Server)> {
+    let open = |server: Server| {
+        let settled = server.session_settings(options.clone());
+        async move {
+            let pool = pool_options(server, session)
+                .connect_with(settled.clone())
+                .await?;
+            Ok::<_, sqlx::Error>((pool, settled))
+        }
+    };
+    let (opened_for, pool, settled, found) = match open(expected).await {
+        Ok((pool, settled)) => {
+            let found = which_server(&pool, false).await.unwrap_or(expected);
+            (expected, pool, settled, found)
+        }
+        Err(error) if expected.takes_the_settings_of_mysql() && refused_the_settings(&error) => {
+            let opened_for = Server::StarRocks;
+            let Ok((pool, settled)) = open(opened_for).await else {
+                return Err(error);
+            };
+            match which_server(&pool, true).await {
+                Some(found) if !found.takes_the_settings_of_mysql() => {
+                    (opened_for, pool, settled, found)
+                }
+                _ => {
+                    pool.close().await;
+                    return Err(error);
+                }
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if found != expected {
+        log::info!("the server behind a connection saved as {expected:?} is {found:?}");
+    }
+    let needs_no_other_session = found != Server::SingleStore
+        && found.takes_the_settings_of_mysql() == opened_for.takes_the_settings_of_mysql();
+    if found == opened_for || needs_no_other_session {
+        return Ok((pool, settled, found));
+    }
+    pool.close().await;
+    let (pool, settled) = open(found).await?;
+    Ok((pool, settled, found))
+}
+
 impl MySqlProvider {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
-        let opts = mysql_connect_options(config);
         // Single connection: `execute_query` relies on `USE` staying applied
         // for the query that follows it, which only holds when both run on the
         // same physical connection. The metadata queries are fully qualified,
         // so serializing them through one connection is acceptable for a
         // single-user GUI client.
-        let pool = MySqlPoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts.clone())
-            .await
-            .context("Failed to connect to MySQL")?;
+        let pool_session = Arc::new(Mutex::new(None));
+        let (pool, connect_options, server) = open_the_pool(
+            mysql_connect_options(config),
+            Server::of_driver(config.driver),
+            &pool_session,
+        )
+        .await
+        .with_context(|| format!("Failed to connect to {}", config.driver))?;
         Ok(Self {
             driver: config.driver,
+            server,
+            pool_session,
+            held_session: Mutex::new(None),
             pool: RwLock::new(pool),
-            connect_options: opts,
+            connect_options,
             op_lock: AsyncMutex::new(()),
             statements: StatementTracker::new(),
             held: AsyncMutex::new(None),
@@ -438,7 +608,7 @@ impl MySqlProvider {
         }
         // Must use the text protocol; MySQL rejects `USE` in the
         // prepared-statement protocol (error 1295).
-        let use_stmt = format!("USE `{}`", database.replace('`', "``"));
+        let use_stmt = format!("USE {}", self.server.quoted_database(database));
         within_a_round_trip(
             sqlx::raw_sql(AssertSqlSafe(use_stmt.as_str())).execute(&mut *connection),
         )
@@ -459,13 +629,14 @@ impl MySqlProvider {
     /// it would make the next pooled query skip a `USE` it still needs and run
     /// against whatever database the pool was last left on.
     async fn switch_the_held_connection_to(
+        &self,
         transaction: &mut HeldTransaction,
         database: &str,
     ) -> Result<()> {
         if !needs_a_switch(Some(transaction.database.as_str()), database) {
             return Ok(());
         }
-        let use_stmt = format!("USE `{}`", database.replace('`', "``"));
+        let use_stmt = format!("USE {}", self.server.quoted_database(database));
         tokio::time::timeout(
             ROW_FETCH_TIMEOUT,
             sqlx::raw_sql(AssertSqlSafe(use_stmt.as_str())).execute(&mut transaction.connection),
@@ -512,6 +683,10 @@ impl MySqlProvider {
             <sqlx::MySqlConnection as sqlx::Connection>::connect_with(&self.connect_options)
                 .await
                 .context("Failed to open a connection for the transaction")?;
+        if self.server == Server::SingleStore {
+            let session = settle_a_singlestore_session(&mut connection).await;
+            self.remember_the_held_session(session);
+        }
 
         // The one guard that survives the editor being killed. MySQL upstream
         // has no idle-transaction killer of its own -- `kill_idle_transaction`
@@ -525,7 +700,8 @@ impl MySqlProvider {
         // instead. The unit is seconds, and MySQL accepts 1..=31536000.
         // Nothing is set where no limit was asked for: the reader stepping
         // through a migration by hand has said they want none, and a value
-        // invented here would close their connection under them.
+        // invented here would close their connection under them. SingleStore knows
+        // the variable and does nothing with it.
         if let Some(abandoned_after) = abandoned_after {
             let seconds = abandoned_after.as_secs().clamp(1, 31_536_000);
             sqlx::raw_sql(AssertSqlSafe(
@@ -540,9 +716,11 @@ impl MySqlProvider {
             connection,
             database: String::new(),
         };
-        Self::switch_the_held_connection_to(&mut transaction, database).await?;
+        self.switch_the_held_connection_to(&mut transaction, database)
+            .await?;
         let answer = run_the_statement(
             &mut transaction.connection,
+            self.server,
             opening_statement,
             0,
             self.row_stall_limit,
@@ -563,6 +741,55 @@ impl MySqlProvider {
     fn release_the_transaction(&self, held: &mut Option<HeldTransaction>) {
         *held = None;
         self.remember_the_transaction_opened(None);
+    }
+
+    fn remember_the_held_session(&self, session: Option<ServerSession>) {
+        *self
+            .held_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = session;
+    }
+
+    /// The session a statement of the console runs on: that of the open transaction, or
+    /// the pool's.
+    fn running_session(&self) -> Option<ServerSession> {
+        let of = |session: &Mutex<Option<ServerSession>>| {
+            session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        if self.transaction_open_since().is_some() {
+            of(&self.held_session)
+        } else {
+            of(&self.pool_session)
+        }
+    }
+
+    /// What an error means to whoever waits for the statement.
+    ///
+    /// The servers that only resemble MySQL word the end of a stopped statement as they
+    /// like, some of them as a failure of the query, so there any refusal that follows
+    /// the request to stop is taken for its answer.
+    fn explained(&self, error: anyhow::Error, running: &RunningGuard<'_>) -> anyhow::Error {
+        let error = running.explained(error);
+        if !self.server.has_a_catalog_of_its_own()
+            || !running.was_cancelled()
+            || is_interruption(&error)
+        {
+            return error;
+        }
+        let was_refused = error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<sqlx::Error>(),
+                Some(sqlx::Error::Database(_))
+            )
+        });
+        if !was_refused {
+            return error;
+        }
+        log::debug!("the statement was stopped on request: {error:#}");
+        StatementCancelled.into()
     }
 
     fn remember_the_transaction_opened(&self, at: Option<Instant>) {
@@ -610,6 +837,19 @@ impl MySqlProvider {
         .context("Failed to open a read-only transaction")
     }
 
+    /// Checks a statement of a read-only connection. Where the server refuses writes when
+    /// asked to, only what it would let through is refused here; where it does not, the
+    /// words of the statement are all there is to go by.
+    fn access_to_read_only(&self, sql: &str) -> Result<Access> {
+        if self.server.refuses_writes_when_asked() {
+            crate::read_only::check_statement(sql, crate::read_only::Language::MySql)?;
+            Ok(Access::ReadOnly)
+        } else {
+            self.server.check_reads_only(sql)?;
+            Ok(Access::ReadAndWrite)
+        }
+    }
+
     /// Undoes what [`Self::begin_read_only`] left on the session.
     async fn allow_writes(&self, connection: &mut sqlx::MySqlConnection) -> Result<()> {
         if !self.session_refuses_writes.load(Ordering::Relaxed) {
@@ -641,11 +881,12 @@ impl MySqlProvider {
         match access {
             Access::ReadAndWrite => {
                 self.allow_writes(&mut connection).await?;
-                run_the_statement(&mut connection, sql, pool_wait_ms, limit, tag).await
+                run_the_statement(&mut connection, self.server, sql, pool_wait_ms, limit, tag).await
             }
             Access::ReadOnly => {
                 let mut transaction = self.begin_read_only(&mut connection).await?;
-                run_the_statement(&mut transaction, sql, pool_wait_ms, limit, tag).await
+                run_the_statement(&mut transaction, self.server, sql, pool_wait_ms, limit, tag)
+                    .await
             }
         }
     }
@@ -681,6 +922,7 @@ impl MySqlProvider {
             }
             answer => answer,
         }
+        .map_err(|error| self.explained(error, running))
     }
 
     async fn export_from_the_pool(
@@ -705,7 +947,7 @@ impl MySqlProvider {
                 stream_into_the_sink(&mut transaction, sql, sink, limit, tag).await
             }
         };
-        answer.map_err(|error| running.explained(error))
+        answer.map_err(|error| self.explained(error, running))
     }
 
     fn current_pool(&self) -> MySqlPool {
@@ -770,6 +1012,440 @@ impl MySqlProvider {
             .context(failure_context)
     }
 
+    /// Asks a server that only resembles MySQL about itself, in plain text: it takes
+    /// parameters for few statements or for none. Must be called while holding
+    /// `op_lock`.
+    async fn ask(
+        &self,
+        sql: &str,
+        failure_context: &'static str,
+    ) -> Result<Vec<sqlx::mysql::MySqlRow>> {
+        let pool = self.current_pool();
+        let rows = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_all(&pool);
+        Self::bounded_metadata(rows, failure_context).await
+    }
+
+    async fn ask_the_catalog(
+        &self,
+        query: &str,
+        values: &[&str],
+        failure_context: &'static str,
+    ) -> Result<Vec<NamedRow>> {
+        let sql = self.server.catalog_query(query, values);
+        let rows = self.ask(&sql, failure_context).await?;
+        Ok(rows.iter().map(named_row).collect())
+    }
+
+    /// The databases of StarRocks and Doris: those of the internal catalog, and those of
+    /// every external one as `catalog.database`.
+    ///
+    /// An external catalog is a request to another system, which may be slow or down, so
+    /// each has its own time on a connection of its own, and one that does not answer is
+    /// left out and written to the log.
+    async fn databases_of_the_catalogs(&self, internal: &str) -> Result<Vec<DatabaseInfo>> {
+        let of_the_catalog = |catalog: &str| {
+            format!(
+                "SHOW DATABASES FROM {}",
+                self.server.driver().quote_identifier(catalog)
+            )
+        };
+        let rows = self
+            .ask(&of_the_catalog(internal), "Failed to list databases")
+            .await?;
+        let mut databases: Vec<String> = rows.iter().filter_map(|row| cell_text(row, 0)).collect();
+
+        // A connection saved as MySQL writes its queries for a server without catalogs.
+        if Server::of_driver(self.driver) == self.server {
+            let catalogs: Vec<String> =
+                match self.ask("SHOW CATALOGS", "Failed to list catalogs").await {
+                    Ok(rows) => rows
+                        .iter()
+                        .map(named_row)
+                        .filter_map(|row| {
+                            let name = row.get("catalog").or(row.get("catalogname"))?;
+                            (name != internal).then(|| name.to_string())
+                        })
+                        .collect(),
+                    Err(error) => {
+                        log::warn!("external catalogs are not listed: {error:#}");
+                        Vec::new()
+                    }
+                };
+            if !catalogs.is_empty() {
+                databases.extend(self.databases_of_external(&catalogs, of_the_catalog).await);
+            }
+        }
+        Ok(databases
+            .into_iter()
+            .filter(|name| !self.server.hides_database(name))
+            .map(|name| DatabaseInfo { name })
+            .collect())
+    }
+
+    async fn databases_of_external(
+        &self,
+        catalogs: &[String],
+        of_the_catalog: impl Fn(&str) -> String,
+    ) -> Vec<String> {
+        let answers = catalogs.iter().map(|catalog| {
+            let sql = of_the_catalog(catalog);
+            tokio::time::timeout(CONTROL_TIMEOUT, async move {
+                let mut side = sqlx::MySqlConnection::connect_with(&self.connect_options).await?;
+                let rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
+                    .fetch_all(&mut side)
+                    .await?;
+                side.close().await?;
+                Ok::<_, sqlx::Error>(rows)
+            })
+        });
+        let answers = futures::future::join_all(answers).await;
+        let mut databases = Vec::new();
+        for (catalog, listed) in catalogs.iter().zip(answers) {
+            match listed {
+                Ok(Ok(rows)) => databases.extend(
+                    rows.iter()
+                        .filter_map(|row| cell_text(row, 0))
+                        .filter(|database| !database.eq_ignore_ascii_case("information_schema"))
+                        .map(|database| format!("{catalog}.{database}")),
+                ),
+                Ok(Err(error)) => {
+                    log::warn!("the catalog {catalog} does not list its databases: {error:#}")
+                }
+                Err(_) => log::warn!("the catalog {catalog} did not list its databases in time"),
+            }
+        }
+        databases
+    }
+
+    async fn tables_from_the_catalog(&self, database: &str) -> Result<Vec<TableInfo>> {
+        const FAILED: &str = "Failed to list tables";
+        let rows = match self.server.split_database(database) {
+            (Some(_), _) => {
+                let sql = format!(
+                    "SHOW FULL TABLES FROM {}",
+                    self.server.quoted_database(database)
+                );
+                self.ask(&sql, FAILED).await?
+            }
+            (None, name) => {
+                let sql = self
+                    .server
+                    .catalog_query(mysql_family::TABLES_QUERY, &[name]);
+                self.ask(&sql, FAILED).await?
+            }
+        };
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                mysql_family::table_from_row(
+                    cell_text(row, 0).as_deref(),
+                    cell_text(row, 1).as_deref(),
+                )
+            })
+            .collect())
+    }
+
+    /// The columns of `table`, or of every table of the database.
+    async fn columns_from_the_catalog(
+        &self,
+        database: &str,
+        table: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<ColumnInfo>>> {
+        const FAILED: &str = "Failed to describe the tables";
+        let (_, name) = self.server.split_database(database);
+        let rows = match table {
+            Some(table) => {
+                self.ask_the_catalog(mysql_family::TABLE_COLUMNS_QUERY, &[name, table], FAILED)
+                    .await?
+            }
+            None => {
+                self.ask_the_catalog(mysql_family::COLUMNS_QUERY, &[name], FAILED)
+                    .await?
+            }
+        };
+        let mut tables: std::collections::HashMap<String, Vec<ColumnInfo>> =
+            std::collections::HashMap::new();
+        for row in &rows {
+            let Some(table) = row.get("tablename") else {
+                continue;
+            };
+            tables
+                .entry(table.to_string())
+                .or_default()
+                .push(mysql_family::column_from_catalog(row));
+        }
+        for columns in tables.values_mut() {
+            self.server.settle_the_key(columns);
+        }
+        if self.server == Server::TiDb {
+            let random = self
+                .ask_the_catalog(mysql_family::TIDB_AUTO_RANDOM_QUERY, &[name], FAILED)
+                .await?;
+            for row in &random {
+                if let Some(columns) = row.get("tablename").and_then(|table| tables.get_mut(table))
+                {
+                    mysql_family::mark_the_random_key(columns);
+                }
+            }
+        }
+        Ok(tables)
+    }
+
+    async fn columns_of_an_external_table(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<ColumnInfo>> {
+        let sql = format!(
+            "SHOW FULL COLUMNS FROM {}",
+            self.server.quoted_table(database, table)
+        );
+        let rows = self.ask(&sql, "Failed to describe table").await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| mysql_family::column_from_show(&named_row(row)))
+            .collect())
+    }
+
+    async fn columns_of_one_table(&self, database: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        if self.server.split_database(database).0.is_some() {
+            return self.columns_of_an_external_table(database, table).await;
+        }
+        let mut tables = self.columns_from_the_catalog(database, Some(table)).await?;
+        let columns = tables.remove(table);
+        // Asked for by a name in other letters than the server's own.
+        Ok(columns
+            .or_else(|| tables.into_values().next())
+            .unwrap_or_default())
+    }
+
+    async fn indexes_from_the_catalog(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<IndexInfo>> {
+        const FAILED: &str = "Failed to list indexes";
+        let query = match self.server {
+            Server::TiDb => mysql_family::TIDB_INDEXES_QUERY,
+            Server::StarRocks | Server::Doris => {
+                // The tables of an external catalog have no indexes to these servers.
+                if self.server.split_database(database).0.is_some() {
+                    return Ok(Vec::new());
+                }
+                let sql = format!(
+                    "SHOW INDEX FROM {}",
+                    self.server.quoted_table(database, table)
+                );
+                let rows = self.ask(&sql, FAILED).await?;
+                let rows: Vec<NamedRow> = rows.iter().map(named_row).collect();
+                let mut indexes = mysql_family::indexes_from_rows(self.server, &rows);
+                if !indexes.iter().any(|index| index.name == "PRIMARY") {
+                    let columns = self.model_columns(database, table).await?;
+                    if let Some(key) = mysql_family::key_of_the_model(&columns) {
+                        indexes.insert(0, key);
+                    }
+                }
+                return Ok(indexes);
+            }
+            Server::MySql | Server::MariaDb | Server::SingleStore => mysql_family::INDEXES_QUERY,
+        };
+        let rows = self
+            .ask_the_catalog(query, &[database, table], FAILED)
+            .await?;
+        Ok(mysql_family::indexes_from_rows(self.server, &rows))
+    }
+
+    /// The columns with their keys as the server calls them.
+    async fn model_columns(&self, database: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        let (_, name) = self.server.split_database(database);
+        let rows = self
+            .ask_the_catalog(
+                mysql_family::TABLE_COLUMNS_QUERY,
+                &[name, table],
+                "Failed to read the key of the table",
+            )
+            .await?;
+        Ok(rows.iter().map(mysql_family::column_from_catalog).collect())
+    }
+
+    /// The functions written by users: these servers list them apart from their catalog,
+    /// and have no procedures there.
+    async fn functions_from_the_list(&self, database: &str) -> Result<Vec<ProcedureInfo>> {
+        if self.server.split_database(database).0.is_some() {
+            return Ok(Vec::new());
+        }
+        // The one statement that takes no catalog in front of the database.
+        let sql = format!(
+            "SHOW FULL FUNCTIONS FROM {}",
+            self.server.driver().quote_identifier(database)
+        );
+        let rows = self.ask(&sql, "Failed to list functions").await?;
+        Ok(rows
+            .iter()
+            .map(named_row)
+            .filter_map(|row| {
+                Some(ProcedureInfo {
+                    name: row.get("signature")?.to_string(),
+                    kind: ProcedureKind::Function,
+                    definition: row.get("properties").map(str::to_string),
+                })
+            })
+            .collect())
+    }
+
+    async fn ddl_from_the_server(&self, database: &str, table: &str) -> Result<String> {
+        const FAILED: &str = "Failed to get table DDL";
+        let ddl = self
+            .definition(&self.server.ddl_queries(database, table), FAILED)
+            .await?;
+        if self.server != Server::TiDb {
+            return Ok(ddl);
+        }
+        let Some(_guard) = self.op_lock.try_lock() else {
+            return Ok(ddl);
+        };
+        let replica = self
+            .ask_the_catalog(mysql_family::TIDB_TIFLASH_QUERY, &[database, table], FAILED)
+            .await?;
+        let name = self.server.quoted_table(database, table);
+        Ok(
+            match replica
+                .first()
+                .and_then(|replica| mysql_family::tiflash_statement(&name, replica))
+            {
+                Some(statement) => format!("{};\n\n{statement}\n", ddl.trim_end_matches(';')),
+                None => ddl,
+            },
+        )
+    }
+
+    /// The second column of the first of `queries` that the server answers, on a
+    /// connection of its own when the shared one is busy, for the reason given on
+    /// [`Self::show_create`].
+    async fn definition(
+        &self,
+        queries: &[String],
+        failure_context: &'static str,
+    ) -> Result<String> {
+        let mut refusal = None;
+        let guard = self.op_lock.try_lock();
+        let mut side = match guard {
+            Some(_) => None,
+            None => Some(
+                Self::bounded_metadata(
+                    sqlx::MySqlConnection::connect_with(&self.connect_options),
+                    failure_context,
+                )
+                .await?,
+            ),
+        };
+        let mut definition = None;
+        for query in queries {
+            let statement = sqlx::raw_sql(AssertSqlSafe(query.as_str()));
+            let answer = match &mut side {
+                Some(side) => {
+                    Self::bounded_metadata(statement.fetch_one(&mut *side), failure_context).await
+                }
+                None => {
+                    let pool = self.current_pool();
+                    Self::bounded_metadata(statement.fetch_one(&pool), failure_context).await
+                }
+            };
+            match answer {
+                Ok(row) => {
+                    definition = cell_text(&row, 1);
+                    break;
+                }
+                // The first refusal is the one that says what is wrong with a table.
+                Err(error) => {
+                    refusal.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(side) = side
+            && let Err(error) = side.close().await
+        {
+            log::warn!("closing a connection that read a definition: {error:#}");
+        }
+        match (definition, refusal) {
+            (Some(definition), _) => Ok(definition),
+            (None, Some(refusal)) => Err(refusal),
+            (None, None) => {
+                Err(anyhow::anyhow!("the server printed nothing").context(failure_context))
+            }
+        }
+    }
+
+    async fn users_from_the_server(&self) -> Result<Vec<UserInfo>> {
+        const FAILED: &str = "Failed to list users";
+        if self.server == Server::Doris {
+            let rows = self.ask("SHOW ALL GRANTS", FAILED).await?;
+            return Ok(rows
+                .iter()
+                .map(named_row)
+                .filter_map(|row| {
+                    let (name, host) = mysql_family::split_user(row.get("useridentity")?);
+                    let grants = mysql_family::doris_grants(&row);
+                    Some(UserInfo { name, host, grants })
+                })
+                .collect());
+        }
+        let accounts: Vec<(String, String)> = match self.server {
+            Server::StarRocks => {
+                let rows = self.ask("SHOW USERS", FAILED).await?;
+                rows.iter()
+                    .filter_map(|row| Some(mysql_family::split_user(&cell_text(row, 0)?)))
+                    .collect()
+            }
+            Server::SingleStore => {
+                self.accounts(
+                    "-- name: ListUsers :many\n\
+                     SELECT USER, HOST FROM information_schema.users ORDER BY USER, HOST",
+                )
+                .await?
+            }
+            _ => {
+                self.accounts(
+                    "-- name: ListUsers :many\n\
+                     SELECT User, Host FROM mysql.user ORDER BY User, Host",
+                )
+                .await?
+            }
+        };
+        let mut users = Vec::with_capacity(accounts.len());
+        for (name, host) in accounts {
+            let driver = self.server.driver();
+            let sql = format!(
+                "SHOW GRANTS FOR {}@{}",
+                driver.quote_string(&name),
+                driver.quote_string(&host)
+            );
+            let grants = match self.ask(&sql, "Failed to read grants").await {
+                Ok(rows) => rows
+                    .iter()
+                    .filter_map(|row| match named_row(row).get("grants") {
+                        Some(grant) => Some(grant.to_string()),
+                        None => cell_text(row, 0),
+                    })
+                    .collect(),
+                Err(error) => {
+                    log::warn!("the grants of a user are not listed: {error:#}");
+                    Vec::new()
+                }
+            };
+            users.push(UserInfo { name, host, grants });
+        }
+        Ok(users)
+    }
+
+    async fn accounts(&self, sql: &str) -> Result<Vec<(String, String)>> {
+        let rows = self.ask(sql, "Failed to list users").await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| Some((cell_text(row, 0)?, cell_text(row, 1).unwrap_or_default())))
+            .collect())
+    }
+
     /// Opens a brand-new pool against the original connection options and
     /// swaps it in for future calls.
     ///
@@ -782,13 +1458,12 @@ impl MySqlProvider {
     async fn reconnect(&self) -> Result<MySqlPool> {
         let fresh = tokio::time::timeout(
             RECONNECT_TIMEOUT,
-            MySqlPoolOptions::new()
-                .max_connections(1)
+            pool_options(self.server, &self.pool_session)
                 .connect_with(self.connect_options.clone()),
         )
         .await
-        .context("Timed out reconnecting to MySQL")?
-        .context("Failed to reconnect to MySQL")?;
+        .with_context(|| format!("Timed out reconnecting to {}", self.driver))?
+        .with_context(|| format!("Failed to reconnect to {}", self.driver))?;
         self.forget_the_current_database();
         *self
             .pool
@@ -815,7 +1490,7 @@ impl MySqlProvider {
         let pool = self.current_pool();
         let probe = tokio::time::timeout(
             CONNECTION_HEALTH_TIMEOUT,
-            sqlx::query("SELECT 1").execute(&pool),
+            sqlx::raw_sql("SELECT 1").execute(&pool),
         )
         .await;
         match probe {
@@ -900,6 +1575,7 @@ async fn within_a_round_trip<T>(
 /// not exist for any other.
 async fn run_the_statement(
     connection: &mut sqlx::MySqlConnection,
+    server: Server,
     sql: &str,
     pool_wait_ms: u64,
     row_stall_limit: Option<Duration>,
@@ -915,6 +1591,23 @@ async fn run_the_statement(
 
     if is_a_read_query(sql) {
         return stream_the_rows(connection, &prefixed, start, pool_wait_ms, row_stall_limit).await;
+    }
+    if server == Server::SingleStore && mysql_family::profiles_a_statement(&words_of(sql)) {
+        sqlx::raw_sql(AssertSqlSafe(prefixed.as_str()))
+            .execute(&mut *connection)
+            .await
+            .context("Query execution failed")?;
+        return stream_the_rows(
+            connection,
+            "SHOW PROFILE JSON",
+            start,
+            pool_wait_ms,
+            row_stall_limit,
+        )
+        .await;
+    }
+    if server.has_a_catalog_of_its_own() {
+        return collect_whatever_comes(connection, &prefixed, start, pool_wait_ms).await;
     }
 
     let result = sqlx::raw_sql(AssertSqlSafe(prefixed.as_str()))
@@ -936,6 +1629,60 @@ async fn run_the_statement(
     })
 }
 
+/// Runs a statement that may answer with rows or with a count. The servers that resemble
+/// MySQL have statements of their own that answer with rows: `ADMIN SHOW DDL`, `TRACE`,
+/// `SPLIT TABLE`, `REFRESH MATERIALIZED VIEW`, `CALL`, `ECHO`.
+async fn collect_whatever_comes(
+    connection: &mut sqlx::MySqlConnection,
+    prefixed: &str,
+    start: Instant,
+    pool_wait_ms: u64,
+) -> Result<QueryResult> {
+    let mut answers = sqlx::raw_sql(AssertSqlSafe(prefixed)).fetch_many(&mut *connection);
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut rows_affected = 0;
+    while let Some(answer) = answers.try_next().await.context("Query execution failed")? {
+        match answer {
+            sqlx::Either::Left(done) => rows_affected += done.rows_affected(),
+            sqlx::Either::Right(row) => {
+                if columns.is_empty() {
+                    columns = row
+                        .columns()
+                        .iter()
+                        .map(|column| column.name().to_string())
+                        .collect();
+                }
+                // A script may answer with rows of different shapes, and the grid has
+                // one: that of the first.
+                if rows.len() < MAX_RESULT_ROWS && row.columns().len() == columns.len() {
+                    rows.push(
+                        (0..columns.len())
+                            .map(|index| cell_to_string(&row, index))
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+    let execution_time_ms = start.elapsed().as_millis() as u64;
+    if !rows.is_empty() {
+        rows_affected = rows.len() as u64;
+    }
+    Ok(QueryResult {
+        raw_documents: None,
+        columns,
+        rows,
+        rows_affected,
+        execution_time_ms,
+        timing: Some(QueryTiming {
+            pool_wait_ms,
+            execute_ms: execution_time_ms,
+            streaming_ms: None,
+        }),
+    })
+}
+
 /// Asks the server to stop the statement that carries `tag`, over a connection
 /// of its own, since the one the statement runs on is busy.
 ///
@@ -945,6 +1692,8 @@ async fn run_the_statement(
 /// transaction held on a connection of its own.
 async fn kill_the_statement(
     options: &MySqlConnectOptions,
+    server: Server,
+    session: Option<ServerSession>,
     statements: &StatementTracker,
     tag: &str,
     how: Interrupt,
@@ -956,7 +1705,7 @@ async fn kill_the_statement(
     .await
     .context("Timed out opening a connection to stop the statement")?
     .context("Failed to open a connection to stop the statement")?;
-    let answer = find_and_kill(&mut control, statements, tag, how).await;
+    let answer = find_and_kill(&mut control, server, session, statements, tag, how).await;
     match tokio::time::timeout(CONTROL_TIMEOUT, control.close()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -967,51 +1716,76 @@ async fn kill_the_statement(
     answer
 }
 
+/// The aggregator a statement runs on, where a balancer put `control` on another one.
+async fn aggregator_elsewhere(
+    control: &mut sqlx::MySqlConnection,
+    session: Option<&ServerSession>,
+) -> Option<String> {
+    let session = session?;
+    let here = settle_a_singlestore_session(control).await?;
+    (here.node != session.node && session.node.chars().all(|digit| digit.is_ascii_digit()))
+        .then(|| session.node.clone())
+}
+
+/// What the server is running, by the first of `queries` that it answers.
+async fn running_threads(
+    control: &mut sqlx::MySqlConnection,
+    queries: &[String],
+) -> Result<Vec<RunningThread>> {
+    let mut refusal = anyhow::anyhow!("the server has no list of what it is running");
+    for query in queries {
+        let answer = tokio::time::timeout(
+            CONTROL_TIMEOUT,
+            sqlx::raw_sql(AssertSqlSafe(query.as_str())).fetch_all(&mut *control),
+        )
+        .await
+        .context("Timed out listing the statements the server is running")?;
+        match answer {
+            Ok(rows) => {
+                return Ok(rows
+                    .iter()
+                    .filter_map(|row| RunningThread::read(&named_row(row)))
+                    .collect());
+            }
+            Err(error) => refusal = error.into(),
+        }
+    }
+    Err(refusal).context("Failed to list the statements the server is running")
+}
+
 async fn find_and_kill(
     control: &mut sqlx::MySqlConnection,
+    server: Server,
+    session: Option<ServerSession>,
     statements: &StatementTracker,
     tag: &str,
     how: Interrupt,
 ) -> Result<Interrupted> {
+    let elsewhere = aggregator_elsewhere(control, session.as_ref()).await;
+    let queries = server.process_list_queries(elsewhere.as_deref());
     let deadline = Instant::now() + HOW_LONG_TO_LOOK_FOR_THE_STATEMENT;
     loop {
-        let threads = tokio::time::timeout(
-            CONTROL_TIMEOUT,
-            sqlx::raw_sql("SHOW FULL PROCESSLIST").fetch_all(&mut *control),
-        )
-        .await
-        .context("Timed out listing the statements the server is running")?
-        .context("Failed to list the statements the server is running")?;
-        let mut target = None;
-        for thread in &threads {
-            let info: Option<String> = thread
-                .try_get(7)
-                .context("Failed to read what a thread of the server is running")?;
-            if info.is_some_and(|info| info.contains(tag)) {
-                // Signed on some servers and unsigned on others, and the driver
-                // accepts only the width that matches.
-                let id = thread
-                    .try_get::<i64, _>(0)
-                    .or_else(|_| thread.try_get::<u64, _>(0).map(|id| id as i64))
-                    .context("Failed to read the number of a thread of the server")?;
-                target = Some(id);
-                break;
+        let threads = running_threads(control, &queries).await?;
+        let target = threads
+            .iter()
+            .find(|thread| thread.runs(tag, session.as_ref()));
+        if let Some(thread) = target {
+            if how == Interrupt::Session {
+                statements.session_is_being_ended(tag);
             }
-        }
-        if let Some(id) = target {
-            let kill = match how {
-                Interrupt::Statement => format!("KILL QUERY {id}"),
-                Interrupt::Session => {
-                    statements.session_is_being_ended(tag);
-                    format!("KILL {id}")
+            let mut answer = Ok(());
+            for request in server.stop_requests(thread, elsewhere.as_deref(), how) {
+                answer = tokio::time::timeout(
+                    CONTROL_TIMEOUT,
+                    sqlx::raw_sql(AssertSqlSafe(request.as_str())).execute(&mut *control),
+                )
+                .await
+                .context("Timed out asking the server to stop the statement")?
+                .map(|_| ());
+                if answer.is_ok() {
+                    break;
                 }
-            };
-            let answer = tokio::time::timeout(
-                CONTROL_TIMEOUT,
-                sqlx::raw_sql(AssertSqlSafe(kill.as_str())).execute(&mut *control),
-            )
-            .await
-            .context("Timed out asking the server to stop the statement")?;
+            }
             if answer.is_err() {
                 statements.session_was_kept(tag);
             }
@@ -1294,6 +2068,21 @@ fn written_hex(bytes: &[u8]) -> String {
     format!("0x{digits}")
 }
 
+/// A cell of the server's own lists. Always text there, whatever type and character set
+/// the server gives it.
+fn cell_text(row: &sqlx::mysql::MySqlRow, index: usize) -> Option<String> {
+    cell_bytes(row, index).map(bytes_to_string)
+}
+
+fn named_row(row: &sqlx::mysql::MySqlRow) -> NamedRow {
+    NamedRow::new(
+        row.columns()
+            .iter()
+            .enumerate()
+            .map(|(index, column)| (column.name().to_string(), cell_text(row, index))),
+    )
+}
+
 fn column_type_name(row: &sqlx::mysql::MySqlRow, index: usize) -> &str {
     row.columns()
         .get(index)
@@ -1327,6 +2116,9 @@ mod dead_connection_tests {
         let connect_options = mysql_connect_options(&config);
         let provider = MySqlProvider {
             driver: config.driver,
+            server: Server::MySql,
+            pool_session: Arc::default(),
+            held_session: Mutex::new(None),
             pool: RwLock::new(
                 MySqlPoolOptions::new()
                     .max_connections(1)
@@ -1694,19 +2486,25 @@ impl DbProvider for MySqlProvider {
 
     async fn list_databases(&self) -> Result<Vec<DatabaseInfo>> {
         let _guard = self.op_lock.lock().await;
+        if let Some(internal) = self.server.internal_catalog() {
+            return self.databases_of_the_catalogs(internal).await;
+        }
         let pool = self.current_pool();
-        let query = sqlx::query_as::<_, (Vec<u8>,)>("SHOW DATABASES").fetch_all(&pool);
+        let query = sqlx::raw_sql("SHOW DATABASES").fetch_all(&pool);
         let rows = Self::bounded_metadata(query, "Failed to list databases").await?;
         Ok(rows
-            .into_iter()
-            .map(|(name,)| DatabaseInfo {
-                name: bytes_to_string(name),
-            })
+            .iter()
+            .filter_map(|row| cell_text(row, 0))
+            .filter(|name| !self.server.hides_database(name))
+            .map(|name| DatabaseInfo { name })
             .collect())
     }
 
     async fn list_tables(&self, database: &str) -> Result<Vec<TableInfo>> {
         let _guard = self.op_lock.lock().await;
+        if self.server.has_a_catalog_of_its_own() {
+            return self.tables_from_the_catalog(database).await;
+        }
         let pool = self.current_pool();
         let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
             "SELECT TABLE_NAME, TABLE_TYPE \
@@ -1735,6 +2533,14 @@ impl DbProvider for MySqlProvider {
 
     async fn list_views(&self, database: &str) -> Result<Vec<String>> {
         let _guard = self.op_lock.lock().await;
+        if self.server.has_a_catalog_of_its_own() {
+            let tables = self.tables_from_the_catalog(database).await?;
+            return Ok(tables
+                .into_iter()
+                .filter(|table| matches!(table.kind, TableKind::View))
+                .map(|table| table.name)
+                .collect());
+        }
         let pool = self.current_pool();
         // SHOW FULL TABLES IN <db> does not support bind params.
         let escaped = database.replace('`', "``");
@@ -1758,6 +2564,30 @@ impl DbProvider for MySqlProvider {
 
     async fn list_foreign_keys(&self, database: &str, table: &str) -> Result<Vec<FkInfo>> {
         let _guard = self.op_lock.lock().await;
+        if self.server.has_a_catalog_of_its_own() {
+            // The others have none, or keep what is written of them and never look at it.
+            if self.server != Server::TiDb {
+                return Ok(Vec::new());
+            }
+            let rows = self
+                .ask_the_catalog(
+                    mysql_family::TIDB_FOREIGN_KEYS_QUERY,
+                    &[database, table],
+                    "Failed to list foreign keys",
+                )
+                .await?;
+            return Ok(rows
+                .iter()
+                .filter_map(|row| {
+                    Some(FkInfo {
+                        name: row.get("constraintname")?.to_string(),
+                        from_column: row.get("columnname")?.to_string(),
+                        to_table: row.get("referencedtablename")?.to_string(),
+                        to_column: row.get("referencedcolumnname")?.to_string(),
+                    })
+                })
+                .collect());
+        }
         let pool = self.current_pool();
         let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>(
             "-- name: ListForeignKeys :many
@@ -1788,6 +2618,27 @@ impl DbProvider for MySqlProvider {
         table: &str,
     ) -> Result<Vec<CheckConstraintInfo>> {
         let _guard = self.op_lock.lock().await;
+        if self.server.has_a_catalog_of_its_own() {
+            if self.server != Server::TiDb {
+                return Ok(Vec::new());
+            }
+            let rows = self
+                .ask_the_catalog(
+                    mysql_family::TIDB_CHECKS_QUERY,
+                    &[database, table],
+                    "Failed to list check constraints",
+                )
+                .await?;
+            return Ok(rows
+                .iter()
+                .filter_map(|row| {
+                    Some(CheckConstraintInfo {
+                        name: row.get("constraintname")?.to_string(),
+                        expression: row.get("checkclause")?.to_string(),
+                    })
+                })
+                .collect());
+        }
         let pool = self.current_pool();
         let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(check_constraints_query(self.driver))
             .bind(database)
@@ -1806,6 +2657,9 @@ impl DbProvider for MySqlProvider {
 
     async fn describe_table(&self, database: &str, table: &str) -> Result<Vec<ColumnInfo>> {
         let _guard = self.op_lock.lock().await;
+        if self.server.has_a_catalog_of_its_own() {
+            return self.columns_of_one_table(database, table).await;
+        }
         let pool = self.current_pool();
         let query =
             sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Vec<u8>)>(
@@ -1841,9 +2695,24 @@ impl DbProvider for MySqlProvider {
     async fn describe_database(
         &self,
         database: &str,
-        _tables: &[String],
+        tables: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<ColumnInfo>>> {
         let _guard = self.op_lock.lock().await;
+        if self.server.split_database(database).0.is_some() {
+            let mut columns = std::collections::HashMap::new();
+            for table in tables {
+                match self.columns_of_an_external_table(database, table).await {
+                    Ok(found) => {
+                        columns.insert(table.clone(), found);
+                    }
+                    Err(error) => log::warn!("{table} is not described: {error:#}"),
+                }
+            }
+            return Ok(columns);
+        }
+        if self.server.has_a_catalog_of_its_own() {
+            return self.columns_from_the_catalog(database, None).await;
+        }
         let pool = self.current_pool();
         let query = sqlx::query_as::<
             _,
@@ -1887,6 +2756,9 @@ impl DbProvider for MySqlProvider {
     }
 
     async fn get_table_ddl(&self, database: &str, table: &str) -> Result<String> {
+        if self.server.has_a_catalog_of_its_own() {
+            return self.ddl_from_the_server(database, table).await;
+        }
         self.show_create(
             format!(
                 "SHOW CREATE TABLE `{}`.`{}`",
@@ -1899,14 +2771,40 @@ impl DbProvider for MySqlProvider {
     }
 
     async fn get_database_ddl(&self, database: &str) -> Result<String> {
+        const FAILED: &str = "Failed to get database DDL";
+        let driver = self.server.driver();
+        match self.server {
+            // It prints everything but a database.
+            Server::SingleStore => {
+                return Ok(format!(
+                    "CREATE DATABASE {};\n",
+                    driver.quote_identifier(database)
+                ));
+            }
+            Server::StarRocks | Server::Doris => {
+                let query = match self.server.split_database(database) {
+                    // A database of another system is not theirs to create.
+                    (Some(catalog), _) => {
+                        format!("SHOW CREATE CATALOG {}", driver.quote_identifier(catalog))
+                    }
+                    (None, name) => {
+                        format!("SHOW CREATE DATABASE {}", driver.quote_identifier(name))
+                    }
+                };
+                return self.definition(&[query], FAILED).await;
+            }
+            Server::MySql | Server::MariaDb | Server::TiDb => {}
+        }
         self.show_create(
             format!("SHOW CREATE DATABASE `{}`", database.replace('`', "``")),
-            "Failed to get database DDL",
+            FAILED,
         )
         .await
     }
 
     async fn execute_query(&self, database: &str, sql: &str) -> Result<QueryResult> {
+        let translated = self.server.translated_explain(self.driver, sql);
+        let sql = translated.as_deref().unwrap_or(sql);
         // Taken before waiting, so that a cancel that comes while this waits for
         // the connection reaches it.
         let arrival = self.statements.arrive();
@@ -1916,6 +2814,11 @@ impl DbProvider for MySqlProvider {
         let mut held = self.held.lock().await;
         let running = self.statements.start(arrival)?;
         let effect = what_it_does_to_the_transaction(sql);
+        if !self.server.holds_transactions() {
+            let opens_one = effect == WhatItDoesToTheTransaction::Opens;
+            self.server
+                .check_no_transaction(opens_one, &words_of(sql))?;
+        }
 
         // The console's own statements are the only ones routed onto the held
         // connection, because that connection is the only place they would be
@@ -1935,7 +2838,8 @@ impl DbProvider for MySqlProvider {
                      before opening another."
                 );
             }
-            Self::switch_the_held_connection_to(transaction, database).await?;
+            self.switch_the_held_connection_to(transaction, database)
+                .await?;
             // No reconnect-and-retry on this path, unlike the pooled one
             // below. A connection that died under an open transaction took
             // the transaction with it, and sending the statement again on a
@@ -1943,6 +2847,7 @@ impl DbProvider for MySqlProvider {
             // reader still believes they are in.
             let answer = run_the_statement(
                 &mut transaction.connection,
+                self.server,
                 sql,
                 0,
                 self.row_stall_limit,
@@ -1952,7 +2857,7 @@ impl DbProvider for MySqlProvider {
             if effect == WhatItDoesToTheTransaction::Finishes && answer.is_ok() {
                 self.release_the_transaction(&mut held);
             }
-            return answer.map_err(|error| running.explained(error));
+            return answer.map_err(|error| self.explained(error, &running));
         }
 
         if effect == WhatItDoesToTheTransaction::Opens {
@@ -1973,12 +2878,13 @@ impl DbProvider for MySqlProvider {
     }
 
     async fn execute_guarded(&self, database: &str, sql: &str) -> Result<QueryResult> {
-        crate::read_only::check_statement(sql, crate::read_only::Language::MySql)?;
+        let translated = self.server.translated_explain(self.driver, sql);
+        let sql = translated.as_deref().unwrap_or(sql);
+        let access = self.access_to_read_only(sql)?;
         let arrival = self.statements.arrive();
         let _guard = self.op_lock.lock().await;
         let running = self.statements.start(arrival)?;
-        self.run_on_the_pool(database, sql, Access::ReadOnly, &running)
-            .await
+        self.run_on_the_pool(database, sql, access, &running).await
     }
 
     async fn execute_guarded_streaming(
@@ -1987,11 +2893,11 @@ impl DbProvider for MySqlProvider {
         sql: &str,
         sink: &mut dyn crate::provider::RowSink,
     ) -> Result<u64> {
-        crate::read_only::check_statement(sql, crate::read_only::Language::MySql)?;
+        let access = self.access_to_read_only(sql)?;
         let arrival = self.statements.arrive();
         let _guard = self.op_lock.lock().await;
         let running = self.statements.start(arrival)?;
-        self.export_from_the_pool(database, sql, sink, Access::ReadOnly, &running)
+        self.export_from_the_pool(database, sql, sink, access, &running)
             .await
     }
 
@@ -2024,7 +2930,8 @@ impl DbProvider for MySqlProvider {
         // export taken while work is staged must see that work, so it has to
         // run inside the transaction rather than beside it.
         if let Some(transaction) = held.as_mut() {
-            Self::switch_the_held_connection_to(transaction, database).await?;
+            self.switch_the_held_connection_to(transaction, database)
+                .await?;
             return stream_into_the_sink(
                 &mut transaction.connection,
                 sql,
@@ -2033,7 +2940,7 @@ impl DbProvider for MySqlProvider {
                 Some(running.tag()),
             )
             .await
-            .map_err(|error| running.explained(error));
+            .map_err(|error| self.explained(error, &running));
         }
         drop(held);
 
@@ -2051,7 +2958,19 @@ impl DbProvider for MySqlProvider {
         // open transaction, or carry a `USE` or session setting of theirs.
         let mut connection = sqlx::MySqlConnection::connect_with(&options)
             .await
-            .context("Failed to open a read-only connection to MySQL")?;
+            .with_context(|| format!("Failed to open a read-only connection to {}", self.driver))?;
+        if !self.server.refuses_writes_when_asked() {
+            if self.server == Server::SingleStore {
+                settle_a_singlestore_session(&mut connection).await;
+            }
+            let limit = self.row_stall_limit;
+            let answer =
+                run_the_statement(&mut connection, self.server, query, 0, limit, None).await;
+            if let Err(error) = connection.close().await {
+                log::warn!("closing a read-only connection: {error:#}");
+            }
+            return answer;
+        }
         // The session as well as the transaction: a statement that commits
         // implicitly would end a read-only transaction, and the one after it
         // must still be refused its write.
@@ -2064,7 +2983,8 @@ impl DbProvider for MySqlProvider {
                 .await
                 .with_context(|| format!("Failed to run `{statement}`"))?;
         }
-        let answer = run_the_statement(&mut connection, query, 0, self.row_stall_limit, None).await;
+        let limit = self.row_stall_limit;
+        let answer = run_the_statement(&mut connection, self.server, query, 0, limit, None).await;
         if let Err(error) = sqlx::raw_sql(AssertSqlSafe("ROLLBACK"))
             .execute(&mut connection)
             .await
@@ -2085,11 +3005,19 @@ impl DbProvider for MySqlProvider {
         let Some(running) = self.statements.cancel() else {
             return Ok(Interrupted::NothingRunning);
         };
-        kill_the_statement(&self.connect_options, &self.statements, &running.tag, how).await
+        kill_the_statement(
+            &self.connect_options,
+            self.server,
+            self.running_session(),
+            &self.statements,
+            &running.tag,
+            how,
+        )
+        .await
     }
 
     fn holds_transactions(&self) -> bool {
-        true
+        self.server.holds_transactions()
     }
 
     async fn begin_transaction(
@@ -2097,6 +3025,7 @@ impl DbProvider for MySqlProvider {
         database: &str,
         abandoned_after: Option<Duration>,
     ) -> Result<()> {
+        self.server.check_no_transaction(true, "")?;
         let _guard = self.op_lock.lock().await;
         let mut held = self.held.lock().await;
         self.open_a_held_transaction(
@@ -2158,6 +3087,9 @@ impl DbProvider for MySqlProvider {
 
     async fn list_indexes(&self, database: &str, table: &str) -> Result<Vec<IndexInfo>> {
         let _guard = self.op_lock.lock().await;
+        if self.server.has_a_catalog_of_its_own() {
+            return self.indexes_from_the_catalog(database, table).await;
+        }
         let pool = self.current_pool();
         let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, i64, Vec<u8>)>(
             "-- name: ListIndexes :many
@@ -2190,6 +3122,36 @@ impl DbProvider for MySqlProvider {
 
     async fn list_procedures(&self, database: &str) -> Result<Vec<ProcedureInfo>> {
         let _guard = self.op_lock.lock().await;
+        if self.server.has_a_catalog_of_its_own() {
+            if self.server.has_catalogs() {
+                return self.functions_from_the_list(database).await;
+            }
+            // TiDB runs no stored programs: its list of them is always empty.
+            if self.server != Server::SingleStore {
+                return Ok(Vec::new());
+            }
+            let rows = self
+                .ask_the_catalog(
+                    mysql_family::ROUTINES_QUERY,
+                    &[database],
+                    "Failed to list procedures",
+                )
+                .await?;
+            return Ok(rows
+                .iter()
+                .filter_map(|row| {
+                    Some(ProcedureInfo {
+                        name: row.get("routinename")?.to_string(),
+                        kind: if row.get("routinetype") == Some("FUNCTION") {
+                            ProcedureKind::Function
+                        } else {
+                            ProcedureKind::Procedure
+                        },
+                        definition: row.get("routinedefinition").map(str::to_string),
+                    })
+                })
+                .collect());
+        }
         let pool = self.current_pool();
         let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Option<Vec<u8>>)>(
             "-- name: ListProcedures :many
@@ -2217,6 +3179,10 @@ impl DbProvider for MySqlProvider {
     }
 
     async fn list_triggers(&self, database: &str, table: &str) -> Result<Vec<TriggerInfo>> {
+        // None of them has triggers.
+        if self.server.has_a_catalog_of_its_own() {
+            return Ok(Vec::new());
+        }
         let _guard = self.op_lock.lock().await;
         let pool = self.current_pool();
         let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>(
@@ -2246,7 +3212,27 @@ impl DbProvider for MySqlProvider {
     }
 
     async fn list_sequences(&self, database: &str) -> Result<Vec<SequenceInfo>> {
-        if self.driver != DatabaseDriver::MariaDb {
+        if self.server == Server::TiDb {
+            let _guard = self.op_lock.lock().await;
+            let rows = self
+                .ask_the_catalog(
+                    mysql_family::TIDB_SEQUENCES_QUERY,
+                    &[database],
+                    "Failed to list sequences",
+                )
+                .await?;
+            return Ok(rows
+                .iter()
+                .filter_map(|row| {
+                    Some(SequenceInfo {
+                        name: row.get("sequencename")?.to_string(),
+                        current_value: None,
+                        increment: row.get("increment").and_then(|step| step.parse().ok()),
+                    })
+                })
+                .collect());
+        }
+        if self.server != Server::MariaDb {
             return Ok(Vec::new());
         }
         let _guard = self.op_lock.lock().await;
@@ -2274,6 +3260,10 @@ impl DbProvider for MySqlProvider {
     }
 
     async fn list_events(&self, database: &str) -> Result<Vec<EventInfo>> {
+        // None of them has a scheduler for events.
+        if self.server.has_a_catalog_of_its_own() {
+            return Ok(Vec::new());
+        }
         let _guard = self.op_lock.lock().await;
         let pool = self.current_pool();
         let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Option<Vec<u8>>)>(
@@ -2301,6 +3291,9 @@ impl DbProvider for MySqlProvider {
         // `show_grants` deliberately does not take `op_lock`; it is a private
         // helper invoked only from here, already under this guard.
         let _guard = self.op_lock.lock().await;
+        if self.server.has_a_catalog_of_its_own() {
+            return self.users_from_the_server().await;
+        }
         let pool = self.current_pool();
         let query = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
             "-- name: ListUsers :many
@@ -2323,11 +3316,10 @@ impl DbProvider for MySqlProvider {
         let _guard = self.op_lock.lock().await;
         let pool = self.current_pool();
         let sql = format!(
-            "TRUNCATE TABLE `{}`.`{}`",
-            database.replace('`', "``"),
-            table.replace('`', "``")
+            "TRUNCATE TABLE {}",
+            self.server.quoted_table(database, table)
         );
-        sqlx::query(AssertSqlSafe(sql.as_str()))
+        sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
             .execute(&pool)
             .await
             .context("Failed to truncate table")?;
@@ -2337,12 +3329,8 @@ impl DbProvider for MySqlProvider {
     async fn drop_table(&self, database: &str, table: &str) -> Result<()> {
         let _guard = self.op_lock.lock().await;
         let pool = self.current_pool();
-        let sql = format!(
-            "DROP TABLE `{}`.`{}`",
-            database.replace('`', "``"),
-            table.replace('`', "``")
-        );
-        sqlx::query(AssertSqlSafe(sql.as_str()))
+        let sql = format!("DROP TABLE {}", self.server.quoted_table(database, table));
+        sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
             .execute(&pool)
             .await
             .context("Failed to drop table")?;
@@ -2352,9 +3340,9 @@ impl DbProvider for MySqlProvider {
     async fn rename_table(&self, database: &str, old_name: &str, new_name: &str) -> Result<()> {
         let _guard = self.op_lock.lock().await;
         let pool = self.current_pool();
-        sqlx::query(AssertSqlSafe(rename_table_sql(
-            database, old_name, new_name,
-        )))
+        sqlx::raw_sql(AssertSqlSafe(
+            self.server.rename_table_sql(database, old_name, new_name),
+        ))
         .execute(&pool)
         .await
         .context("Failed to rename table")?;
@@ -2399,16 +3387,6 @@ fn mariadb_default_value(stored: String) -> Option<String> {
         .and_then(|rest| rest.strip_suffix('\''))
         .map(|text| text.replace("''", "'"));
     Some(text.unwrap_or(stored))
-}
-
-fn rename_table_sql(database: &str, old_name: &str, new_name: &str) -> String {
-    format!(
-        "RENAME TABLE `{}`.`{}` TO `{}`.`{}`",
-        database.replace('`', "``"),
-        old_name.replace('`', "``"),
-        database.replace('`', "``"),
-        new_name.replace('`', "``")
-    )
 }
 
 #[cfg(test)]
@@ -2508,7 +3486,7 @@ mod rename_table_tests {
     #[test]
     fn rename_table_sql_qualifies_both_sides_with_the_database() {
         assert_eq!(
-            rename_table_sql("shop", "users", "customers"),
+            Server::MySql.rename_table_sql("shop", "users", "customers"),
             "RENAME TABLE `shop`.`users` TO `shop`.`customers`"
         );
     }
@@ -2516,9 +3494,439 @@ mod rename_table_tests {
     #[test]
     fn rename_table_sql_escapes_embedded_backticks() {
         assert_eq!(
-            rename_table_sql("sh`op", "us`ers", "cust`omers"),
+            Server::MySql.rename_table_sql("sh`op", "us`ers", "cust`omers"),
             "RENAME TABLE `sh``op`.`us``ers` TO `sh``op`.`cust``omers`"
         );
+    }
+}
+
+/// Integration tests against the servers that speak MySQL's protocol, one body for all.
+///
+/// Set TIDB_TEST_URL, STARROCKS_TEST_URL, DORIS_TEST_URL or SINGLESTORE_TEST_URL to
+/// `user:password@host:port` and run the test of that server with `--include-ignored`.
+#[cfg(test)]
+mod family_integration_tests {
+    use super::{MySqlProvider, Server};
+    use crate::interrupt::{Interrupt, Interrupted, is_interruption};
+    use crate::provider::DbProvider;
+    use crate::schema::TableKind;
+    use crate::{ConnectionConfig, DatabaseDriver};
+    use std::time::{Duration, Instant};
+
+    fn config(server: Server, variable: &str) -> ConnectionConfig {
+        let url = std::env::var(variable)
+            .unwrap_or_else(|_| panic!("{variable} env var required for integration tests"));
+        let url = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+        let (account, address) = url.rsplit_once('@').expect("user:password@host:port");
+        let (username, password) = account.split_once(':').unwrap_or((account, ""));
+        let (host, port) = address
+            .trim_end_matches('/')
+            .split_once(':')
+            .expect("host:port");
+        ConnectionConfig {
+            driver: server.driver(),
+            host: host.to_string(),
+            port: port.parse().expect("a port"),
+            username: username.to_string(),
+            password: password.to_string(),
+            ..ConnectionConfig::default()
+        }
+    }
+
+    fn create_probe(server: Server) -> &'static str {
+        match server {
+            Server::StarRocks => {
+                "CREATE TABLE probe (id BIGINT NOT NULL, name VARCHAR(50), \
+                 total DECIMAL(20, 6), day DATE, moment DATETIME, doc JSON, big LARGEINT) \
+                 PRIMARY KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 1 \
+                 PROPERTIES (\"replication_num\" = \"1\")"
+            }
+            Server::Doris => {
+                "CREATE TABLE probe (id BIGINT NOT NULL, name VARCHAR(50), \
+                 total DECIMAL(20, 6), day DATE, moment DATETIME, doc JSON, big LARGEINT) \
+                 UNIQUE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 1 \
+                 PROPERTIES (\"replication_num\" = \"1\")"
+            }
+            _ => {
+                "CREATE TABLE probe (id BIGINT NOT NULL PRIMARY KEY, name VARCHAR(50), \
+                 total DECIMAL(20, 6), day DATE, moment DATETIME, doc JSON, \
+                 big BIGINT UNSIGNED)"
+            }
+        }
+    }
+
+    async fn count(provider: &MySqlProvider, database: &str) -> String {
+        provider
+            .execute_query(database, "SELECT COUNT(*) AS n FROM probe")
+            .await
+            .expect("the rows are counted")
+            .rows[0][0]
+            .clone()
+            .expect("a number")
+    }
+
+    async fn behaves(server: Server, variable: &str) {
+        let config = config(server, variable);
+        let mut wrong = config.clone();
+        wrong.password = "certainly not the password".to_string();
+        assert!(
+            MySqlProvider::connect(&wrong).await.is_err(),
+            "a wrong password is refused"
+        );
+
+        let mut saved_as_mysql = config.clone();
+        saved_as_mysql.driver = DatabaseDriver::MySQL;
+        let found = MySqlProvider::connect(&saved_as_mysql)
+            .await
+            .expect("a connection saved as MySQL still opens");
+        assert_eq!(found.server, server, "the server is recognised");
+        found.ping().await.expect("ping");
+        found.list_databases().await.expect("its databases");
+        drop(found);
+
+        let provider = MySqlProvider::connect(&config).await.expect("connect");
+        provider.ping().await.expect("ping");
+        let database = format!("zdbt_{}", uuid::Uuid::new_v4().simple());
+        provider
+            .execute_query("", &format!("CREATE DATABASE `{database}`"))
+            .await
+            .expect("create the database");
+        provider
+            .execute_query(&database, create_probe(server))
+            .await
+            .expect("create the table");
+
+        reads_what_was_written(&provider, &database).await;
+        lists_its_objects(&provider, server, &database).await;
+        edits_and_keeps_transactions(&provider, server, &database).await;
+        refuses_writes_when_read_only(&provider, &database).await;
+        explains(&provider, server, &database).await;
+        stops_a_long_query(&provider, &database).await;
+
+        provider
+            .execute_query("", &format!("DROP DATABASE `{database}`"))
+            .await
+            .expect("clean up");
+    }
+
+    async fn reads_what_was_written(provider: &MySqlProvider, database: &str) {
+        let inserted = provider
+            .execute_query(
+                database,
+                "INSERT INTO probe (id, name, total, day, moment, doc, big) VALUES \
+                 (1, 'Zoë \u{1f98a} it''s', 12345678901234.567890, '2026-08-02', \
+                  '2026-08-02 16:28:50', '{\"a\": 1}', 18446744073709551615), \
+                 (2, NULL, NULL, NULL, NULL, NULL, NULL), (3, '', 0, NULL, NULL, NULL, 0)",
+            )
+            .await
+            .expect("insert");
+        assert_eq!(inserted.rows_affected, 3);
+        let result = provider
+            .execute_query(database, "SELECT * FROM probe ORDER BY id")
+            .await
+            .expect("read");
+        assert_eq!(
+            result.columns,
+            ["id", "name", "total", "day", "moment", "doc", "big"]
+        );
+        let first: Vec<&str> = result.rows[0]
+            .iter()
+            .map(|cell| cell.as_deref().unwrap_or("NULL"))
+            .collect();
+        assert_eq!(
+            first[..5],
+            [
+                "1",
+                "Zoë \u{1f98a} it's",
+                "12345678901234.567890",
+                "2026-08-02",
+                "2026-08-02 16:28:50"
+            ]
+        );
+        assert!(first[5].contains("\"a\""), "{}", first[5]);
+        assert_eq!(first[6], "18446744073709551615");
+        assert!(result.rows[1][1..].iter().all(Option::is_none));
+        assert_eq!(result.rows[2][1].as_deref(), Some(""));
+
+        let page = provider
+            .driver
+            .page_query("SELECT id FROM probe ORDER BY id DESC", 1, 1)
+            .expect("a page");
+        let page = provider
+            .execute_query(database, &page)
+            .await
+            .expect("read a page");
+        assert_eq!(page.rows, [[Some("2".to_string())]]);
+
+        let quoted = provider.driver.quote_string("C:\\it's");
+        let result = provider
+            .execute_query(database, &format!("SELECT {quoted} AS a"))
+            .await
+            .expect("a literal with a backslash");
+        assert_eq!(result.rows[0][0].as_deref(), Some("C:\\it's"));
+    }
+
+    async fn lists_its_objects(provider: &MySqlProvider, server: Server, database: &str) {
+        provider
+            .execute_query(database, "CREATE VIEW probe_view AS SELECT id FROM probe")
+            .await
+            .expect("create a view");
+        assert!(
+            provider
+                .list_databases()
+                .await
+                .expect("the databases")
+                .iter()
+                .any(|listed| listed.name == database)
+        );
+        let tables = provider.list_tables(database).await.expect("the tables");
+        let is_view = |name: &str| {
+            tables
+                .iter()
+                .find(|table| table.name == name)
+                .map(|table| matches!(table.kind, TableKind::View))
+        };
+        assert_eq!(is_view("probe"), Some(false));
+        assert_eq!(is_view("probe_view"), Some(true));
+        assert_eq!(
+            provider.list_views(database).await.expect("the views"),
+            ["probe_view"]
+        );
+
+        let columns = provider
+            .describe_table(database, "probe")
+            .await
+            .expect("the columns");
+        assert_eq!(columns.len(), 7);
+        assert_eq!(columns[0].name, "id");
+        assert_eq!(columns[0].column_key.as_deref(), Some("PRI"), "{columns:?}");
+        assert!(!columns[0].is_nullable && columns[1].is_nullable);
+        assert!(columns[2].data_type.contains("decimal"), "{columns:?}");
+        let described = provider
+            .describe_database(database, &["probe".to_string()])
+            .await
+            .expect("every column");
+        assert_eq!(described["probe"].len(), 7);
+
+        let indexes = provider
+            .list_indexes(database, "probe")
+            .await
+            .expect("the indexes");
+        assert!(
+            indexes
+                .iter()
+                .any(|index| index.unique && index.columns == ["id"]),
+            "{indexes:?}"
+        );
+        for table in ["probe", "probe_view"] {
+            let ddl = provider
+                .get_table_ddl(database, table)
+                .await
+                .expect("the definition");
+            assert!(ddl.to_uppercase().contains("CREATE"), "{ddl}");
+        }
+        let ddl = provider
+            .get_database_ddl(database)
+            .await
+            .expect("the definition of the database");
+        assert!(ddl.contains(database), "{ddl}");
+
+        provider
+            .list_foreign_keys(database, "probe")
+            .await
+            .expect("foreign keys");
+        provider
+            .list_check_constraints(database, "probe")
+            .await
+            .expect("checks");
+        provider
+            .list_triggers(database, "probe")
+            .await
+            .expect("triggers");
+        provider.list_procedures(database).await.expect("routines");
+        provider.list_sequences(database).await.expect("sequences");
+        provider.list_events(database).await.expect("events");
+        let users = provider.list_users().await.expect("users");
+        assert!(users.iter().any(|user| user.name == "root"), "{users:?}");
+
+        if server == Server::TiDb {
+            for statement in [
+                "CREATE SEQUENCE numbers INCREMENT BY 5",
+                "CREATE TABLE random_key (id BIGINT PRIMARY KEY AUTO_RANDOM, v VECTOR(3))",
+                "INSERT INTO random_key (v) VALUES ('[1,2,3]')",
+            ] {
+                provider
+                    .execute_query(database, statement)
+                    .await
+                    .expect(statement);
+            }
+            let sequences = provider.list_sequences(database).await.expect("sequences");
+            assert_eq!(sequences[0].name, "numbers");
+            assert_eq!(sequences[0].increment, Some(5));
+            let tables = provider.list_tables(database).await.expect("the tables");
+            assert!(!tables.iter().any(|table| table.name == "numbers"));
+            let columns = provider
+                .describe_table(database, "random_key")
+                .await
+                .expect("the columns");
+            assert_eq!(columns[0].extra, "auto_increment");
+            let vector = provider
+                .execute_query(database, "SELECT v FROM random_key")
+                .await
+                .expect("a vector");
+            assert_eq!(vector.rows[0][0].as_deref(), Some("[1,2,3]"));
+        }
+        if server.has_catalogs() {
+            let result = provider
+                .execute_query(database, "SHOW CATALOGS")
+                .await
+                .expect("the catalogs");
+            assert!(!result.rows.is_empty());
+        }
+
+        provider
+            .rename_table(database, "probe", "renamed")
+            .await
+            .expect("rename");
+        provider
+            .rename_table(database, "renamed", "probe")
+            .await
+            .expect("rename back");
+    }
+
+    async fn edits_and_keeps_transactions(
+        provider: &MySqlProvider,
+        server: Server,
+        database: &str,
+    ) {
+        provider
+            .execute_query(database, "UPDATE `probe` SET `name` = 'new' WHERE `id` = 2")
+            .await
+            .expect("update a row by its key");
+        let result = provider
+            .execute_query(database, "SELECT name FROM probe WHERE id = 2")
+            .await
+            .expect("read it");
+        assert_eq!(result.rows[0][0].as_deref(), Some("new"));
+        provider
+            .execute_query(database, "DELETE FROM `probe` WHERE `id` = 3")
+            .await
+            .expect("delete a row by its key");
+        assert_eq!(count(provider, database).await, "2");
+
+        if !server.holds_transactions() {
+            assert!(!provider.holds_transactions());
+            let error = provider
+                .execute_query(database, "BEGIN")
+                .await
+                .expect_err("no transaction is opened");
+            assert!(error.to_string().contains("by themselves"), "{error:#}");
+            assert!(provider.begin_transaction(database, None).await.is_err());
+            return;
+        }
+        provider
+            .begin_transaction(database, Some(Duration::from_secs(60)))
+            .await
+            .expect("begin");
+        assert!(provider.transaction_open_since().is_some());
+        provider
+            .execute_query(database, "INSERT INTO probe (id) VALUES (10)")
+            .await
+            .expect("insert");
+        assert_eq!(count(provider, database).await, "3");
+        provider.rollback_transaction().await.expect("roll back");
+        assert_eq!(count(provider, database).await, "2");
+    }
+
+    async fn refuses_writes_when_read_only(provider: &MySqlProvider, database: &str) {
+        provider
+            .execute_guarded(database, "-- a note\nSELECT 'it\\'s', COUNT(*) FROM probe")
+            .await
+            .expect("a read runs");
+        provider
+            .execute_read_only(database, "SELECT COUNT(*) FROM probe")
+            .await
+            .expect("a read runs on its own connection");
+        for statement in [
+            "INSERT INTO probe (id) VALUES (20)",
+            "DELETE FROM probe WHERE id = 1",
+            "DROP TABLE probe",
+            "SELECT 1; DROP TABLE probe",
+            "EXPLAIN ANALYZE DELETE FROM probe WHERE id = 1",
+        ] {
+            assert!(
+                provider.execute_guarded(database, statement).await.is_err(),
+                "{statement}"
+            );
+        }
+        assert_eq!(count(provider, database).await, "2");
+    }
+
+    async fn explains(provider: &MySqlProvider, server: Server, database: &str) {
+        let query = "SELECT a.id FROM probe a JOIN probe b ON a.id = b.id";
+        let driver = server.driver();
+        for plan in [
+            driver.explain_query(query),
+            driver.native_explain_query(query),
+            driver.explain_analyze_query(query),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let result = provider
+                .execute_query(database, &plan)
+                .await
+                .unwrap_or_else(|error| panic!("{plan}: {error:#}"));
+            assert!(!result.rows.is_empty(), "{plan}");
+        }
+    }
+
+    async fn stops_a_long_query(provider: &MySqlProvider, database: &str) {
+        let started = Instant::now();
+        let (answer, stopped) = futures::join!(
+            provider.execute_query(database, "SELECT SLEEP(60)"),
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                provider.interrupt(Interrupt::Statement).await
+            }
+        );
+        assert_eq!(
+            stopped.expect("the request is sent"),
+            Interrupted::Requested
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "it ran for {:?}",
+            started.elapsed()
+        );
+        if let Err(error) = answer {
+            assert!(is_interruption(&error), "{error:#}");
+        }
+        assert_eq!(count(provider, database).await, "2", "the session lives on");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn tidb_behaves_as_it_is_described() {
+        behaves(Server::TiDb, "TIDB_TEST_URL").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn starrocks_behaves_as_it_is_described() {
+        behaves(Server::StarRocks, "STARROCKS_TEST_URL").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn doris_behaves_as_it_is_described() {
+        behaves(Server::Doris, "DORIS_TEST_URL").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn singlestore_behaves_as_it_is_described() {
+        behaves(Server::SingleStore, "SINGLESTORE_TEST_URL").await;
     }
 }
 

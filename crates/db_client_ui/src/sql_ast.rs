@@ -3,20 +3,28 @@
 use std::ops::Range;
 
 use db_client::DatabaseDriver;
-use sqlparser::ast::Statement;
+use sqlparser::ast::{
+    Expr, Ident, Query, RenameSelectItem, Select, SelectItem, SetExpr, Statement, TableFactor,
+    WildcardAdditionalOptions,
+};
 use sqlparser::dialect::{
-    BigQueryDialect, ClickHouseDialect, Dialect, GenericDialect, MsSqlDialect, MySqlDialect,
-    PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
+    BigQueryDialect, ClickHouseDialect, DatabricksDialect, Dialect, DuckDbDialect, GenericDialect,
+    MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect, RedshiftSqlDialect,
+    SQLiteDialect, SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
 
-use crate::console_statements::statement_spans;
+use crate::console_statements::{
+    EtcdCommands, SapHanaSql, SurrealQlStatements, WarehouseSql, statement_spans,
+};
 
 /// Returns the sqlparser dialect matching a connection's driver.
 ///
-/// MariaDB and CockroachDB have no dialect of their own there and are read as
-/// the database they are compatible with, and Trino is read by the widest of the
-/// dialects. Redis, MongoDB, Cassandra, Aerospike, Neo4j, DynamoDB, InfluxDB
+/// The databases that are compatible with MySQL or PostgreSQL mostly have no dialect
+/// of their own there and are read as the one they are compatible with. Trino is read
+/// by the widest of the dialects, and SAP HANA by one of ours. Couchbase's SQL++ has too many
+/// clauses that none of them has. Redis, MongoDB, Cassandra, Aerospike, Neo4j,
+/// DynamoDB, InfluxDB, SurrealDB, Kafka, etcd
 /// and the search engines have no SQL grammar at all, so
 /// they deliberately have no dialect (MongoDB's console accepts its own tiny
 /// SELECT/INSERT/UPDATE/DELETE subset — see `db_client::mongo_provider` —
@@ -25,23 +33,76 @@ use crate::console_statements::statement_spans;
 /// language at all and is accessed through its own Get/Put/Scan form).
 pub(crate) fn dialect_for_driver(driver: DatabaseDriver) -> Option<Box<dyn Dialect>> {
     match driver {
-        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => Some(Box::new(MySqlDialect {})),
-        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => {
-            Some(Box::new(PostgreSqlDialect {}))
-        }
+        DatabaseDriver::MySQL
+        | DatabaseDriver::MariaDb
+        | DatabaseDriver::TiDb
+        | DatabaseDriver::SingleStore => Some(Box::new(MySqlDialect {})),
+        DatabaseDriver::StarRocks => Some(Box::new(WarehouseSql {
+            nests_comments: false,
+        })),
+        DatabaseDriver::Doris => Some(Box::new(WarehouseSql {
+            nests_comments: true,
+        })),
+        DatabaseDriver::PostgreSQL
+        | DatabaseDriver::CockroachDb
+        | DatabaseDriver::TimescaleDb
+        | DatabaseDriver::YugabyteDb
+        | DatabaseDriver::Greenplum
+        | DatabaseDriver::QuestDb => Some(Box::new(PostgreSqlDialect {})),
         DatabaseDriver::SqlServer => Some(Box::new(MsSqlDialect {})),
         DatabaseDriver::SQLite => Some(Box::new(SQLiteDialect {})),
         DatabaseDriver::ClickHouse => Some(Box::new(ClickHouseDialect {})),
-        DatabaseDriver::Redis => None,
+        DatabaseDriver::Redshift => Some(Box::new(RedshiftSqlDialect {})),
+        DatabaseDriver::Databricks => Some(Box::new(DatabricksDialect {})),
+        DatabaseDriver::Oracle => Some(Box::new(OracleDialect {})),
+        DatabaseDriver::DuckDb => Some(Box::new(DuckDbDialect {})),
+        DatabaseDriver::Redis | DatabaseDriver::Valkey => None,
         DatabaseDriver::MongoDB => None,
         DatabaseDriver::Cassandra => None,
         DatabaseDriver::Aerospike => None,
         DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => None,
         DatabaseDriver::Trino => Some(Box::new(GenericDialect {})),
+        DatabaseDriver::SapHana => Some(Box::new(SapHanaSql)),
         DatabaseDriver::Snowflake => Some(Box::new(SnowflakeDialect {})),
         DatabaseDriver::BigQuery => Some(Box::new(BigQueryDialect {})),
-        DatabaseDriver::Neo4j | DatabaseDriver::DynamoDb | DatabaseDriver::InfluxDb => None,
+        DatabaseDriver::Neo4j
+        | DatabaseDriver::DynamoDb
+        | DatabaseDriver::InfluxDb
+        | DatabaseDriver::Kafka
+        | DatabaseDriver::Couchbase
+        | DatabaseDriver::SurrealDb
+        | DatabaseDriver::Etcd => None,
     }
+}
+
+/// The dialect that says where the statements of a console end. The same as
+/// [`dialect_for_driver`], but for the languages that no grammar of SQL reads and that
+/// still have rules of their own for that.
+pub(crate) fn splitting_dialect_for_driver(driver: DatabaseDriver) -> Option<Box<dyn Dialect>> {
+    match driver {
+        DatabaseDriver::SurrealDb => Some(Box::new(SurrealQlStatements)),
+        DatabaseDriver::Etcd => Some(Box::new(EtcdCommands)),
+        _ => dialect_for_driver(driver),
+    }
+}
+
+/// Whether the dialect that reads this driver's SQL lacks clauses the database has in
+/// everyday queries, `SAMPLE BY` or `WITH HINT`: what it cannot read is then no sign of
+/// a mistake.
+pub(crate) fn has_clauses_of_its_own(driver: DatabaseDriver) -> bool {
+    matches!(
+        driver,
+        DatabaseDriver::QuestDb
+            | DatabaseDriver::YugabyteDb
+            | DatabaseDriver::Greenplum
+            | DatabaseDriver::Redshift
+            | DatabaseDriver::SapHana
+            | DatabaseDriver::Oracle
+            | DatabaseDriver::DuckDb
+            | DatabaseDriver::StarRocks
+            | DatabaseDriver::Doris
+            | DatabaseDriver::SingleStore
+    )
 }
 
 /// Pretty-prints every statement in `text` (keyword case, indentation, line
@@ -54,7 +115,14 @@ pub(crate) fn dialect_for_driver(driver: DatabaseDriver) -> Option<Box<dyn Diale
 pub(crate) fn format_sql(text: &str, driver: DatabaseDriver) -> Option<String> {
     let dialect = dialect_for_driver(driver)?;
     let format_dialect = match driver {
-        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => sqlformat::Dialect::PostgreSql,
+        DatabaseDriver::PostgreSQL
+        | DatabaseDriver::CockroachDb
+        | DatabaseDriver::TimescaleDb
+        | DatabaseDriver::YugabyteDb
+        | DatabaseDriver::Greenplum
+        | DatabaseDriver::QuestDb
+        | DatabaseDriver::Redshift
+        | DatabaseDriver::DuckDb => sqlformat::Dialect::PostgreSql,
         DatabaseDriver::SqlServer => sqlformat::Dialect::SQLServer,
         DatabaseDriver::MySQL
         | DatabaseDriver::MariaDb
@@ -71,7 +139,19 @@ pub(crate) fn format_sql(text: &str, driver: DatabaseDriver) -> Option<String> {
         | DatabaseDriver::DynamoDb
         | DatabaseDriver::InfluxDb
         | DatabaseDriver::Snowflake
-        | DatabaseDriver::BigQuery => sqlformat::Dialect::Generic,
+        | DatabaseDriver::BigQuery
+        | DatabaseDriver::TiDb
+        | DatabaseDriver::StarRocks
+        | DatabaseDriver::Doris
+        | DatabaseDriver::SingleStore
+        | DatabaseDriver::Valkey
+        | DatabaseDriver::Kafka
+        | DatabaseDriver::Couchbase
+        | DatabaseDriver::SurrealDb
+        | DatabaseDriver::Etcd
+        | DatabaseDriver::Databricks
+        | DatabaseDriver::SapHana
+        | DatabaseDriver::Oracle => sqlformat::Dialect::Generic,
     };
     let options = sqlformat::FormatOptions {
         uppercase: Some(true),
@@ -149,9 +229,203 @@ pub(crate) fn try_parse_statement_at_with_span(
     statements.pop().map(|statement| (statement, trimmed_span))
 }
 
+/// Whether the query `sql` lists the system column `column` of `table`, its only table,
+/// under its own name, so that a value there is the address of a row. What cannot be
+/// parsed is not trusted.
+pub(crate) fn selects_system_column(
+    sql: &str,
+    driver: DatabaseDriver,
+    table: &str,
+    column: &str,
+) -> bool {
+    let Some(select) = plain_select(sql, driver) else {
+        return false;
+    };
+    let [from] = select.from.as_slice() else {
+        return false;
+    };
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        ..
+    } = &from.relation
+    else {
+        return false;
+    };
+    let table_name = name.0.last().and_then(|part| part.as_ident());
+    if !from.joins.is_empty() || !table_name.is_some_and(|name| is_named(name, table)) {
+        return false;
+    }
+    let qualifier = alias.as_ref().map(|alias| &alias.name).or(table_name);
+    let is_the_column = |expression: &Expr| match expression {
+        Expr::Identifier(name) => is_named(name, column),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [.., owner, name] => {
+                is_named(name, column)
+                    && qualifier.is_some_and(|qualifier| is_named(owner, &qualifier.value))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    let count = select
+        .projection
+        .iter()
+        .filter(|item| match item {
+            SelectItem::UnnamedExpr(expression) => is_the_column(expression),
+            SelectItem::ExprWithAlias { expr, alias } => {
+                is_named(alias, column) && is_the_column(expr)
+            }
+            _ => false,
+        })
+        .count();
+    count == 1
+        && !select
+            .projection
+            .iter()
+            .any(|item| gives_the_name_away(item, column))
+}
+
+/// Whether the query `sql` calls something else by the name of `column`, as
+/// `SELECT 0 AS id, * FROM t` does. A row must not be looked for by such a value.
+pub(crate) fn gives_another_value_the_name(
+    sql: &str,
+    driver: DatabaseDriver,
+    column: &str,
+) -> bool {
+    plain_select(sql, driver).is_some_and(|select| {
+        select
+            .projection
+            .iter()
+            .any(|item| gives_the_name_away(item, column))
+    })
+}
+
+/// The one `SELECT` that `sql` is made of. A name defined by `WITH` may be that of a
+/// table, so such a query is not one.
+fn plain_select(sql: &str, driver: DatabaseDriver) -> Option<Box<Select>> {
+    let dialect = dialect_for_driver(driver)?;
+    let statements = Parser::parse_sql(dialect.as_ref(), sql).ok()?;
+    let [Statement::Query(query)]: [Statement; 1] = statements.try_into().ok()? else {
+        return None;
+    };
+    let Query { with, body, .. } = *query;
+    match (with, *body) {
+        (None, SetExpr::Select(select)) => Some(select),
+        _ => None,
+    }
+}
+
+fn is_named(identifier: &Ident, name: &str) -> bool {
+    identifier.value.eq_ignore_ascii_case(name)
+}
+
+fn gives_the_name_away(item: &SelectItem, column: &str) -> bool {
+    match item {
+        SelectItem::UnnamedExpr(_) => false,
+        SelectItem::ExprWithAlias { expr, alias } => {
+            let is_the_same = match expr {
+                Expr::Identifier(name) => is_named(name, column),
+                Expr::CompoundIdentifier(parts) => {
+                    parts.last().is_some_and(|name| is_named(name, column))
+                }
+                _ => false,
+            };
+            is_named(alias, column) && !is_the_same
+        }
+        SelectItem::ExprWithAliases { aliases, .. } => {
+            aliases.iter().any(|alias| is_named(alias, column))
+        }
+        SelectItem::QualifiedWildcard(_, options) | SelectItem::Wildcard(options) => {
+            replaces_the_column(options, column)
+        }
+    }
+}
+
+fn replaces_the_column(options: &WildcardAdditionalOptions, column: &str) -> bool {
+    let is_replaced = options.opt_replace.as_ref().is_some_and(|replaced| {
+        replaced
+            .items
+            .iter()
+            .any(|item| is_named(&item.column_name, column))
+    });
+    let is_a_new_name = match &options.opt_rename {
+        None => false,
+        Some(RenameSelectItem::Single(renamed)) => is_named(&renamed.alias, column),
+        Some(RenameSelectItem::Multiple(renamed)) => renamed
+            .iter()
+            .any(|renamed| is_named(&renamed.alias, column)),
+    };
+    is_replaced || is_a_new_name
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_column_is_known_from_what_only_has_its_name() {
+        let selects =
+            |sql: &str| selects_system_column(sql, DatabaseDriver::DuckDb, "orders", "rowid");
+        for sql in [
+            "SELECT rowid, * FROM orders",
+            "select RowId, total from main.orders where total > 1 order by 1 limit 5;",
+            "SELECT orders.rowid, total FROM orders",
+            "SELECT o.rowid AS rowid, o.* FROM orders AS o",
+            "SELECT * EXCLUDE (note), rowid FROM orders",
+        ] {
+            assert!(selects(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 0 AS rowid, * FROM orders",
+            "SELECT 0 AS rowid, rowid FROM orders",
+            "SELECT rowid, rowid FROM orders",
+            "SELECT total AS rowid FROM orders",
+            "SELECT rowid + 1 AS rowid FROM orders",
+            "SELECT rowid AS number, * FROM orders",
+            "SELECT * RENAME (total AS rowid), rowid FROM orders",
+            "SELECT customers.rowid FROM orders",
+            "SELECT rowid FROM customers",
+            "SELECT orders.rowid FROM orders, customers",
+            "SELECT orders.rowid FROM orders JOIN customers ON true",
+            "SELECT rowid FROM (SELECT 0 AS rowid) AS orders",
+            "SELECT rowid FROM orders(1)",
+            "WITH orders AS (SELECT 0 AS rowid) SELECT rowid FROM orders",
+            "SELECT rowid FROM orders UNION ALL SELECT 0",
+            "SELECT * FROM orders",
+            "SELECT rowid FROM",
+            "",
+        ] {
+            assert!(!selects(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_another_value_by_that_name_is_noticed() {
+        let gives = |sql: &str, driver| gives_another_value_the_name(sql, driver, "id");
+        for sql in ["SELECT 0 AS id, * FROM t", "SELECT price AS ID FROM t"] {
+            for driver in [
+                DatabaseDriver::MySQL,
+                DatabaseDriver::PostgreSQL,
+                DatabaseDriver::SQLite,
+            ] {
+                assert!(gives(sql, driver), "{driver}: {sql}");
+            }
+        }
+        assert!(gives(
+            "SELECT * REPLACE (0 AS id) FROM t",
+            DatabaseDriver::DuckDb
+        ));
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT id, 1 AS one FROM t",
+            "SELECT t.id AS id FROM t",
+            "nothing that is SQL",
+        ] {
+            assert!(!gives(sql, DatabaseDriver::MySQL), "{sql}");
+        }
+    }
 
     fn dialect_is<D: Dialect + 'static>(driver: DatabaseDriver) -> bool {
         dialect_for_driver(driver)
@@ -167,6 +441,14 @@ mod tests {
         assert!(dialect_is::<ClickHouseDialect>(DatabaseDriver::ClickHouse));
         assert!(dialect_is::<MsSqlDialect>(DatabaseDriver::SqlServer));
         assert!(dialect_is::<MySqlDialect>(DatabaseDriver::MariaDb));
+        assert!(dialect_is::<MySqlDialect>(DatabaseDriver::TiDb));
+        assert!(dialect_is::<WarehouseSql>(DatabaseDriver::Doris));
+        assert!(dialect_is::<PostgreSqlDialect>(DatabaseDriver::TimescaleDb));
+        assert!(dialect_is::<RedshiftSqlDialect>(DatabaseDriver::Redshift));
+        assert!(dialect_is::<DatabricksDialect>(DatabaseDriver::Databricks));
+        assert!(dialect_is::<OracleDialect>(DatabaseDriver::Oracle));
+        assert!(dialect_is::<DuckDbDialect>(DatabaseDriver::DuckDb));
+        assert!(dialect_is::<SapHanaSql>(DatabaseDriver::SapHana));
         assert!(dialect_is::<PostgreSqlDialect>(DatabaseDriver::CockroachDb));
         assert!(dialect_for_driver(DatabaseDriver::Elasticsearch).is_none());
         assert!(dialect_for_driver(DatabaseDriver::OpenSearch).is_none());
@@ -175,6 +457,15 @@ mod tests {
         assert!(dialect_is::<BigQueryDialect>(DatabaseDriver::BigQuery));
         assert!(dialect_for_driver(DatabaseDriver::Neo4j).is_none());
         assert!(dialect_for_driver(DatabaseDriver::DynamoDb).is_none());
+        for driver in [
+            DatabaseDriver::Valkey,
+            DatabaseDriver::Kafka,
+            DatabaseDriver::Couchbase,
+            DatabaseDriver::SurrealDb,
+            DatabaseDriver::Etcd,
+        ] {
+            assert!(dialect_for_driver(driver).is_none(), "{driver}");
+        }
     }
 
     #[test]
@@ -186,6 +477,21 @@ mod tests {
         .expect("valid Transact-SQL formats");
         assert!(formatted.contains("[order]"), "{formatted}");
         assert!(formatted.contains("[dbo].[orders]"), "{formatted}");
+    }
+
+    #[test]
+    fn two_dashes_open_a_comment_with_no_space_after_them_in_a_warehouse() {
+        let text = "SELECT 1 --it's; not the end\n; SELECT 2";
+        for driver in [DatabaseDriver::StarRocks, DatabaseDriver::Doris] {
+            let dialect = dialect_for_driver(driver).expect("a dialect");
+            let spans = statement_spans(text, Some(dialect.as_ref()));
+            let last = spans.last().expect("a statement").clone();
+            assert_eq!(text[last].trim(), "SELECT 2", "{driver}");
+            assert!(
+                try_parse_statement_at(text, driver, 0).is_some(),
+                "{driver}"
+            );
+        }
     }
 
     #[test]

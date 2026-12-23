@@ -1,7 +1,9 @@
 use crate::aerospike_view::AerospikeView;
 use crate::compare_data::{CompareDataView, Comparison, LoadedRows};
 use crate::connection_view;
-use crate::console_statements::{hash_starts_a_comment, statement_separators};
+use crate::console_statements::{
+    SapHanaSql, hash_starts_a_comment, is_a_block, statement_separators,
+};
 use crate::data_import::ImportDataView;
 use crate::db_migration::{
     BUNDLE_VERSION, ConsoleFile, EncryptedSecrets, ExportBundle, decrypt_secrets, encrypt_secrets,
@@ -34,10 +36,14 @@ use crate::whole_table_question::{OnAnswer, WholeTableQuestion, changes_to_ask_a
 use anyhow::Context as _;
 use collections::{HashMap, HashSet};
 use db::kvp::KeyValueStore;
+use db_client::sql_script::{self, ScriptDialect};
 use db_client::{
     ConnectionConfig, ConnectionId, DEFAULT_PAGE_SIZE, DatabaseDriver, Folder, FolderId,
     ProcedureKind, QueryLanguage, QueryResult, RowSelection, TableName,
+    couchbase::{self, NewDocument},
+    etcd,
     schema::{ColumnInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo, SequenceInfo, TriggerInfo},
+    surrealql,
 };
 use editor::{Editor, EditorEvent, GotoDefinitionKind, SemanticsProvider, ToOffset, ToPoint};
 use futures::future::Shared;
@@ -57,7 +63,7 @@ use project::{
 };
 use serde::{Deserialize, Serialize};
 use settings::{Settings as _, SubqueryChoice};
-use sqlparser::dialect::Dialect;
+use sqlparser::dialect::{Dialect, OracleDialect};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -1084,7 +1090,7 @@ fn parse_table_reference(
     // happily treat any keyword under the cursor as a candidate table and
     // make it Ctrl+click-navigable.
     if database.is_none()
-        && crate::sql_completion_provider::CORE_KEYWORDS
+        && crate::dialect_words::CORE_KEYWORDS
             .iter()
             .any(|keyword| keyword.eq_ignore_ascii_case(&table))
     {
@@ -1539,7 +1545,7 @@ fn column_reference_at_offset(text: &str, offset: usize) -> Option<SqlColumnRefe
     // user wants to navigate; mirror the table scanner's keyword guard so
     // Ctrl+hover does not underline a keyword that has no click target.
     if qualifier.is_none()
-        && crate::sql_completion_provider::CORE_KEYWORDS
+        && crate::dialect_words::CORE_KEYWORDS
             .iter()
             .any(|keyword| keyword.eq_ignore_ascii_case(&column))
     {
@@ -2974,13 +2980,16 @@ fn console_file_extension(driver: DatabaseDriver) -> &'static str {
         // incorrectly. Plain text is the honest choice: no grammar to
         // misapply.
         // Read as SQL, `--` in the middle of a Cypher pattern would be a comment.
-        QueryLanguage::RedisCommands | QueryLanguage::SearchRequests | QueryLanguage::Cypher => {
-            "txt"
-        }
+        QueryLanguage::RedisCommands
+        | QueryLanguage::EtcdCommands
+        | QueryLanguage::SearchRequests
+        | QueryLanguage::SurrealQl
+        | QueryLanguage::Cypher => "txt",
         QueryLanguage::Sql
         | QueryLanguage::Cql
         | QueryLanguage::PartiQl
         | QueryLanguage::InfluxQl
+        | QueryLanguage::TopicSelect
         | QueryLanguage::KeyValue => "sql",
     }
 }
@@ -3157,7 +3166,7 @@ fn install_db_editor_features(
     install_sql_validation(editor.clone(), validation_store, connection_id, cx);
     install_query_marker_invalidation(editor.clone(), cx);
     if let Some(driver) = driver
-        && crate::sql_ast::dialect_for_driver(driver).is_some()
+        && crate::sql_highlight::colours_the_text_of(driver)
     {
         install_sql_highlighting(editor, driver, cx);
     }
@@ -3204,14 +3213,15 @@ fn connection_driver(
     })
 }
 
-/// The SQL dialect of a console's connection; `None` when the connection is
-/// gone or its driver has no SQL grammar.
+/// What says where the statements of a console's connection end; `None` when the
+/// connection is gone or its language has no rules for it but the `;`.
 fn connection_dialect(
     store: &WeakEntity<DatabaseStore>,
     connection_id: ConnectionId,
     cx: &App,
 ) -> Option<Box<dyn Dialect>> {
-    connection_driver(store, connection_id, cx).and_then(crate::sql_ast::dialect_for_driver)
+    connection_driver(store, connection_id, cx)
+        .and_then(crate::sql_ast::splitting_dialect_for_driver)
 }
 
 /// A stable synthetic language-server id for diagnostics produced by the SQL
@@ -3590,17 +3600,65 @@ fn is_ident_char(ch: char) -> bool {
 
 /// Whether `query` waits for values to be typed in. In a request to a search
 /// engine `?size=5` and `{"size":5}` are the address and the body themselves, and
-/// `(:Person)` in Cypher is a label.
+/// `(:Person)` in Cypher is a label, `person:tobie` in SurrealQL is a record, and a key
+/// of etcd may be anything.
+///
+/// A JSON object in SQL++ is full of colons, and its parameters begin with `$` or `@`.
+///
+/// In a trigger of Oracle `:new` is the row, and in SQLScript `:name` is a variable.
 fn takes_parameters(driver: Option<DatabaseDriver>, query: &str) -> bool {
+    let marks = driver.map_or(PARAMETER_MARKS, parameter_marks);
+    let code_of_its_own = match driver {
+        Some(DatabaseDriver::Oracle) => {
+            is_a_block(query, &OracleDialect {})
+                && sql_script::read(query, ScriptDialect::Oracle)
+                    .code
+                    .first()
+                    .is_some_and(|first| first.is("CREATE"))
+        }
+        Some(DatabaseDriver::SapHana) => is_a_block(query, &SapHanaSql),
+        _ => false,
+    };
+    if code_of_its_own {
+        return false;
+    }
     !matches!(
         driver.map(DatabaseDriver::query_language),
-        Some(QueryLanguage::SearchRequests | QueryLanguage::Cypher)
-    ) && !extract_query_parameters(query).is_empty()
+        Some(
+            QueryLanguage::SearchRequests
+                | QueryLanguage::Cypher
+                | QueryLanguage::SurrealQl
+                | QueryLanguage::EtcdCommands
+        )
+    ) && !extract_marked_parameters(query, marks).is_empty()
+}
+
+const PARAMETER_MARKS: &[char] = &[':', '?'];
+
+fn parameter_marks(driver: DatabaseDriver) -> &'static [char] {
+    match driver {
+        DatabaseDriver::Couchbase => &['$', '@'],
+        _ => PARAMETER_MARKS,
+    }
+}
+
+/// Whether the colon at `index` takes a field out of a document, `payload:user.id`,
+/// rather than opening a parameter.
+fn is_a_path_colon(chars: &[char], index: usize) -> bool {
+    chars.get(index) == Some(&':')
+        && index
+            .checked_sub(1)
+            .and_then(|before| chars.get(before))
+            .is_some_and(|before| is_ident_char(*before) || matches!(before, ')' | ']' | '`'))
 }
 
 /// Extracts named query parameters (`:name` or `?name`) in first-seen order,
 /// ignoring occurrences inside string literals and PostgreSQL `::type` casts.
 pub fn extract_query_parameters(sql: &str) -> Vec<String> {
+    extract_marked_parameters(sql, PARAMETER_MARKS)
+}
+
+fn extract_marked_parameters(sql: &str, marks: &[char]) -> Vec<String> {
     let chars: Vec<char> = sql.chars().collect();
     let mut parameters = Vec::new();
     let mut seen = HashSet::default();
@@ -3624,7 +3682,7 @@ pub fn extract_query_parameters(sql: &str) -> Vec<String> {
             index += 2;
             continue;
         }
-        if ch == ':' || ch == '?' {
+        if marks.contains(&ch) && !is_a_path_colon(&chars, index) {
             let mut end = index + 1;
             while end < chars.len() && is_ident_char(chars[end]) {
                 end += 1;
@@ -3662,6 +3720,7 @@ pub fn substitute_query_parameters(
     values: &HashMap<String, String>,
     driver: DatabaseDriver,
 ) -> String {
+    let marks = parameter_marks(driver);
     let chars: Vec<char> = sql.chars().collect();
     let mut output = String::with_capacity(sql.len());
     let mut index = 0;
@@ -3687,7 +3746,7 @@ pub fn substitute_query_parameters(
             index += 2;
             continue;
         }
-        if ch == ':' || ch == '?' {
+        if marks.contains(&ch) && !is_a_path_colon(&chars, index) {
             let mut end = index + 1;
             while end < chars.len() && is_ident_char(chars[end]) {
                 end += 1;
@@ -4714,7 +4773,7 @@ fn run_statements_of_editor(
                     // Both read here, in the same turn the statement finished
                     // and before anything can await: the store keeps only the
                     // last of each, and the next statement overwrites them.
-                    let (staged_in, transaction_edge) = store.read_with(cx, |store, _| {
+                    let (staged_in, transaction_edge, notes) = store.read_with(cx, |store, _| {
                         let connection = store
                             .connections()
                             .iter()
@@ -4722,6 +4781,7 @@ fn run_statements_of_editor(
                         (
                             connection.and_then(|connection| connection.transaction_open_since),
                             connection.and_then(|connection| connection.last_transaction_edge),
+                            store.last_notes(conn_id),
                         )
                     });
                     editor.update(cx, |editor, cx| {
@@ -4765,6 +4825,7 @@ fn run_statements_of_editor(
                             transaction_edge,
                             cx,
                         );
+                        view.show_notes(&notes, cx);
                         match table_context {
                             Some((database, table)) => {
                                 view.set_table_context(store, conn_id, database, table, window, cx);
@@ -4988,6 +5049,32 @@ fn dump_timestamp() -> String {
     now.format(&format).unwrap_or_default()
 }
 
+fn names_and_types(columns: &[ColumnInfo]) -> Vec<(&str, &str)> {
+    columns
+        .iter()
+        .map(|column| (column.name.as_str(), column.data_type.as_str()))
+        .collect()
+}
+
+/// `count` statements that create something in `table`, for the languages that have no
+/// `INSERT` of SQL.
+fn creating_template(
+    driver: DatabaseDriver,
+    table: TableName<'_>,
+    columns: &[ColumnInfo],
+    count: usize,
+) -> Option<String> {
+    match driver {
+        DatabaseDriver::SurrealDb => Some(surrealql::create_template(
+            table.table_name(),
+            &names_and_types(columns),
+            count,
+        )),
+        DatabaseDriver::Etcd => Some(etcd::put_template(table.table_name(), count)),
+        _ => None,
+    }
+}
+
 /// Where the database has a dump tool of its own, the label that names it.
 fn dump_menu_label(driver: DatabaseDriver) -> Option<SharedString> {
     driver
@@ -5010,7 +5097,10 @@ fn supports_relational_query_features(driver: DatabaseDriver) -> bool {
         | QueryLanguage::SearchRequests
         | QueryLanguage::Cypher
         | QueryLanguage::PartiQl
-        | QueryLanguage::InfluxQl => false,
+        | QueryLanguage::InfluxQl
+        | QueryLanguage::TopicSelect
+        | QueryLanguage::SurrealQl
+        | QueryLanguage::EtcdCommands => false,
     }
 }
 
@@ -5021,13 +5111,18 @@ fn supports_relational_query_features(driver: DatabaseDriver) -> bool {
 /// rather than generating an `ALTER TABLE` statement that can only fail.
 fn supports_table_structure_changes(driver: DatabaseDriver) -> bool {
     match driver.query_language() {
+        // Its documents have no columns, and a collection keeps its name.
+        QueryLanguage::Sql if driver == DatabaseDriver::Couchbase => false,
         QueryLanguage::Sql | QueryLanguage::Cql | QueryLanguage::KeyValue => true,
         QueryLanguage::MongoShell
         | QueryLanguage::RedisCommands
         | QueryLanguage::SearchRequests
         | QueryLanguage::Cypher
         | QueryLanguage::PartiQl
-        | QueryLanguage::InfluxQl => false,
+        | QueryLanguage::InfluxQl
+        | QueryLanguage::TopicSelect
+        | QueryLanguage::SurrealQl
+        | QueryLanguage::EtcdCommands => false,
     }
 }
 
@@ -5039,9 +5134,11 @@ fn new_query_button_label(driver: DatabaseDriver) -> &'static str {
         QueryLanguage::MongoShell
         | QueryLanguage::Cypher
         | QueryLanguage::PartiQl
-        | QueryLanguage::InfluxQl => "Queries",
+        | QueryLanguage::InfluxQl
+        | QueryLanguage::TopicSelect
+        | QueryLanguage::SurrealQl => "Queries",
         QueryLanguage::KeyValue => "Get / Put / Scan",
-        QueryLanguage::RedisCommands => "Commands",
+        QueryLanguage::RedisCommands | QueryLanguage::EtcdCommands => "Commands",
         QueryLanguage::SearchRequests => "Requests",
         QueryLanguage::Sql | QueryLanguage::Cql => "SQL Queries",
     }
@@ -5271,7 +5368,7 @@ impl QueryParamsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let inputs = extract_query_parameters(&sql)
+        let inputs = extract_marked_parameters(&sql, parameter_marks(driver))
             .into_iter()
             .map(|name| {
                 let editor = cx.new(|cx| {
@@ -6694,7 +6791,7 @@ impl DatabasePanel {
                                 ed
                             });
                             if let Some(driver) = connection_driver(&store, connection_id, cx)
-                                && crate::sql_ast::dialect_for_driver(driver).is_some()
+                                && crate::sql_highlight::colours_the_text_of(driver)
                             {
                                 install_sql_highlighting(editor.clone(), driver, cx);
                             }
@@ -7346,7 +7443,7 @@ impl DatabasePanel {
         let target_driver = target.config.driver;
         let target_database = match target_driver.default_schema() {
             Some(schema) => schema.to_string(),
-            None => target.config.database.clone().unwrap_or_default(),
+            None => target.config.starting_database().unwrap_or_default(),
         };
 
         let task_id = self.export.next_id;
@@ -8122,14 +8219,16 @@ impl DatabasePanel {
         };
         let workspace = self.workspace.clone();
         let title: SharedString = format!("Compare: {left_table} vs {right_table}").into();
-        let left_query = format!(
-            "SELECT * FROM {}",
-            driver.quote_table(TableName::new(&database, &left_table))
-        );
-        let right_query = format!(
-            "SELECT * FROM {}",
-            driver.quote_table(TableName::new(&database, &right_table))
-        );
+        let whole_table = |table: &str| {
+            let table = driver.quote_table(TableName::new(&database, table));
+            if driver == DatabaseDriver::Couchbase {
+                couchbase::select_all_statement(&table)
+            } else {
+                format!("SELECT * FROM {table}")
+            }
+        };
+        let left_query = whole_table(&left_table);
+        let right_query = whole_table(&right_table);
         cx.spawn_in(window, async move |_this, cx| {
             let left = provider.execute_query(&database, &left_query).await;
             let right = provider.execute_query(&database, &right_query).await;
@@ -8591,9 +8690,24 @@ impl DatabasePanel {
         driver: DatabaseDriver,
         columns: &[ColumnInfo],
     ) -> String {
+        if let Some(statement) = creating_template(driver, table, columns, 1) {
+            return statement;
+        }
         let qt = driver.quote_table(table);
         if columns.is_empty() {
             return format!("INSERT INTO {} {};", qt, driver.default_row_values());
+        }
+        if driver == DatabaseDriver::Couchbase {
+            let document = NewDocument {
+                key: Some("key".to_string()),
+                fields: columns
+                    .iter()
+                    .filter(|column| column.name != couchbase::KEY_COLUMN)
+                    .map(|column| (column.name.clone(), Some(column.name.clone())))
+                    .collect(),
+                json: None,
+            };
+            return format!("{};", couchbase::insert_statement(&qt, &[document]));
         }
         let cols: Vec<String> = columns
             .iter()
@@ -8613,6 +8727,14 @@ impl DatabasePanel {
         driver: DatabaseDriver,
         columns: &[ColumnInfo],
     ) -> String {
+        match driver {
+            DatabaseDriver::SurrealDb => {
+                return surrealql::update_template(table.table_name(), &names_and_types(columns));
+            }
+            // Writing a key again is how it is changed.
+            DatabaseDriver::Etcd => return etcd::put_template(table.table_name(), 1),
+            _ => {}
+        }
         let qt = driver.quote_table(table);
         if columns.is_empty() {
             return format!("UPDATE {} SET  WHERE ;", qt);
@@ -8711,6 +8833,9 @@ impl DatabasePanel {
         columns: &[ColumnInfo],
         count: usize,
     ) -> String {
+        if let Some(statements) = creating_template(driver, table, columns, count) {
+            return statements;
+        }
         let qt = driver.quote_table(table);
         let insertable_cols: Vec<&ColumnInfo> = columns
             .iter()
@@ -8719,6 +8844,29 @@ impl DatabasePanel {
 
         if insertable_cols.is_empty() {
             return format!("-- No insertable columns found for table {qt}");
+        }
+
+        if driver == DatabaseDriver::Couchbase {
+            return (1..=count)
+                .map(|number| {
+                    let fields: Vec<String> = insertable_cols
+                        .iter()
+                        .filter(|column| column.name != couchbase::KEY_COLUMN)
+                        .map(|column| {
+                            let value = match column.data_type.as_str() {
+                                "number" => number.to_string(),
+                                data_type => Self::mock_value(data_type, number),
+                            };
+                            format!("{}: {value}", driver.quote_string(&column.name))
+                        })
+                        .collect();
+                    format!(
+                        "INSERT INTO {qt} (KEY, VALUE) VALUES (UUID(), {{{}}});",
+                        fields.join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
         }
 
         let col_list: Vec<String> = insertable_cols
@@ -8748,6 +8896,11 @@ impl DatabasePanel {
         driver: DatabaseDriver,
         columns: &[ColumnInfo],
     ) -> String {
+        match driver {
+            DatabaseDriver::SurrealDb => return surrealql::delete_template(table.table_name()),
+            DatabaseDriver::Etcd => return etcd::delete_template(table.table_name()),
+            _ => {}
+        }
         let qt = driver.quote_table(table);
         let pk = columns
             .iter()
@@ -12732,6 +12885,11 @@ mod tests {
         assert_eq!(console_file_extension(DatabaseDriver::Trino), "sql");
         assert_eq!(console_file_extension(DatabaseDriver::DynamoDb), "sql");
         assert_eq!(console_file_extension(DatabaseDriver::Neo4j), "txt");
+        assert_eq!(console_file_extension(DatabaseDriver::Valkey), "txt");
+        assert_eq!(console_file_extension(DatabaseDriver::Etcd), "txt");
+        assert_eq!(console_file_extension(DatabaseDriver::SurrealDb), "txt");
+        assert_eq!(console_file_extension(DatabaseDriver::Kafka), "sql");
+        assert_eq!(console_file_extension(DatabaseDriver::DuckDb), "sql");
     }
 
     #[test]
@@ -12749,7 +12907,29 @@ mod tests {
             Some(DatabaseDriver::Neo4j),
             "MATCH (n:Person)-[:KNOWS]->(m) RETURN m"
         ));
+        assert!(!super::takes_parameters(
+            Some(DatabaseDriver::SurrealDb),
+            "SELECT * FROM person:tobie"
+        ));
         assert!(super::takes_parameters(None, "SELECT :id"));
+        let couchbase = Some(DatabaseDriver::Couchbase);
+        assert!(!super::takes_parameters(
+            couchbase,
+            "SELECT {\"a\":b, 'c':d} FROM t"
+        ));
+        assert!(super::takes_parameters(
+            couchbase,
+            "SELECT * FROM t WHERE a = $city"
+        ));
+        let databricks = Some(DatabaseDriver::Databricks);
+        assert!(!super::takes_parameters(
+            databricks,
+            "SELECT payload:user.id, `raw`:a FROM t"
+        ));
+        assert!(super::takes_parameters(
+            databricks,
+            "SELECT * FROM t WHERE a = :city"
+        ));
     }
 
     #[test]
@@ -12766,6 +12946,10 @@ mod tests {
             super::dump_menu_label(DatabaseDriver::PostgreSQL).as_deref(),
             Some("Export with pg_dump…")
         );
+        assert_eq!(
+            super::dump_menu_label(DatabaseDriver::TimescaleDb).as_deref(),
+            Some("Export with pg_dump…")
+        );
         for driver in [
             DatabaseDriver::SqlServer,
             DatabaseDriver::CockroachDb,
@@ -12777,6 +12961,23 @@ mod tests {
             DatabaseDriver::InfluxDb,
             DatabaseDriver::Snowflake,
             DatabaseDriver::BigQuery,
+            DatabaseDriver::TiDb,
+            DatabaseDriver::StarRocks,
+            DatabaseDriver::Doris,
+            DatabaseDriver::SingleStore,
+            DatabaseDriver::YugabyteDb,
+            DatabaseDriver::Greenplum,
+            DatabaseDriver::QuestDb,
+            DatabaseDriver::Redshift,
+            DatabaseDriver::Valkey,
+            DatabaseDriver::Kafka,
+            DatabaseDriver::Couchbase,
+            DatabaseDriver::SurrealDb,
+            DatabaseDriver::Etcd,
+            DatabaseDriver::Databricks,
+            DatabaseDriver::SapHana,
+            DatabaseDriver::Oracle,
+            DatabaseDriver::DuckDb,
         ] {
             assert!(super::dump_menu_label(driver).is_none(), "{driver}");
         }
@@ -12796,6 +12997,9 @@ mod tests {
             DatabaseDriver::Neo4j,
             DatabaseDriver::DynamoDb,
             DatabaseDriver::InfluxDb,
+            DatabaseDriver::Kafka,
+            DatabaseDriver::SurrealDb,
+            DatabaseDriver::Etcd,
         ] {
             assert!(!supports_relational_query_features(driver));
         }
@@ -12813,6 +13017,21 @@ mod tests {
             DatabaseDriver::Trino,
             DatabaseDriver::Snowflake,
             DatabaseDriver::BigQuery,
+            DatabaseDriver::Valkey,
+            DatabaseDriver::TiDb,
+            DatabaseDriver::StarRocks,
+            DatabaseDriver::Doris,
+            DatabaseDriver::SingleStore,
+            DatabaseDriver::TimescaleDb,
+            DatabaseDriver::YugabyteDb,
+            DatabaseDriver::Greenplum,
+            DatabaseDriver::QuestDb,
+            DatabaseDriver::Redshift,
+            DatabaseDriver::Databricks,
+            DatabaseDriver::SapHana,
+            DatabaseDriver::Oracle,
+            DatabaseDriver::DuckDb,
+            DatabaseDriver::Couchbase,
         ] {
             assert!(
                 supports_relational_query_features(driver),
@@ -12838,6 +13057,11 @@ mod tests {
             DatabaseDriver::Neo4j,
             DatabaseDriver::DynamoDb,
             DatabaseDriver::InfluxDb,
+            DatabaseDriver::Valkey,
+            DatabaseDriver::Kafka,
+            DatabaseDriver::SurrealDb,
+            DatabaseDriver::Etcd,
+            DatabaseDriver::Couchbase,
         ] {
             assert!(!supports_table_structure_changes(driver));
         }
@@ -12854,6 +13078,19 @@ mod tests {
             DatabaseDriver::Trino,
             DatabaseDriver::Snowflake,
             DatabaseDriver::BigQuery,
+            DatabaseDriver::TiDb,
+            DatabaseDriver::StarRocks,
+            DatabaseDriver::Doris,
+            DatabaseDriver::SingleStore,
+            DatabaseDriver::TimescaleDb,
+            DatabaseDriver::YugabyteDb,
+            DatabaseDriver::Greenplum,
+            DatabaseDriver::QuestDb,
+            DatabaseDriver::Redshift,
+            DatabaseDriver::Databricks,
+            DatabaseDriver::SapHana,
+            DatabaseDriver::Oracle,
+            DatabaseDriver::DuckDb,
         ] {
             assert!(
                 supports_table_structure_changes(driver),

@@ -1,21 +1,103 @@
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use redis::AsyncCommands;
-use std::time::Instant;
+use redis::aio::ConnectionLike;
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::pki_types::ServerName;
 
-use crate::connection::ConnectionConfig;
+use crate::connection::{ConnectionConfig, DatabaseDriver};
 use crate::provider::DbProvider;
 use crate::schema::{ColumnInfo, DatabaseInfo, QueryResult, TableInfo, TableKind};
+use crate::tls::tls_connector;
+
+const TLS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct RedisProvider {
     client: redis::Client,
+    encryption: Option<Encryption>,
     db_index: i64,
+    /// Redis or Valkey, which answer alike.
+    driver: DatabaseDriver,
+}
+
+/// The client can encrypt by itself, but it knows no mode that checks the authority
+/// and not the name, so it is given a stream that is encrypted already.
+struct Encryption {
+    connector: TlsConnector,
+    host: String,
+    port: u16,
+}
+
+impl Encryption {
+    async fn open(&self) -> Result<TlsStream<TcpStream>> {
+        let Self {
+            connector,
+            host,
+            port,
+        } = self;
+        let name = ServerName::try_from(host.clone())
+            .with_context(|| format!("`{host}` cannot be a server name"))?;
+        let opening = async {
+            let stream = TcpStream::connect((host.as_str(), *port))
+                .await
+                .with_context(|| format!("Cannot connect to {host}:{port}"))?;
+            stream.set_nodelay(true)?;
+            connector.connect(name, stream).await.with_context(|| {
+                format!("The TLS handshake with {host}:{port} failed. Does this port speak TLS?")
+            })
+        };
+        tokio::time::timeout(TLS_CONNECT_TIMEOUT, opening)
+            .await
+            .with_context(|| format!("{host}:{port} did not answer in time"))?
+    }
+}
+
+struct Connection {
+    commands: redis::aio::MultiplexedConnection,
+    /// What moves the bytes of an encrypted connection. The client stops its own by
+    /// itself, and this one would wait for the answer to a command nobody waits for.
+    driver: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(driver) = &self.driver {
+            driver.abort();
+        }
+    }
+}
+
+impl ConnectionLike for Connection {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        command: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, redis::Value> {
+        self.commands.req_packed_command(command)
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        commands: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+        self.commands.req_packed_commands(commands, offset, count)
+    }
+
+    fn get_db(&self) -> i64 {
+        self.commands.get_db()
+    }
 }
 
 impl RedisProvider {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
         let url = build_redis_url(config);
-        let client = redis::Client::open(url).context("Failed to create Redis client")?;
+        let driver = config.driver;
+        let client = redis::Client::open(url)
+            .with_context(|| format!("Failed to create the client of {driver}"))?;
 
         let db_index: i64 = config
             .database
@@ -23,26 +105,57 @@ impl RedisProvider {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        let provider = Self { client, db_index };
+        let encryption = tls_connector(config)?.map(|connector| Encryption {
+            connector,
+            host: config
+                .host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string(),
+            port: config.port,
+        });
+        let provider = Self {
+            client,
+            encryption,
+            db_index,
+            driver,
+        };
         provider
             .ping()
             .await
-            .context("Failed to connect to Redis")?;
+            .with_context(|| format!("Failed to connect to {driver}"))?;
         Ok(provider)
     }
 
-    async fn connection(&self) -> Result<redis::aio::MultiplexedConnection> {
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .context("Failed to get Redis connection")?;
+    async fn connection(&self) -> Result<Connection> {
+        let mut conn = match &self.encryption {
+            None => Connection {
+                commands: self
+                    .client
+                    .get_multiplexed_async_connection()
+                    .await
+                    .with_context(|| format!("Failed to get a connection to {}", self.driver))?,
+                driver: None,
+            },
+            Some(encryption) => {
+                let stream = encryption.open().await?;
+                let settings = &self.client.get_connection_info().redis;
+                let (commands, driver) = redis::aio::MultiplexedConnection::new(settings, stream)
+                    .await
+                    .with_context(|| format!("Failed to sign in to {}", self.driver))?;
+                Connection {
+                    commands,
+                    driver: Some(tokio::spawn(driver)),
+                }
+            }
+        };
         if self.db_index != 0 {
             redis::cmd("SELECT")
                 .arg(self.db_index)
                 .exec_async(&mut conn)
                 .await
-                .context("Failed to SELECT Redis database")?;
+                .with_context(|| format!("Failed to SELECT the database of {}", self.driver))?;
         }
         Ok(conn)
     }
@@ -52,8 +165,14 @@ fn build_redis_url(config: &ConnectionConfig) -> String {
     if config.password.is_empty() {
         format!("redis://{}:{}", config.host, config.port)
     } else {
+        // Connections to Redis are saved with a user name that was never sent.
+        let username = if config.driver == DatabaseDriver::Valkey {
+            urlencoding_encode(config.username.trim())
+        } else {
+            String::new()
+        };
         format!(
-            "redis://:{}@{}:{}",
+            "redis://{username}:{}@{}:{}",
             urlencoding_encode(&config.password),
             config.host,
             config.port,
@@ -105,6 +224,83 @@ fn redis_value_to_string(value: &redis::Value) -> Option<String> {
         }
         _ => Some(format!("{:?}", value)),
     }
+}
+
+/// Whether the reply to a command that changes something is more than a count or an
+/// `OK`: `LPOP` and `HGETDEL` return what they took out.
+fn returns_data(value: &redis::Value) -> bool {
+    !matches!(
+        value,
+        redis::Value::Nil
+            | redis::Value::Okay
+            | redis::Value::Int(_)
+            | redis::Value::SimpleString(_)
+    )
+}
+
+/// The words of a command. One in quotes keeps its spaces, and in double quotes
+/// a backslash writes what cannot be typed, as on the command line of the server.
+/// A quote inside a word is a character of it, so that JSON without spaces needs
+/// no quoting.
+pub(crate) fn command_arguments(text: &str) -> Result<Vec<Vec<u8>>> {
+    let mut arguments = Vec::new();
+    let mut rest = text.trim_start();
+    while let Some(first) = rest.chars().next() {
+        if first != '"' && first != '\'' {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (word, after) = rest.split_at(end);
+            arguments.push(word.as_bytes().to_vec());
+            rest = after.trim_start();
+            continue;
+        }
+        let (argument, after) = quoted_argument(&rest[1..], first)?;
+        anyhow::ensure!(
+            after.is_empty() || after.starts_with(char::is_whitespace),
+            "a closing quote must be followed by a space: {after:?}"
+        );
+        arguments.push(argument);
+        rest = after.trim_start();
+    }
+    Ok(arguments)
+}
+
+/// Reads up to the closing `quote` and returns what follows it as well.
+fn quoted_argument(text: &str, quote: char) -> Result<(Vec<u8>, &str)> {
+    let mut argument = Vec::new();
+    let mut rest = text;
+    while let Some(character) = rest.chars().next() {
+        rest = &rest[character.len_utf8()..];
+        if character == quote {
+            return Ok((argument, rest));
+        }
+        let escaped = (character == '\\')
+            .then(|| rest.chars().next())
+            .flatten()
+            .filter(|escaped| quote == '"' || *escaped == '\'');
+        let Some(escaped) = escaped else {
+            argument.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        };
+        rest = &rest[escaped.len_utf8()..];
+        if escaped == 'x'
+            && let Some(digits) = rest.get(..2)
+            && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+        {
+            argument.push(u8::from_str_radix(digits, 16)?);
+            rest = &rest[2..];
+            continue;
+        }
+        let written = match escaped {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'b' => '\u{8}',
+            'a' => '\u{7}',
+            other => other,
+        };
+        argument.extend_from_slice(written.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    anyhow::bail!("the quote {quote} is not closed")
 }
 
 fn is_read_command(cmd: &str) -> bool {
@@ -326,7 +522,10 @@ impl DbProvider for RedisProvider {
     }
 
     async fn get_database_ddl(&self, _database: &str) -> Result<String> {
-        Ok("-- Redis is schemaless; there is no CREATE DATABASE statement.\n".to_string())
+        Ok(format!(
+            "-- {} is schemaless; there is no CREATE DATABASE statement.\n",
+            self.driver
+        ))
     }
 
     async fn get_table_ddl(&self, database: &str, table: &str) -> Result<String> {
@@ -460,8 +659,8 @@ impl DbProvider for RedisProvider {
             .await
             .context("SELECT database failed")?;
 
-        let tokens: Vec<&str> = sql.split_whitespace().collect();
-        if tokens.is_empty() {
+        let arguments = command_arguments(sql)?;
+        let Some((name, arguments)) = arguments.split_first() else {
             return Ok(QueryResult {
                 raw_documents: None,
                 columns: vec![],
@@ -470,24 +669,25 @@ impl DbProvider for RedisProvider {
                 execution_time_ms: 0,
                 timing: None,
             });
-        }
+        };
 
-        let cmd_name = tokens[0];
-        let is_read = is_read_command(cmd_name);
+        let cmd_name = String::from_utf8_lossy(name);
+        let cmd_name = cmd_name.as_ref();
+        let is_read = is_read_command(cmd_name) || crate::read_only::check_redis(sql).is_ok();
 
         let mut cmd = redis::cmd(cmd_name);
-        for arg in &tokens[1..] {
-            cmd.arg(*arg);
+        for argument in arguments {
+            cmd.arg(argument.as_slice());
         }
 
         let value: redis::Value = cmd
             .query_async(&mut conn)
             .await
-            .context("Redis command execution failed")?;
+            .with_context(|| format!("{} command execution failed", self.driver))?;
 
         let execution_time_ms = start.elapsed().as_millis() as u64;
 
-        if !is_read {
+        if !is_read && !returns_data(&value) {
             let rows_affected = match &value {
                 redis::Value::Int(n) => *n as u64,
                 redis::Value::SimpleString(_) => 1,
@@ -575,7 +775,135 @@ fn format_redis_result(cmd: &str, value: &redis::Value) -> (Vec<String>, Vec<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{is_read_command, urlencoding_encode};
+    use super::{
+        RedisProvider, build_redis_url, command_arguments, is_read_command, returns_data,
+        urlencoding_encode,
+    };
+    use crate::connection::SslMode;
+    use crate::{ConnectionConfig, DatabaseDriver};
+    use tokio::io::AsyncReadExt as _;
+
+    #[tokio::test]
+    async fn an_ssl_mode_encrypts_before_the_password_is_sent() {
+        for driver in [DatabaseDriver::Redis, DatabaseDriver::Valkey] {
+            assert!(driver.supports_ssl_mode(), "{driver}");
+            for ssl_mode in [SslMode::Require, SslMode::Disabled] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("a port is free");
+                let port = listener.local_addr().expect("it has an address").port();
+                let config = ConnectionConfig {
+                    driver,
+                    host: "127.0.0.1".to_string(),
+                    port,
+                    password: "in-plain-text".to_string(),
+                    ssl_mode,
+                    ..ConnectionConfig::default()
+                };
+                let server = async {
+                    let (mut stream, _) = listener.accept().await.expect("it connects");
+                    let mut first = vec![0; 4096];
+                    let length = stream.read(&mut first).await.expect("it is read");
+                    first.truncate(length);
+                    first
+                };
+                let (outcome, first) = tokio::join!(RedisProvider::connect(&config), server);
+                assert!(outcome.is_err(), "the server says nothing");
+                const TLS_HANDSHAKE: u8 = 22;
+                let is_encrypted = first.first() == Some(&TLS_HANDSHAKE);
+                assert_eq!(is_encrypted, ssl_mode != SslMode::Disabled, "{driver}");
+                let first = String::from_utf8_lossy(&first).into_owned();
+                assert_eq!(first.contains("in-plain-text"), !is_encrypted, "{first}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_file_that_cannot_be_read_stops_the_connection() {
+        let config = ConnectionConfig {
+            driver: DatabaseDriver::Valkey,
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            ssl_mode: SslMode::VerifyFull,
+            ssl_ca_path: Some("/no/such/authority.pem".to_string()),
+            ..ConnectionConfig::default()
+        };
+        let Err(error) = RedisProvider::connect(&config).await else {
+            panic!("there is no such file");
+        };
+        assert!(format!("{error:#}").contains("authority.pem"), "{error:#}");
+    }
+
+    #[test]
+    fn only_valkey_signs_in_with_the_user_name_of_the_settings() {
+        let url = |driver, password: &str| {
+            build_redis_url(&ConnectionConfig {
+                driver,
+                host: "example.com".to_string(),
+                port: 6379,
+                username: "a b".to_string(),
+                password: password.to_string(),
+                ..ConnectionConfig::default()
+            })
+        };
+        assert_eq!(
+            url(DatabaseDriver::Valkey, "p@ss"),
+            "redis://a%20b:p%40ss@example.com:6379"
+        );
+        assert_eq!(
+            url(DatabaseDriver::Redis, "p@ss"),
+            "redis://:p%40ss@example.com:6379"
+        );
+        assert_eq!(url(DatabaseDriver::Valkey, ""), "redis://example.com:6379");
+    }
+
+    #[test]
+    fn a_write_that_returns_what_it_took_out_shows_it() {
+        assert!(returns_data(&redis::Value::Array(Vec::new())));
+        assert!(returns_data(&redis::Value::BulkString(b"a".to_vec())));
+        for value in [
+            redis::Value::Int(1),
+            redis::Value::Okay,
+            redis::Value::Nil,
+            redis::Value::SimpleString("QUEUED".to_string()),
+        ] {
+            assert!(!returns_data(&value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_argument_keeps_its_spaces() {
+        let words = |text: &str| {
+            command_arguments(text)
+                .expect("the command is read")
+                .into_iter()
+                .map(|word| String::from_utf8_lossy(&word).into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words(""), Vec::<String>::new());
+        assert_eq!(words("  GET   key "), ["GET", "key"]);
+        assert_eq!(
+            words(r#"SET greeting "two words""#),
+            ["SET", "greeting", "two words"]
+        );
+        assert_eq!(words(r#"SET k ''"#), ["SET", "k", ""]);
+        assert_eq!(words(r#"SET k 'it\'s \n'"#), ["SET", "k", r"it's \n"]);
+        assert_eq!(
+            words(r#"SET k "a\"b\\\n\x41\x42é""#),
+            ["SET", "k", "a\"b\\\nABé"]
+        );
+        assert_eq!(
+            words(r#"SET k {"a":"b"}"#),
+            ["SET", "k", r#"{"a":"b"}"#],
+            "a quote inside a word belongs to it"
+        );
+        assert_eq!(
+            command_arguments(r#"SET k "\xff\x00""#).expect("read")[2],
+            vec![0xff, 0]
+        );
+        assert!(command_arguments(r#"SET k "open"#).is_err());
+        assert!(command_arguments(r#"SET k "a"b"#).is_err());
+    }
 
     #[test]
     fn test_is_read_command() {
@@ -796,5 +1124,128 @@ mod integration_tests {
             .execute_query("db1", &format!("DEL {key}"))
             .await
             .expect("Failed to clean up scratch key");
+    }
+}
+
+/// Integration tests against a real Valkey server.
+///
+/// Set VALKEY_TEST_URL=redis://host:port, or redis://user:password@host:port. The
+/// expiry of the fields of a hash needs version 9. VALKEY_TEST_TLS_URL is the same for
+/// a port with TLS, and VALKEY_TEST_CA the authority that signed its certificate.
+#[cfg(test)]
+mod valkey_integration_tests {
+    use super::RedisProvider;
+    use crate::connection::SslMode;
+    use crate::provider::DbProvider;
+    use crate::{ConnectionConfig, DatabaseDriver};
+    use uuid::Uuid;
+
+    fn config_from_env() -> ConnectionConfig {
+        config_from("VALKEY_TEST_URL")
+    }
+
+    fn config_from(variable: &str) -> ConnectionConfig {
+        let url = std::env::var(variable).expect("the address is needed");
+        let url = reqwest::Url::parse(&url).expect("it is an address");
+        ConnectionConfig {
+            driver: DatabaseDriver::Valkey,
+            host: url.host_str().expect("a host").to_string(),
+            port: url.port().unwrap_or(6379),
+            username: url.username().to_string(),
+            password: url.password().unwrap_or_default().to_string(),
+            ..ConnectionConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Valkey server (set VALKEY_TEST_URL)"]
+    async fn valkey_is_opened_and_names_itself() {
+        let provider = RedisProvider::connect(&config_from_env())
+            .await
+            .expect("Failed to connect");
+        let info = provider
+            .execute_read_only("", "INFO server")
+            .await
+            .expect("INFO runs");
+        let info = info.rows[0][0].clone().expect("a text");
+        assert!(info.contains("server_name:valkey"), "{info}");
+        assert!(info.contains("valkey_version:"), "{info}");
+        assert_eq!(provider.list_databases().await.expect("a list").len(), 16);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Valkey server with TLS (set VALKEY_TEST_TLS_URL and VALKEY_TEST_CA)"]
+    async fn valkey_is_read_over_tls() {
+        let authority = std::env::var("VALKEY_TEST_CA").expect("VALKEY_TEST_CA is needed");
+        for driver in [DatabaseDriver::Valkey, DatabaseDriver::Redis] {
+            for (ssl_mode, ssl_ca_path) in [
+                (SslMode::Require, None),
+                (SslMode::VerifyCa, Some(authority.clone())),
+                (SslMode::VerifyFull, Some(authority.clone())),
+            ] {
+                let config = ConnectionConfig {
+                    driver,
+                    ssl_mode,
+                    ssl_ca_path,
+                    ..config_from("VALKEY_TEST_TLS_URL")
+                };
+                let provider = RedisProvider::connect(&config)
+                    .await
+                    .unwrap_or_else(|error| panic!("{driver} {ssl_mode:?}: {error:#}"));
+                provider.ping().await.expect("it answers again");
+            }
+        }
+        let config = ConnectionConfig {
+            ssl_mode: SslMode::VerifyFull,
+            ..config_from("VALKEY_TEST_TLS_URL")
+        };
+        assert!(
+            RedisProvider::connect(&config).await.is_err(),
+            "the system does not know the authority of a test"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Valkey server (set VALKEY_TEST_URL)"]
+    async fn valkey_refuses_a_wrong_password() {
+        let config = ConnectionConfig {
+            username: "nobody".to_string(),
+            password: "certainly wrong".to_string(),
+            ..config_from_env()
+        };
+        assert!(RedisProvider::connect(&config).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Valkey 9 server (set VALKEY_TEST_URL)"]
+    async fn valkey_lets_the_fields_of_a_hash_expire() {
+        let provider = RedisProvider::connect(&config_from_env())
+            .await
+            .expect("Failed to connect");
+        let key = format!("zdbt:{}", Uuid::new_v4().simple());
+        provider
+            .execute_query("", &format!("HSET {key} name bolt size 5"))
+            .await
+            .expect("HSET runs");
+        let expires = provider
+            .execute_query("", &format!("HEXPIRE {key} 600 FIELDS 1 name"))
+            .await;
+        let left = provider
+            .execute_read_only("", &format!("HTTL {key} FIELDS 2 name size"))
+            .await;
+        let refused = provider
+            .execute_guarded("", &format!("HGETDEL {key} FIELDS 1 name"))
+            .await;
+        provider
+            .execute_query("", &format!("DEL {key}"))
+            .await
+            .expect("Failed to clean up the scratch key");
+        assert_eq!(expires.expect("it runs").rows, [[Some("1".to_string())]]);
+        let left = left.expect("it runs");
+        assert!(left.rows[0][0].as_deref() > Some("0"), "{:?}", left.rows);
+        assert_eq!(left.rows[1][0].as_deref(), Some("-1"));
+        assert!(crate::read_only::is_refusal(
+            &refused.expect_err("it deletes")
+        ));
     }
 }

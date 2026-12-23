@@ -57,17 +57,40 @@ fn clean_node_text(line: &str) -> String {
 /// Builds a plan forest from EXPLAIN text by leading-indentation depth. A line
 /// indented more than the line above becomes its child; equal or less indent
 /// closes back up to the matching ancestor. MariaDB's JSON, SQL Server's XML,
-/// CockroachDB's bullets, Trino's branches and Snowflake's numbers are not indented
-/// that way and are read by their own rules.
+/// CockroachDB's bullets, Trino's branches, Snowflake's numbers and Oracle's table are not
+/// indented that way and are read by their own rules.
 pub fn parse_plan_tree(text: &str) -> Vec<PlanNode> {
     if text.trim_start().starts_with('{')
         && let Ok(serde_json::Value::Object(plan)) = serde_json::from_str(text)
     {
+        // SingleStore's JSON has the plan as text in it too, with every metric in place.
+        let as_text = plan.get("query_info").and_then(|info| {
+            info.get("text_profile")
+                .or(info.get("text_explain"))?
+                .as_str()
+        });
+        if let Some(as_text) = as_text {
+            return parse_plan_tree(as_text);
+        }
         return json_plan_nodes(&plan);
+    }
+    if text.trim_start().starts_with('[')
+        && let Ok(serde_json::Value::Array(operators)) = serde_json::from_str(text)
+        && operators
+            .iter()
+            .all(|operator| operator.get("estRows").is_some())
+    {
+        return operators.iter().map(tidb_json_node).collect();
     }
     let indented;
     let text = if text.trim_start().starts_with("<ShowPlanXML") {
         indented = indent_showplan(text);
+        indented.as_str()
+    } else if let Some(operations) = operations_of_a_plan_table(text) {
+        indented = operations;
+        indented.as_str()
+    } else if let Some(operations) = indent_chained_operations(text) {
+        indented = operations;
         indented.as_str()
     } else if text.lines().any(|line| bullet_position(line).is_some()) {
         indented = join_bullet_details(text);
@@ -380,6 +403,99 @@ fn join_branch_details(text: &str) -> String {
     lines.join("\n")
 }
 
+/// The operations of the table that Oracle draws of a plan, indented by their depth, each
+/// with its object, its estimates, and what it filters by, which the table has under it.
+fn operations_of_a_plan_table(text: &str) -> Option<String> {
+    let cells = |line: &str| -> Option<Vec<String>> {
+        let inside = line.trim_end().strip_prefix('|')?.strip_suffix('|')?;
+        Some(inside.split('|').map(str::to_string).collect())
+    };
+    let mut lines = text.lines();
+    let header = lines
+        .by_ref()
+        .find_map(|line| cells(line).filter(|cells| cells.len() > 1))?;
+    let column = |name: &str| header.iter().position(|cell| cell.trim() == name);
+    let (id, operation) = (column("Id")?, column("Operation")?);
+    let (object, rows) = (column("Name"), column("Rows"));
+    let cost = header
+        .iter()
+        .position(|cell| cell.trim().starts_with("Cost"));
+
+    let mut operations: Vec<(String, String)> = Vec::new();
+    let mut described: Option<usize> = None;
+    let mut is_among_predicates = false;
+    for line in lines {
+        if let Some(row) = cells(line) {
+            let value = |index: Option<usize>| {
+                index
+                    .and_then(|index| row.get(index))
+                    .map(|cell| cell.trim())
+                    .filter(|cell| !cell.is_empty())
+            };
+            let (Some(number), Some(name)) = (value(Some(id)), row.get(operation)) else {
+                continue;
+            };
+            let mut shown = name.trim_end().to_string();
+            if let Some(object) = value(object) {
+                shown.push_str(&format!(" on {object}"));
+            }
+            let estimates: Vec<String> = [
+                value(rows).map(|rows| format!("rows={}", whole_number(rows))),
+                value(cost)
+                    .and_then(|cost| cost.split_whitespace().next())
+                    .map(|cost| format!("cost={}", whole_number(cost))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !estimates.is_empty() {
+                shown.push_str(&format!(" ({})", estimates.join(" ")));
+            }
+            let number = number.trim_start_matches(['*', '-', ' ']).to_string();
+            operations.push((number, shown));
+            continue;
+        }
+        if line.starts_with("Predicate Information") {
+            is_among_predicates = true;
+        } else if is_among_predicates && !line.starts_with('-') {
+            let content = line.trim();
+            if content.is_empty() {
+                continue;
+            }
+            if !line.starts_with(' ') {
+                break;
+            }
+            let (number, predicate) = match content.split_once(" - ") {
+                Some((number, rest)) if number.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    (Some(number), rest)
+                }
+                _ => (None, content),
+            };
+            if let Some(number) = number {
+                described = operations.iter().position(|(id, _)| id == number);
+            }
+            if let Some((_, shown)) = described.and_then(|index| operations.get_mut(index)) {
+                shown.push_str(if number.is_some() { " · " } else { " " });
+                shown.push_str(predicate);
+            }
+        }
+    }
+    let operations: Vec<String> = operations.into_iter().map(|(_, shown)| shown).collect();
+    (!operations.is_empty()).then(|| operations.join("\n"))
+}
+
+/// `12M` of a plan of Oracle written out, so that estimates can be compared.
+fn whole_number(text: &str) -> String {
+    let zeros = match text.chars().next_back() {
+        Some('K') => "000",
+        Some('M') => "000000",
+        Some('G') => "000000000",
+        Some('T') => "000000000000",
+        _ => return text.to_string(),
+    };
+    format!("{}{zeros}", &text[..text.len() - 1])
+}
+
 /// How deep an operation of Snowflake's plan is and what it is. The line begins
 /// with the numbers of the step and of the operation, and the depth is only in how
 /// far to the right the arrow stands, by fives: `1:4                    ->TableScan`.
@@ -444,14 +560,336 @@ pub fn is_mariadb_analyze(sql: &str) -> bool {
         .is_some_and(|rest| rest.trim_start().starts_with("FORMAT"))
 }
 
+/// Whether the columns are those of TiDB's plan, a tree with the metrics of each operator
+/// next to it, and not the table that MySQL's plain `EXPLAIN` answers with.
+pub fn is_a_tree_in_columns(columns: &[String]) -> bool {
+    let has = |name: &str| columns.iter().any(|column| column == name);
+    has("id") && has("estRows") && has("task")
+}
+
+/// One operator of a plan of TiDB. The metrics are written the way the other plans have
+/// them, so that the colours and the flame graph read them.
+fn tidb_operator(value: impl Fn(&str) -> Option<String>) -> String {
+    let value = |name: &str| value(name).filter(|value| !value.is_empty() && value != "N/A");
+    let mut metrics = Vec::new();
+    let time = value("execution info").and_then(|info| {
+        let time = info.strip_prefix("time:")?;
+        go_duration_in_milliseconds(time.split(',').next()?)
+    });
+    if let Some(time) = time {
+        metrics.push(format!("actual time={time}"));
+    }
+    if let Some(cost) = value("estCost") {
+        metrics.push(format!("cost={cost}"));
+    }
+    match (value("actRows"), value("estRows")) {
+        (Some(actual), Some(estimated)) => {
+            metrics.push(format!("rows={actual} estimated={estimated}"));
+        }
+        (None, Some(estimated)) => metrics.push(format!("rows={estimated}")),
+        _ => {}
+    }
+    let mut text = value("id")
+        .unwrap_or_default()
+        .trim_start_matches([' ', '│', '├', '└', '─'])
+        .to_string();
+    if !metrics.is_empty() {
+        text.push_str(&format!(" ({})", metrics.join(" ")));
+    }
+    for name in [
+        "task",
+        "access object",
+        "operator info",
+        "execution info",
+        "memory",
+        "disk",
+    ] {
+        if let Some(detail) = value(name) {
+            text.push_str(" · ");
+            text.push_str(&detail.replace('\n', " "));
+        }
+    }
+    text
+}
+
+fn tidb_json_node(operator: &serde_json::Value) -> PlanNode {
+    let value = |name: &str| {
+        let key = match name {
+            "task" => "taskType",
+            "access object" => "accessObject",
+            "operator info" => "operatorInfo",
+            "execution info" => "executeInfo",
+            "memory" => "memoryInfo",
+            "disk" => "diskInfo",
+            name => name,
+        };
+        Some(operator.get(key)?.as_str()?.to_string())
+    };
+    PlanNode {
+        text: tidb_operator(value),
+        children: operator
+            .get("subOperators")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(tidb_json_node)
+            .collect(),
+    }
+}
+
+/// `1m2.5s` or `757.2µs`, the way Go writes a length of time.
+fn go_duration_in_milliseconds(text: &str) -> Option<f64> {
+    let mut rest = text.trim();
+    let mut total = 0.0;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|character: char| !(character.is_ascii_digit() || character == '.'))
+            .filter(|digits| *digits > 0)?;
+        let (number, after) = rest.split_at(digits);
+        let unit = after
+            .find(|character: char| character.is_ascii_digit())
+            .unwrap_or(after.len());
+        let (unit, after) = after.split_at(unit);
+        let milliseconds = match unit {
+            "ns" => 1e-6,
+            "µs" | "μs" | "us" => 1e-3,
+            "ms" => 1.0,
+            "s" => 1e3,
+            "m" => 6e4,
+            "h" => 3.6e6,
+            _ => return None,
+        };
+        total += number.parse::<f64>().ok()? * milliseconds;
+        rest = after;
+    }
+    // Rounded, since the sum of such fractions has a tail of digits.
+    Some((total * 1e6).round() / 1e6)
+}
+
+/// Indents the plans whose lines stand one under another although each operation reads
+/// from the next: those of StarRocks and Doris, by fragments, and those of SingleStore.
+/// Only the other input of a join is drawn aside, behind `|----`.
+fn indent_chained_operations(text: &str) -> Option<String> {
+    let is_in_fragments = text
+        .lines()
+        .any(|line| line.trim_start().starts_with("PLAN FRAGMENT "));
+    let is_a_flat_list = text.lines().any(|line| {
+        line.starts_with("Gather partitions:")
+            || line
+                .trim_start_matches(['|', ' '])
+                .strip_prefix("---")
+                .is_some_and(|rest| {
+                    line.contains("|---")
+                        && rest.starts_with(|first: char| first.is_ascii_alphabetic())
+                })
+    });
+    if !is_in_fragments && !is_a_flat_list {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    // Where in its line each operation still open begins, and how deep it is.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let root_depth = usize::from(is_in_fragments);
+    for line in text.lines() {
+        let position = line
+            .chars()
+            .take_while(|character| matches!(character, ' ' | '|' | '-'))
+            .count();
+        let drawn: String = line.chars().take(position).collect();
+        let content = line.get(drawn.len()..).unwrap_or_default().trim_end();
+        if content.is_empty() {
+            continue;
+        }
+        let operation = if !is_in_fragments {
+            (!content.starts_with("WARNING")).then(|| singlestore_operation(content))
+        } else if is_a_numbered_operation(content) {
+            Some(content.to_string())
+        } else {
+            None
+        };
+        let Some(operation) = operation else {
+            let heads_a_fragment = content.starts_with("PLAN FRAGMENT ");
+            if heads_a_fragment {
+                open.clear();
+            }
+            match lines.last_mut() {
+                Some(described) if is_in_fragments && !heads_a_fragment => {
+                    let detail = content.replacen("cardinality=", "rows=", 1).replacen(
+                        "cardinality: ",
+                        "rows=",
+                        1,
+                    );
+                    described.push_str(" · ");
+                    described.push_str(&detail);
+                }
+                _ => lines.push(content.to_string()),
+            }
+            continue;
+        };
+        let stands_aside = drawn.contains("---");
+        while open
+            .last()
+            .is_some_and(|(last, _)| *last > position || (stands_aside && *last == position))
+        {
+            open.pop();
+        }
+        let depth = open.last().map_or(root_depth, |(_, depth)| depth + 1);
+        match open.last_mut() {
+            Some(last) if last.0 == position => *last = (position, depth),
+            _ => open.push((position, depth)),
+        }
+        lines.push(format!("{}{operation}", " ".repeat(depth)));
+    }
+    Some(lines.join("\n"))
+}
+
+/// `4:HASH JOIN`, and not `4: total`, which is a column.
+fn is_a_numbered_operation(content: &str) -> bool {
+    content.split_once(':').is_some_and(|(number, name)| {
+        !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && name.starts_with(|first: char| first.is_ascii_alphabetic())
+    })
+}
+
+fn singlestore_operation(content: &str) -> String {
+    let number_after = |name: &str| {
+        let (_, after) = content.split_once(name)?;
+        let number: String = after
+            .trim_start()
+            .chars()
+            .take_while(|character| character.is_ascii_digit() || matches!(character, ',' | '.'))
+            .filter(|character| *character != ',')
+            .collect();
+        (!number.is_empty()).then_some(number)
+    };
+    let time = number_after(" exec_time:").map(|time| format!("actual time={time}"));
+    let rows = number_after(" actual_rows:")
+        .or_else(|| number_after(" est_rows:"))
+        .or_else(|| number_after(" est_table_rows:"))
+        .map(|rows| format!("rows={rows}"));
+    let metrics: Vec<String> = [time, rows].into_iter().flatten().collect();
+    if metrics.is_empty() {
+        content.to_string()
+    } else {
+        format!("{content} ({})", metrics.join(" "))
+    }
+}
+
+/// The text without the marks that colour it in a terminal, which StarRocks puts into the
+/// report of a query it ran.
+fn without_terminal_colours(text: &str) -> String {
+    let mut parts = text.split("\u{1b}[");
+    let mut plain = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        plain.push_str(part.split_once('m').map_or(part, |(_, after)| after));
+    }
+    plain
+}
+
+/// DuckDB's JSON plan with a line for each operator. The logical plans that it can be
+/// told to add stand before the physical one, which is what runs.
+fn indent_duckdb_plan(result: &QueryResult) -> Option<String> {
+    let plan = result.rows.last()?.get(1)?.as_deref()?;
+    let plan: serde_json::Value = serde_json::from_str(plan).ok()?;
+    // What `ANALYZE` measured of the whole query stands around its operators.
+    let operators = match &plan {
+        serde_json::Value::Array(operators) => operators,
+        serde_json::Value::Object(profile) => profile.get("operator")?.as_array()?,
+        _ => return None,
+    };
+    let mut lines = Vec::new();
+    for operator in operators {
+        push_duckdb_operator(operator, 0, &mut lines);
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn push_duckdb_operator(operator: &serde_json::Value, depth: usize, lines: &mut Vec<String>) {
+    const ESTIMATED_ROWS: &str = "Estimated Cardinality";
+
+    let name = operator
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("?")
+        .trim();
+    let details = operator
+        .get("extra_info")
+        .and_then(serde_json::Value::as_object);
+    let estimated = details
+        .and_then(|details| details.get(ESTIMATED_ROWS))
+        .map(|rows| {
+            let digits = json_plan_value(rows);
+            digits.chars().filter(char::is_ascii_digit).collect()
+        })
+        .filter(|digits: &String| !digits.is_empty());
+    let mut metrics = Vec::new();
+    if let Some(seconds) = operator.get("timing").and_then(serde_json::Value::as_f64) {
+        metrics.push(format!("actual time={:.3}", seconds * 1000.0));
+    }
+    let returned = operator
+        .get("intermediate_rows")
+        .and_then(serde_json::Value::as_u64);
+    match (returned, estimated) {
+        (Some(returned), Some(estimated)) => {
+            metrics.push(format!("rows={returned} estimated={estimated}"));
+        }
+        (Some(returned), None) => metrics.push(format!("rows={returned}")),
+        (None, Some(estimated)) => metrics.push(format!("rows={estimated}")),
+        (None, None) => {}
+    }
+    let mut line = format!("{}{name}", "  ".repeat(depth));
+    if !metrics.is_empty() {
+        line.push_str(&format!(" ({})", metrics.join(" ")));
+    }
+    for (key, value) in details.into_iter().flatten() {
+        let value = json_plan_value(value).replace(['\n', '\r'], " ");
+        if key != ESTIMATED_ROWS && !value.trim().is_empty() {
+            line.push_str(&format!(" · {key}: {}", value.trim()));
+        }
+    }
+    lines.push(line);
+    for child in operator
+        .get("children")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        push_duckdb_operator(child, depth + 1, lines);
+    }
+}
+
 /// Flattens an EXPLAIN result into newline-joined text. Engines return the plan
 /// as one row per line (often a single column), so every non-null cell of every
-/// row becomes a line, preserving its leading indentation.
+/// row becomes a line, preserving its leading indentation. TiDB has the tree in one
+/// column and what belongs to it in the others.
 pub fn plan_text_from_result(result: &QueryResult) -> String {
+    if is_a_tree_in_columns(&result.columns) {
+        let position = |name: &str| result.columns.iter().position(|column| column == name);
+        return result
+            .rows
+            .iter()
+            .map(|row| {
+                let value = |name: &str| row.get(position(name)?)?.clone();
+                let depth = value("id")
+                    .unwrap_or_default()
+                    .chars()
+                    .take_while(|character| matches!(character, ' ' | '│' | '├' | '└' | '─'))
+                    .count();
+                format!("{}{}", " ".repeat(depth), tidb_operator(value))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if result.columns == ["explain_key", "explain_value"]
+        && let Some(plan) = indent_duckdb_plan(result)
+    {
+        return plan;
+    }
     let mut lines = Vec::new();
     for row in &result.rows {
         for value in row.iter().flatten() {
-            lines.push(value.clone());
+            lines.push(without_terminal_colours(value));
         }
     }
     lines.join("\n")
@@ -1116,6 +1554,293 @@ Fragment 0 [SINGLE]
         assert!(scan.children.is_empty());
     }
 
+    fn chain<'a>(mut node: &'a PlanNode, path: &[usize]) -> &'a PlanNode {
+        for index in path {
+            node = &node.children[*index];
+        }
+        node
+    }
+
+    fn result_of(columns: &[&str], rows: &[&[&str]]) -> QueryResult {
+        QueryResult {
+            columns: columns.iter().map(|column| column.to_string()).collect(),
+            rows: rows
+                .iter()
+                .map(|row| row.iter().map(|cell| Some(cell.to_string())).collect())
+                .collect(),
+            rows_affected: 0,
+            execution_time_ms: 0,
+            timing: None,
+            raw_documents: None,
+        }
+    }
+
+    #[test]
+    fn a_tidb_plan_is_a_tree_with_its_metrics_beside_it() {
+        let result = result_of(
+            &["id", "estRows", "task", "access object", "operator info"],
+            &[
+                &[
+                    "HashJoin_8",
+                    "12.50",
+                    "root",
+                    "",
+                    "inner join, equal:[eq(a, b)]",
+                ],
+                &[
+                    "├─TableReader_11(Build)",
+                    "10.00",
+                    "root",
+                    "",
+                    "data:Selection_10",
+                ],
+                &[
+                    "│ └─Selection_10",
+                    "10.00",
+                    "cop[tikv]",
+                    "",
+                    "not(isnull(b))",
+                ],
+                &[
+                    "└─TableReader_14(Probe)",
+                    "10000.00",
+                    "root",
+                    "",
+                    "data:Scan_13",
+                ],
+            ],
+        );
+        assert!(is_a_tree_in_columns(&result.columns));
+        let roots = parse_plan_tree(&plan_text_from_result(&result));
+        assert_eq!(roots.len(), 1);
+        assert_eq!(
+            roots[0].text,
+            "HashJoin_8 (rows=12.50) · root · inner join, equal:[eq(a, b)]"
+        );
+        assert_eq!(roots[0].children.len(), 2);
+        assert!(
+            chain(&roots[0], &[0, 0])
+                .text
+                .starts_with("Selection_10 (rows=10.00)")
+        );
+        assert_eq!(plan_node_weight(&roots[0].children[1]), 10000.0);
+
+        let analyzed = result_of(
+            &[
+                "id",
+                "estRows",
+                "actRows",
+                "task",
+                "access object",
+                "execution info",
+            ],
+            &[&[
+                "Point_Get_1",
+                "1.00",
+                "1",
+                "root",
+                "table:t1",
+                "time:757.205µs, loops:2",
+            ]],
+        );
+        let roots = parse_plan_tree(&plan_text_from_result(&analyzed));
+        assert!(
+            roots[0]
+                .text
+                .starts_with("Point_Get_1 (actual time=0.757205 rows=1 estimated=1.00)"),
+            "{}",
+            roots[0].text
+        );
+        assert_eq!(plan_node_heat(&roots[0].text), Some(0.757205));
+
+        assert!(!is_a_tree_in_columns(&[
+            "id".to_string(),
+            "select_type".to_string(),
+            "table".to_string()
+        ]));
+    }
+
+    #[test]
+    fn a_tidb_plan_in_json_is_the_same_tree() {
+        let roots = parse_plan_tree(
+            r#"[{"id": "Projection_4", "estRows": "10.00", "taskType": "root",
+                 "operatorInfo": "test.t.id",
+                 "subOperators": [{"id": "IndexReader_6", "estRows": "10.00", "taskType": "root"}]}]"#,
+        );
+        assert_eq!(
+            roots[0].text,
+            "Projection_4 (rows=10.00) · root · test.t.id"
+        );
+        assert_eq!(
+            roots[0].children[0].text,
+            "IndexReader_6 (rows=10.00) · root"
+        );
+    }
+
+    #[test]
+    fn a_length_of_time_of_go_is_read_in_milliseconds() {
+        for (text, expected) in [
+            ("757.205µs", Some(0.757205)),
+            ("1.5ms", Some(1.5)),
+            ("0s", Some(0.0)),
+            ("1m2.5s", Some(62500.0)),
+            ("", Some(0.0)),
+            ("soon", None),
+        ] {
+            assert_eq!(go_duration_in_milliseconds(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_plan_in_fragments_nests_what_each_operation_reads() {
+        let roots = parse_plan_tree(
+            "PLAN FRAGMENT 0\n OUTPUT EXPRS:5: total\n  PARTITION: UNPARTITIONED\n\n\
+             \x20 RESULT SINK\n\n  7:EXCHANGE\n\nPLAN FRAGMENT 1\n OUTPUT EXPRS:\n\n\
+             \x20 6:AGGREGATE (update serialize)\n  |  output: sum(12: amount)\n  |  \n\
+             \x20 4:HASH JOIN\n  |  join op: INNER JOIN (BROADCAST)\n  |  \n\
+             \x20 |----3:EXCHANGE\n  |    |  \n  |    2:Project\n  |    \n\
+             \x20 0:OlapScanNode\n     TABLE: orders\n     cardinality=277502\n     avgRowSize=20.0\n",
+        );
+        assert_eq!(roots.len(), 2);
+        assert!(
+            roots[0]
+                .text
+                .starts_with("PLAN FRAGMENT 0 · OUTPUT EXPRS:5: total")
+        );
+        assert_eq!(roots[0].children[0].text, "7:EXCHANGE");
+        let join = chain(&roots[1], &[0, 0]);
+        assert_eq!(join.text, "4:HASH JOIN · join op: INNER JOIN (BROADCAST)");
+        assert_eq!(join.children.len(), 2);
+        assert_eq!(join.children[0].text, "3:EXCHANGE");
+        assert_eq!(join.children[0].children[0].text, "2:Project");
+        assert_eq!(
+            join.children[1].text,
+            "0:OlapScanNode · TABLE: orders · rows=277502 · avgRowSize=20.0"
+        );
+        assert_eq!(plan_node_weight(&join.children[1]), 277502.0);
+    }
+
+    #[test]
+    fn a_singlestore_plan_nests_what_each_line_reads_from_the_next() {
+        let text = "Gather partitions:all est_rows:1 alias:remote_0\n\
+                    Project [`count(*)`] est_rows:1\n\
+                    HashJoin\n\
+                    |---HashTableProbe [o.id = c.id]\n\
+                    |   HashTableBuild alias:c\n\
+                    TableScan db.orders AS o est_table_rows:150,000,000";
+        let roots = parse_plan_tree(text);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(
+            roots[0].text,
+            "Gather partitions:all est_rows:1 alias:remote_0 (rows=1)"
+        );
+        let join = chain(&roots[0], &[0, 0]);
+        assert_eq!(join.text, "HashJoin");
+        assert_eq!(join.children.len(), 2);
+        assert_eq!(join.children[0].children[0].text, "HashTableBuild alias:c");
+        assert_eq!(plan_node_weight(&join.children[1]), 150_000_000.0);
+
+        let profile = serde_json::json!({
+            "query_info": {
+                "query_text": "profile select 1",
+                "text_profile": "Gather partitions:all actual_rows: 9 exec_time: 3ms\nTableScan db.t",
+            }
+        });
+        let roots = parse_plan_tree(&profile.to_string());
+        assert_eq!(plan_node_heat(&roots[0].text), Some(3.0));
+        assert_eq!(roots[0].children[0].text, "TableScan db.t");
+    }
+
+    #[test]
+    fn a_report_of_starrocks_is_read_without_its_colours() {
+        let result = result_of(
+            &["Explain String"],
+            &[
+                &["\u{1b}[1mSummary\u{1b}[0m"],
+                &["\u{1b}[1mFragment 0\u{1b}[0m"],
+                &["└──\u{1b}[38;2;250;128;114mEXCHANGE (id=1)\u{1b}[0m"],
+            ],
+        );
+        assert_eq!(
+            plan_text_from_result(&result),
+            "Summary\nFragment 0\n└──EXCHANGE (id=1)"
+        );
+    }
+
+    fn duckdb_plan(key: &str, plan: serde_json::Value) -> Vec<PlanNode> {
+        let result = QueryResult {
+            columns: vec!["explain_key".to_string(), "explain_value".to_string()],
+            rows: vec![vec![Some(key.to_string()), Some(format!("{plan:#}"))]],
+            rows_affected: 1,
+            execution_time_ms: 1,
+            timing: None,
+            raw_documents: None,
+        };
+        parse_plan_tree(&plan_text_from_result(&result))
+    }
+
+    #[test]
+    fn a_plan_of_duckdb_is_a_tree_of_its_operators() {
+        let roots = duckdb_plan(
+            "physical_plan",
+            serde_json::json!([{
+                "name": "PROJECTION",
+                "children": [{
+                    "name": "SEQ_SCAN ",
+                    "children": [],
+                    "extra_info": {
+                        "Table": "shop.main.orders",
+                        "Filters": ["total>10", "city='Riga'"],
+                        "Estimated Cardinality": "~1,200"
+                    }
+                }],
+                "extra_info": { "Projections": "id", "Estimated Cardinality": "~240" }
+            }]),
+        );
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert_eq!(roots[0].text, "PROJECTION (rows=240) · Projections: id");
+        assert_eq!(roots[0].children.len(), 1);
+        let scan = &roots[0].children[0];
+        assert!(scan.text.starts_with("SEQ_SCAN (rows=1200)"), "{scan:?}");
+        assert!(scan.text.contains("Table: shop.main.orders"), "{scan:?}");
+        assert!(
+            scan.text.contains("Filters: [total>10, city='Riga']"),
+            "{scan:?}"
+        );
+        assert_eq!(plan_node_weight(scan), 1200.0);
+    }
+
+    #[test]
+    fn a_measured_plan_of_duckdb_shows_the_time_and_the_rows_of_each_operator() {
+        let roots = duckdb_plan(
+            "analyzed_plan",
+            serde_json::json!({
+                "query": { "latency": 0.01 },
+                "operator": [{
+                    "name": "HASH_GROUP_BY",
+                    "timing": 0.0025,
+                    "intermediate_rows": 3,
+                    "extra_info": { "Estimated Cardinality": "5" },
+                    "children": [{
+                        "name": "SEQ_SCAN",
+                        "timing": 0.001,
+                        "intermediate_rows": 100,
+                        "extra_info": {}
+                    }]
+                }]
+            }),
+        );
+        assert_eq!(
+            roots[0].text,
+            "HASH_GROUP_BY (actual time=2.500 rows=3 estimated=5)"
+        );
+        assert_eq!(
+            roots[0].children[0].text,
+            "SEQ_SCAN (actual time=1.000 rows=100)"
+        );
+        assert_eq!(plan_node_heat(&roots[0].text), Some(2.5));
+    }
+
     #[test]
     fn a_neo4j_plan_nests_by_its_indentation() {
         let roots = parse_plan_tree(
@@ -1150,6 +1875,45 @@ Operations:
     }
 
     #[test]
+    fn the_table_of_a_plan_of_oracle_is_read_as_a_tree() {
+        let roots = parse_plan_tree(
+            "Plan hash value: 42\n \n\
+             ----------------------------------------------------------------------\n\
+             | Id  | Operation           | Name | Rows  | Bytes | Cost (%CPU)| Time     |\n\
+             ----------------------------------------------------------------------\n\
+             |   0 | SELECT STATEMENT    |      |    14 |  1638 |     6  (17)| 00:00:01 |\n\
+             |*  1 |  HASH JOIN          |      |    14 |  1638 |     6  (17)| 00:00:01 |\n\
+             |   2 |   TABLE ACCESS FULL | DEPT |     4 |   120 |     3   (0)| 00:00:01 |\n\
+             |*  3 |   TABLE ACCESS FULL | EMP  |   12K |  1218 |     3   (0)| 00:00:01 |\n\
+             ----------------------------------------------------------------------\n \n\
+             Predicate Information (identified by operation id):\n\
+             ---------------------------------------------------\n \n   \
+             1 - access(\"D\"=\"E\")\n   \
+             3 - filter(\"A\">1 AND\n              \"B\"<2)\n \n\
+             Note\n-----\n   - dynamic statistics used",
+        );
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert_eq!(roots[0].text, "SELECT STATEMENT (rows=14 cost=6)");
+        let join = &roots[0].children[0];
+        assert_eq!(
+            join.text,
+            "HASH JOIN (rows=14 cost=6) · access(\"D\"=\"E\")"
+        );
+        let tables: Vec<&str> = join
+            .children
+            .iter()
+            .map(|child| child.text.as_str())
+            .collect();
+        assert_eq!(
+            tables,
+            [
+                "TABLE ACCESS FULL on DEPT (rows=4 cost=3)",
+                "TABLE ACCESS FULL on EMP (rows=12000 cost=3) · filter(\"A\">1 AND \"B\"<2)",
+            ]
+        );
+    }
+
+    #[test]
     fn a_dry_run_of_bigquery_is_one_operation_with_its_cost_under_it() {
         let roots = parse_plan_tree(
             "SELECT (dry run, nothing was executed)\n  would process 1.00 MiB (1048576 bytes)\n  reads p.d.t",
@@ -1177,6 +1941,22 @@ Operations:
             DatabaseDriver::InfluxDb,
             DatabaseDriver::Snowflake,
             DatabaseDriver::BigQuery,
+            DatabaseDriver::TiDb,
+            DatabaseDriver::StarRocks,
+            DatabaseDriver::Doris,
+            DatabaseDriver::SingleStore,
+            DatabaseDriver::TimescaleDb,
+            DatabaseDriver::YugabyteDb,
+            DatabaseDriver::Greenplum,
+            DatabaseDriver::QuestDb,
+            DatabaseDriver::Redshift,
+            DatabaseDriver::Databricks,
+            DatabaseDriver::SapHana,
+            DatabaseDriver::Oracle,
+            DatabaseDriver::DuckDb,
+            DatabaseDriver::Couchbase,
+            DatabaseDriver::SurrealDb,
+            DatabaseDriver::Kafka,
         ] {
             assert!(
                 supports_explain_plan(driver),
@@ -1191,6 +1971,8 @@ Operations:
             DatabaseDriver::Elasticsearch,
             DatabaseDriver::OpenSearch,
             DatabaseDriver::DynamoDb,
+            DatabaseDriver::Valkey,
+            DatabaseDriver::Etcd,
         ] {
             assert!(
                 !supports_explain_plan(driver),
@@ -1205,6 +1987,10 @@ Operations:
         assert!(supports_explain_analyze(DatabaseDriver::MariaDb));
         assert!(supports_explain_analyze(DatabaseDriver::PostgreSQL));
         assert!(supports_explain_analyze(DatabaseDriver::CockroachDb));
+        assert!(supports_explain_analyze(DatabaseDriver::TiDb));
+        assert!(supports_explain_analyze(DatabaseDriver::StarRocks));
+        assert!(supports_explain_analyze(DatabaseDriver::SingleStore));
+        assert!(!supports_explain_analyze(DatabaseDriver::Doris));
         assert!(!supports_explain_analyze(DatabaseDriver::ClickHouse));
         assert!(!supports_explain_analyze(DatabaseDriver::SQLite));
         assert!(!supports_explain_analyze(DatabaseDriver::Snowflake));

@@ -145,7 +145,7 @@ pub fn build_dump_args(request: &DumpRequest, resolved_output: &str) -> Vec<Stri
         args.push(request.host.clone());
     }
     match request.driver {
-        DatabaseDriver::PostgreSQL => {
+        DatabaseDriver::PostgreSQL | DatabaseDriver::TimescaleDb => {
             if request.port != 0 {
                 args.push("-p".to_string());
                 args.push(request.port.to_string());
@@ -322,7 +322,7 @@ fn write_pgpass_file(request: &DumpRequest, password: &str) -> std::io::Result<P
 /// pg_dump reads its password from `PGPASSFILE` instead, so its argv is left
 /// unchanged. Either way the password never reaches argv.
 fn prepend_password_file(args: &mut Vec<String>, driver: DatabaseDriver, password_file: &Path) {
-    if !matches!(driver, DatabaseDriver::PostgreSQL) {
+    if !driver.is_postgres_family() {
         args.insert(
             0,
             format!("--defaults-extra-file={}", password_file.display()),
@@ -346,7 +346,7 @@ pub fn spawn_dump(
         let mut command = smol::process::Command::new(&request.executable);
         let password_file = match password.filter(|value| !value.is_empty()) {
             Some(password) => match request.driver {
-                DatabaseDriver::PostgreSQL => {
+                DatabaseDriver::PostgreSQL | DatabaseDriver::TimescaleDb => {
                     let path = write_pgpass_file(&request, &password)
                         .map_err(|error| format!("Could not stage credentials: {error}"))?;
                     command.env("PGPASSFILE", &path);
@@ -472,7 +472,7 @@ impl NativeDumpDialog {
             .zip(&self.option_enabled)
             .filter(|(_, enabled)| **enabled)
             .filter_map(|(option, _)| match self.driver {
-                DatabaseDriver::PostgreSQL => option.postgres_flag,
+                DatabaseDriver::PostgreSQL | DatabaseDriver::TimescaleDb => option.postgres_flag,
                 _ => option.mysql_flag,
             })
             .map(str::to_string)

@@ -1,7 +1,7 @@
 use crate::driver_icon::brand_icon;
 use db_client::{
     ConnectionConfig, ConnectionId, DatabaseDriver, KubernetesRelayCommandKind,
-    KubernetesTargetKind, KubernetesTunnelModeKind, SshAuthMethod, SslMode,
+    KubernetesTargetKind, KubernetesTunnelModeKind, SaslMechanism, SshAuthMethod, SslMode,
     kubernetes_tunnel_caveat,
 };
 use editor::Editor;
@@ -226,6 +226,7 @@ pub struct ConnectionView {
     /// Whether the reader picked the SSL mode, rather than it being the
     /// driver's default; only a default follows a change of driver.
     ssl_mode_chosen: bool,
+    sasl_mechanism: SaslMechanism,
     ssl_ca_path_editor: Entity<Editor>,
     ssl_client_cert_path_editor: Entity<Editor>,
     ssl_client_key_path_editor: Entity<Editor>,
@@ -353,6 +354,7 @@ impl ConnectionView {
             ssh_password_editor,
             ssl_mode: DatabaseDriver::MySQL.default_ssl_mode(),
             ssl_mode_chosen: false,
+            sasl_mechanism: SaslMechanism::None,
             ssl_ca_path_editor,
             ssl_client_cert_path_editor,
             ssl_client_key_path_editor,
@@ -540,6 +542,7 @@ impl ConnectionView {
             ssh_password_editor,
             ssl_mode: config.ssl_mode,
             ssl_mode_chosen: true,
+            sasl_mechanism: config.sasl_mechanism,
             ssl_ca_path_editor,
             ssl_client_cert_path_editor,
             ssl_client_key_path_editor,
@@ -696,6 +699,11 @@ impl ConnectionView {
                 editor.set_text(driver.default_host(), window, cx);
             });
         }
+        if Self::read_text(&self.username_editor, cx) == default_username(self.selected_driver) {
+            self.username_editor.update(cx, |editor, cx| {
+                editor.set_text(default_username(driver), window, cx);
+            });
+        }
         self.selected_driver = driver;
         let default_port = driver.default_port().to_string();
         self.port_editor.update(cx, |ed, cx| {
@@ -804,6 +812,11 @@ impl ConnectionView {
             own_setting(is_snowflake || is_bigquery, &self.credentials_path_editor);
         let billing_project = own_setting(is_bigquery, &self.billing_project_editor);
         let billing_cap_gibibytes = self.billing_cap_gibibytes(cx);
+        let sasl_mechanism = if driver == DatabaseDriver::Kafka {
+            self.sasl_mechanism
+        } else {
+            SaslMechanism::None
+        };
 
         let k8s_context = if self.use_kubernetes_tunnel {
             let c = Self::read_text(&self.k8s_context_editor, cx);
@@ -827,10 +840,12 @@ impl ConnectionView {
 
         if driver.is_file_based() {
             let path = Self::read_text(&self.host_editor, cx);
-            if path.is_empty() {
+            if path.is_empty() && !driver.runs_in_memory() {
                 return None;
             }
-            let label = if label_raw.is_empty() {
+            let label = if label_raw.is_empty() && path.is_empty() {
+                format!("{driver} in memory")
+            } else if label_raw.is_empty() {
                 std::path::Path::new(&path)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -879,6 +894,7 @@ impl ConnectionView {
                 credentials_path,
                 billing_project,
                 billing_cap_gibibytes,
+                sasl_mechanism,
             });
         }
 
@@ -889,7 +905,10 @@ impl ConnectionView {
             None => String::new(),
         };
         let password = Self::read_text(&self.password_editor, cx);
-        let database_raw = Self::read_text(&self.database_editor, cx);
+        let database_raw = match FieldLabels::of(driver).database {
+            Some(_) => Self::read_text(&self.database_editor, cx),
+            None => String::new(),
+        };
 
         // A host is the one thing a connection cannot be made without. Servers
         // reached with no credentials at all are ordinary -- a local instance
@@ -952,6 +971,7 @@ impl ConnectionView {
             credentials_path,
             billing_project,
             billing_cap_gibibytes,
+            sasl_mechanism,
         })
     }
 
@@ -1014,16 +1034,19 @@ impl ConnectionView {
     }
 
     fn render_driver_row(
-        label: &'static str,
         driver: DatabaseDriver,
         selected: DatabaseDriver,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::AnyElement {
+        let label = SharedString::from(driver.to_string());
         let is_selected = driver == selected;
         let colors = cx.theme().colors();
         h_flex()
             .id(SharedString::from(format!("driver-row-{label}")))
-            .debug_selector(move || format!("driver-row-{label}"))
+            .debug_selector({
+                let label = label.clone();
+                move || format!("driver-row-{label}")
+            })
             .w_full()
             .gap_2()
             .px_2()
@@ -1043,6 +1066,7 @@ impl ConnectionView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.set_driver(driver, window, cx);
             }))
+            .into_any_element()
     }
 }
 
@@ -1332,120 +1356,10 @@ impl Render for ConnectionView {
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
-            .child(Self::render_driver_row(
-                "MySQL",
-                DatabaseDriver::MySQL,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "PostgreSQL",
-                DatabaseDriver::PostgreSQL,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "MongoDB",
-                DatabaseDriver::MongoDB,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "Cassandra",
-                DatabaseDriver::Cassandra,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "SQLite",
-                DatabaseDriver::SQLite,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "Aerospike",
-                DatabaseDriver::Aerospike,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "Redis",
-                DatabaseDriver::Redis,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "ClickHouse",
-                DatabaseDriver::ClickHouse,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "MariaDB",
-                DatabaseDriver::MariaDb,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "SQL Server",
-                DatabaseDriver::SqlServer,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "CockroachDB",
-                DatabaseDriver::CockroachDb,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "Elasticsearch",
-                DatabaseDriver::Elasticsearch,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "OpenSearch",
-                DatabaseDriver::OpenSearch,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "Neo4j",
-                DatabaseDriver::Neo4j,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "Trino",
-                DatabaseDriver::Trino,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "DynamoDB",
-                DatabaseDriver::DynamoDb,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "InfluxDB",
-                DatabaseDriver::InfluxDb,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "Snowflake",
-                DatabaseDriver::Snowflake,
-                selected_driver,
-                cx,
-            ))
-            .child(Self::render_driver_row(
-                "BigQuery",
-                DatabaseDriver::BigQuery,
-                selected_driver,
-                cx,
-            ));
+            .children(
+                DRIVERS_IN_THE_LIST
+                    .map(|driver| Self::render_driver_row(driver, selected_driver, cx)),
+            );
 
         let header = h_flex()
             .gap_2()
@@ -1562,7 +1476,7 @@ impl Render for ConnectionView {
             })
             .child(if is_file_based {
                 div().w_full().child(Self::render_field(
-                    "File Path",
+                    labels.host,
                     self.host_editor.clone(),
                     field_border,
                     field_bg,
@@ -1602,12 +1516,39 @@ impl Render for ConnectionView {
                             field_bg,
                         ))),
                 )
-                .child(Self::render_field(
-                    labels.database,
-                    self.database_editor.clone(),
-                    field_border,
-                    field_bg,
-                ))
+                .when_some(labels.database, |el, label| {
+                    el.child(Self::render_field(
+                        label,
+                        self.database_editor.clone(),
+                        field_border,
+                        field_bg,
+                    ))
+                })
+                .when(selected_driver == DatabaseDriver::Kafka, |el| {
+                    let chosen = self.sasl_mechanism;
+                    let mut row = h_flex().items_center().gap_2().child(
+                        Label::new("SASL Mechanism")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    );
+                    for mechanism in [
+                        SaslMechanism::None,
+                        SaslMechanism::Plain,
+                        SaslMechanism::ScramSha256,
+                        SaslMechanism::ScramSha512,
+                    ] {
+                        row = row.child(Self::render_chip(
+                            mechanism.name().unwrap_or("No SASL"),
+                            chosen == mechanism,
+                            cx,
+                            move |this, _, _, cx| {
+                                this.sasl_mechanism = mechanism;
+                                cx.notify();
+                            },
+                        ));
+                    }
+                    el.child(row)
+                })
                 .when_some(labels.credentials_path, |el, label| {
                     el.child(Self::render_field(
                         label,
@@ -2064,6 +2005,67 @@ impl Render for ConnectionView {
     }
 }
 
+/// In the order the list has always had, and then the newer ones by family.
+const DRIVERS_IN_THE_LIST: [DatabaseDriver; DatabaseDriver::ALL.len()] = [
+    DatabaseDriver::MySQL,
+    DatabaseDriver::PostgreSQL,
+    DatabaseDriver::MongoDB,
+    DatabaseDriver::Cassandra,
+    DatabaseDriver::SQLite,
+    DatabaseDriver::Aerospike,
+    DatabaseDriver::Redis,
+    DatabaseDriver::ClickHouse,
+    DatabaseDriver::MariaDb,
+    DatabaseDriver::SqlServer,
+    DatabaseDriver::CockroachDb,
+    DatabaseDriver::Elasticsearch,
+    DatabaseDriver::OpenSearch,
+    DatabaseDriver::Neo4j,
+    DatabaseDriver::Trino,
+    DatabaseDriver::DynamoDb,
+    DatabaseDriver::InfluxDb,
+    DatabaseDriver::Snowflake,
+    DatabaseDriver::BigQuery,
+    DatabaseDriver::Oracle,
+    DatabaseDriver::SapHana,
+    DatabaseDriver::DuckDb,
+    DatabaseDriver::Databricks,
+    DatabaseDriver::Redshift,
+    DatabaseDriver::TimescaleDb,
+    DatabaseDriver::YugabyteDb,
+    DatabaseDriver::Greenplum,
+    DatabaseDriver::QuestDb,
+    DatabaseDriver::TiDb,
+    DatabaseDriver::SingleStore,
+    DatabaseDriver::StarRocks,
+    DatabaseDriver::Doris,
+    DatabaseDriver::Valkey,
+    DatabaseDriver::Kafka,
+    DatabaseDriver::Couchbase,
+    DatabaseDriver::SurrealDb,
+    DatabaseDriver::Etcd,
+];
+
+/// The user a new connection starts with: the one that a server is installed with, or
+/// none where the field holds something else or is mostly left empty.
+fn default_username(driver: DatabaseDriver) -> &'static str {
+    match driver {
+        DatabaseDriver::Databricks
+        | DatabaseDriver::Kafka
+        | DatabaseDriver::Etcd
+        | DatabaseDriver::Valkey
+        | DatabaseDriver::Oracle
+        | DatabaseDriver::SapHana
+        | DatabaseDriver::Redshift => "",
+        DatabaseDriver::QuestDb => "admin",
+        DatabaseDriver::Couchbase => "Administrator",
+        DatabaseDriver::TimescaleDb => "postgres",
+        DatabaseDriver::YugabyteDb => "yugabyte",
+        DatabaseDriver::Greenplum => "gpadmin",
+        _ => "root",
+    }
+}
+
 const WAREHOUSE_PLACEHOLDER: &str = "The user's default";
 const ROLE_PLACEHOLDER: &str = "The user's default";
 const CREDENTIALS_PLACEHOLDER: &str = "Path (optional)";
@@ -2075,7 +2077,7 @@ struct FieldLabels {
     host: &'static str,
     username: Option<&'static str>,
     password: &'static str,
-    database: &'static str,
+    database: Option<&'static str>,
     credentials_path: Option<&'static str>,
 }
 
@@ -2085,7 +2087,7 @@ impl Default for FieldLabels {
             host: "Host",
             username: Some("Username"),
             password: "Password",
-            database: "Database",
+            database: Some("Database"),
             credentials_path: None,
         }
     }
@@ -2097,7 +2099,7 @@ impl FieldLabels {
             DatabaseDriver::DynamoDb => Self {
                 username: Some("Access Key ID"),
                 password: "Secret Access Key",
-                database: "Region",
+                database: Some("Region"),
                 ..Self::default()
             },
             DatabaseDriver::InfluxDb => Self {
@@ -2106,23 +2108,67 @@ impl FieldLabels {
                 ..Self::default()
             },
             DatabaseDriver::Trino => Self {
-                database: "Catalog or Catalog.Schema",
+                database: Some("Catalog or Catalog.Schema"),
                 ..Self::default()
             },
             DatabaseDriver::Snowflake => Self {
                 host: "Account (organization-account)",
                 password: "Access Token, or Passphrase of the Key",
-                database: "Database or Database.Schema",
+                database: Some("Database or Database.Schema"),
                 credentials_path: Some("Private Key File"),
                 ..Self::default()
             },
             DatabaseDriver::BigQuery => Self {
                 username: None,
                 password: "Service Account Key (JSON), if not in a file",
-                database: "Project or Project.Dataset",
+                database: Some("Project or Project.Dataset"),
                 credentials_path: Some(
                     "Service Account Key or Application Default Credentials File",
                 ),
+                ..Self::default()
+            },
+            DatabaseDriver::SQLite => Self {
+                host: "File Path",
+                ..Self::default()
+            },
+            DatabaseDriver::DuckDb => Self {
+                host: "File Path (empty for a database in memory)",
+                ..Self::default()
+            },
+            DatabaseDriver::Kafka => Self {
+                host: "Bootstrap Servers (separated by commas)",
+                database: None,
+                ..Self::default()
+            },
+            DatabaseDriver::Etcd => Self {
+                host: "Endpoints (separated by commas)",
+                database: None,
+                ..Self::default()
+            },
+            DatabaseDriver::SurrealDb => Self {
+                database: Some("Namespace/Database"),
+                ..Self::default()
+            },
+            DatabaseDriver::Couchbase => Self {
+                database: Some("Bucket or Bucket.Scope"),
+                ..Self::default()
+            },
+            DatabaseDriver::Databricks => Self {
+                username: Some("Warehouse ID or HTTP Path"),
+                password: "Access Token, or Client ID:Secret",
+                database: Some("Catalog or Catalog.Schema"),
+                ..Self::default()
+            },
+            DatabaseDriver::Oracle => Self {
+                database: Some("Service Name, or :SID"),
+                ..Self::default()
+            },
+            DatabaseDriver::SapHana => Self {
+                database: Some("Tenant Database"),
+                ..Self::default()
+            },
+            DatabaseDriver::Valkey => Self {
+                database: Some("Database Number"),
                 ..Self::default()
             },
             _ => Self::default(),
@@ -3068,9 +3114,81 @@ mod tests {
     fn the_fields_are_called_what_the_service_calls_them() {
         let labels = FieldLabels::of(DatabaseDriver::DynamoDb);
         assert_eq!(labels.username, Some("Access Key ID"));
-        assert_eq!(labels.database, "Region");
-        assert_eq!(FieldLabels::of(DatabaseDriver::MySQL).database, "Database");
+        assert_eq!(labels.database, Some("Region"));
+        assert_eq!(
+            FieldLabels::of(DatabaseDriver::MySQL).database,
+            Some("Database")
+        );
+        assert_eq!(FieldLabels::of(DatabaseDriver::Kafka).database, None);
+        assert_eq!(
+            FieldLabels::of(DatabaseDriver::Databricks).username,
+            Some("Warehouse ID or HTTP Path")
+        );
         assert_eq!(FieldLabels::of(DatabaseDriver::BigQuery).username, None);
+    }
+
+    #[test]
+    fn every_driver_is_in_the_list_once() {
+        for driver in DatabaseDriver::ALL {
+            let times = DRIVERS_IN_THE_LIST
+                .iter()
+                .filter(|listed| **listed == driver)
+                .count();
+            assert_eq!(times, 1, "{driver}");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_new_connection_follows_its_driver_until_it_is_typed_in(cx: &mut TestAppContext) {
+        init_test(cx);
+        let window = cx.add_window(|window, cx| ConnectionView::new(window, cx));
+        let build = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |view, cx| view.build_config(cx))
+                .unwrap()
+        };
+        let choose = |driver: DatabaseDriver, cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, window, cx| view.set_driver(driver, window, cx))
+                .unwrap();
+        };
+
+        choose(DatabaseDriver::DuckDb, cx);
+        let config = build(cx).expect("no file is a database in memory");
+        assert!(config.host.is_empty());
+        assert_eq!(config.label, "DuckDB in memory");
+
+        choose(DatabaseDriver::SQLite, cx);
+        assert!(build(cx).is_some(), "the default host is taken for a path");
+
+        choose(DatabaseDriver::Kafka, cx);
+        window
+            .update(cx, |view, window, cx| {
+                view.sasl_mechanism = SaslMechanism::ScramSha512;
+                view.host_editor.update(cx, |editor, cx| {
+                    editor.set_text("one:9092,two:9092", window, cx)
+                });
+            })
+            .unwrap();
+        let config = build(cx).expect("the brokers are enough");
+        assert_eq!(config.host, "one:9092,two:9092");
+        assert_eq!(config.port, 9092);
+        assert_eq!(config.username, "");
+        assert_eq!(config.sasl_mechanism, SaslMechanism::ScramSha512);
+        let edited =
+            cx.add_window(|window, cx| ConnectionView::new_with_config(&config, window, cx));
+        let again = edited
+            .read_with(cx, |view, cx| view.build_config(cx))
+            .unwrap()
+            .expect("it builds again");
+        assert_eq!(again.sasl_mechanism, SaslMechanism::ScramSha512);
+
+        choose(DatabaseDriver::QuestDb, cx);
+        let config = build(cx).expect("the address was typed in and stays");
+        assert_eq!(config.host, "one:9092,two:9092");
+        assert_eq!(config.port, 8812);
+        assert_eq!(config.username, "admin");
+        assert_eq!(config.sasl_mechanism, SaslMechanism::None);
     }
 
     #[gpui::test]
@@ -3159,7 +3277,7 @@ mod tests {
         let (workspace, _editor_window, mut editor_cx) = an_editor_window(cx).await;
         let opened = open_the_form(&workspace, None, &mut editor_cx);
         let mut window_cx = gpui::VisualTestContext::from_window(opened.into(), &editor_cx.cx);
-        window_cx.simulate_resize(gpui::size(px(1200.), px(1300.)));
+        window_cx.simulate_resize(gpui::size(px(1200.), px(1800.)));
         window_cx.run_until_parked();
 
         for (row, shown, hidden) in [
@@ -3186,6 +3304,32 @@ mod tests {
                 ]
                 .as_slice(),
                 ["field-Warehouse", "field-Username"],
+            ),
+            (
+                "driver-row-Databricks",
+                [
+                    "field-Warehouse ID or HTTP Path",
+                    "field-Access Token, or Client ID:Secret",
+                    "field-Catalog or Catalog.Schema",
+                ]
+                .as_slice(),
+                ["field-Billing Project", "field-Username"],
+            ),
+            (
+                "driver-row-Apache Kafka",
+                [
+                    "field-Bootstrap Servers (separated by commas)",
+                    "chip-No SASL",
+                    "chip-SCRAM-SHA-512",
+                    "chip-Require",
+                ]
+                .as_slice(),
+                ["field-Database", "field-Access Token"],
+            ),
+            (
+                "driver-row-DuckDB",
+                ["field-File Path (empty for a database in memory)"].as_slice(),
+                ["field-Port", "chip-No SASL"],
             ),
         ] {
             let bounds = window_cx.debug_bounds(row).expect("the row is painted");
@@ -3214,7 +3358,7 @@ mod tests {
         let mut window_cx = gpui::VisualTestContext::from_window(opened.into(), &editor_cx.cx);
         // Given room for the whole form at once, so nothing is missed for sitting
         // below the fold of a window opened at its smallest.
-        window_cx.simulate_resize(gpui::size(px(1200.), px(1100.)));
+        window_cx.simulate_resize(gpui::size(px(1200.), px(1800.)));
         window_cx.run_until_parked();
 
         let expected: &[&'static str] = &[
@@ -3237,6 +3381,24 @@ mod tests {
             "driver-row-InfluxDB",
             "driver-row-Snowflake",
             "driver-row-BigQuery",
+            "driver-row-TiDB",
+            "driver-row-StarRocks",
+            "driver-row-Apache Doris",
+            "driver-row-SingleStore",
+            "driver-row-TimescaleDB",
+            "driver-row-YugabyteDB",
+            "driver-row-Greenplum",
+            "driver-row-QuestDB",
+            "driver-row-Amazon Redshift",
+            "driver-row-Valkey",
+            "driver-row-Apache Kafka",
+            "driver-row-Couchbase",
+            "driver-row-SurrealDB",
+            "driver-row-etcd",
+            "driver-row-Databricks",
+            "driver-row-SAP HANA",
+            "driver-row-Oracle",
+            "driver-row-DuckDB",
             "field-Name",
             "field-Folder",
             "field-Environment Color",

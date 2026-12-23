@@ -12,24 +12,32 @@ use db_client::{
     bigquery::BigQueryProvider,
     cassandra_provider::CassandraProvider,
     clickhouse::ClickHouseProvider,
+    couchbase::CouchbaseProvider,
+    databricks::DatabricksProvider,
+    duckdb_provider::DuckDbProvider,
     dynamodb::DynamoDbProvider,
     elasticsearch::ElasticsearchProvider,
+    etcd::EtcdProvider,
     influxdb::InfluxDbProvider,
     interrupt::{Interrupt, Interrupted},
+    kafka::KafkaProvider,
     mongo_provider::MongoProvider,
     mssql::MssqlProvider,
     mysql::MySqlProvider,
     neo4j::Neo4jProvider,
     on_runtime,
+    oracle_provider::OracleProvider,
     postgres::PostgresProvider,
     provider::DbProvider,
     redis_provider::RedisProvider,
+    sap_hana::SapHanaProvider,
     schema::{
         CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, IndexInfo, ProcedureInfo,
         SequenceInfo, TableInfo, TriggerInfo, UserInfo,
     },
     snowflake::SnowflakeProvider,
     sqlite::SqliteProvider,
+    surrealdb::SurrealDbProvider,
     trino::TrinoProvider,
 };
 use futures::FutureExt as _;
@@ -236,7 +244,9 @@ fn redact_password(config: &ConnectionConfig) -> ConnectionConfig {
 pub(crate) fn writes(driver: DatabaseDriver, text: &str) -> bool {
     match driver {
         DatabaseDriver::MongoDB => db_client::mongo_provider::check_read_only(text).is_err(),
-        DatabaseDriver::Redis => db_client::read_only::check_redis(text).is_err(),
+        DatabaseDriver::Redis | DatabaseDriver::Valkey => {
+            db_client::read_only::check_redis(text).is_err()
+        }
         // Not known here: a request writes or reads by its address, which only
         // the provider can work out.
         DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => false,
@@ -254,7 +264,24 @@ pub(crate) fn writes(driver: DatabaseDriver, text: &str) -> bool {
         | DatabaseDriver::DynamoDb
         | DatabaseDriver::InfluxDb
         | DatabaseDriver::Snowflake
-        | DatabaseDriver::BigQuery => crate::db_agent_tools::requires_confirmation(text, driver),
+        | DatabaseDriver::BigQuery
+        | DatabaseDriver::TiDb
+        | DatabaseDriver::StarRocks
+        | DatabaseDriver::Doris
+        | DatabaseDriver::SingleStore
+        | DatabaseDriver::TimescaleDb
+        | DatabaseDriver::YugabyteDb
+        | DatabaseDriver::Greenplum
+        | DatabaseDriver::QuestDb
+        | DatabaseDriver::Redshift
+        | DatabaseDriver::Kafka
+        | DatabaseDriver::Couchbase
+        | DatabaseDriver::SurrealDb
+        | DatabaseDriver::Etcd
+        | DatabaseDriver::Databricks
+        | DatabaseDriver::SapHana
+        | DatabaseDriver::Oracle
+        | DatabaseDriver::DuckDb => crate::db_agent_tools::requires_confirmation(text, driver),
     }
 }
 
@@ -410,6 +437,9 @@ pub struct ActiveConnection {
     /// the change can tell a `COMMIT` that ended a transaction from a `COMMIT`
     /// that had none to end. Both look identical afterwards.
     pub last_transaction_edge: Option<TransactionEdge>,
+    /// What the driver had to say about the last statement's result, such as that a
+    /// scan stopped before its end.
+    pub last_notes: Vec<String>,
     /// Bumped every time the connection is torn down or replaced. Tasks capture
     /// it before they start and compare on completion, so a slow connect,
     /// refresh or prefetch belonging to a previous incarnation cannot write its
@@ -438,6 +468,7 @@ impl ActiveConnection {
             expanded_table_set: HashSet::new(),
             transaction_open_since: None,
             last_transaction_edge: None,
+            last_notes: Vec::new(),
             epoch: 0,
         }
     }
@@ -1533,7 +1564,7 @@ impl DatabaseStore {
             .iter()
             .find(|c| c.config.id.to_string() == connection || c.config.label == connection)
             .with_context(|| format!("No database connection matching '{connection}'"))?;
-        let dialect = crate::sql_ast::dialect_for_driver(connection.config.driver);
+        let dialect = crate::sql_ast::splitting_dialect_for_driver(connection.config.driver);
         crate::statement_chooser::statement_at_position(text, position, dialect.as_deref())
             .map_err(anyhow::Error::msg)
     }
@@ -1622,7 +1653,7 @@ impl DatabaseStore {
         // connection is already to its database, and naming that as the schema
         // would hide every table in `public`.
         let default_database = match conn.config.driver {
-            driver if driver.default_schema().is_some() => None,
+            driver if driver.lists_schemas() => None,
             _ => conn.config.database.clone(),
         };
         let database = database
@@ -1666,7 +1697,13 @@ impl DatabaseStore {
         if let Some(connection) = self.connections.iter_mut().find(|c| c.config.id == id) {
             // The tree lists schemas here, and a statement always spells its own
             // out. Kept as the database, one would break the next reconnect.
-            if connection.config.driver == DatabaseDriver::SqlServer {
+            if matches!(
+                connection.config.driver,
+                DatabaseDriver::SqlServer
+                    | DatabaseDriver::DuckDb
+                    | DatabaseDriver::Oracle
+                    | DatabaseDriver::SapHana
+            ) {
                 return;
             }
             connection.config.database = Some(database);
@@ -2475,6 +2512,16 @@ impl DatabaseStore {
     /// Hands back the connection only while it is still the same incarnation the
     /// caller started from, so a task that outlived a disconnect or a rebuild
     /// writes nothing instead of restoring state the user cleared.
+    /// Read in the same turn the statement finished, since the next one overwrites
+    /// them.
+    pub fn last_notes(&self, id: ConnectionId) -> Vec<String> {
+        self.connections
+            .iter()
+            .find(|connection| connection.config.id == id)
+            .map(|connection| connection.last_notes.clone())
+            .unwrap_or_default()
+    }
+
     fn connection_at_epoch(
         &mut self,
         id: ConnectionId,
@@ -3018,6 +3065,7 @@ impl DatabaseStore {
                 match &result {
                     Ok(_) => {
                         let open_since = provider.transaction_open_since();
+                        let notes = provider.take_notes(&sql);
                         let edge = TransactionEdge {
                             tracks: provider.holds_transactions(),
                             before: transaction_before,
@@ -3028,6 +3076,7 @@ impl DatabaseStore {
                             // statement ran on, not to whatever replaced it.
                             if let Some(conn) = store.connection_at_epoch(id, epoch) {
                                 conn.last_transaction_edge = Some(edge);
+                                conn.last_notes = notes;
                                 if conn.transaction_open_since != open_since {
                                     conn.transaction_open_since = open_since;
                                     cx.emit(DatabaseStoreEvent::ConnectionsChanged);
@@ -3576,6 +3625,11 @@ fn connect_task_result(connect_error: Option<String>) -> Result<()> {
 async fn build_provider(
     config: &ConnectionConfig,
 ) -> Result<(Arc<dyn DbProvider>, Option<ActiveTunnel>)> {
+    let one_broker = (config.driver == DatabaseDriver::Kafka
+        && (config.uses_ssh() || config.uses_kubernetes_tunnel()))
+    .then(|| db_client::kafka::with_one_broker(config))
+    .transpose()?;
+    let config = one_broker.as_ref().unwrap_or(config);
     let (effective_config, tunnel) = if config.uses_ssh() {
         let ssh_host = config.ssh_host.as_deref().unwrap_or_default();
         let auth = match config.ssh_auth_method {
@@ -3634,11 +3688,22 @@ async fn build_provider(
     };
 
     let raw: Arc<dyn DbProvider> = match effective_config.driver {
-        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => {
+        DatabaseDriver::MySQL
+        | DatabaseDriver::MariaDb
+        | DatabaseDriver::TiDb
+        | DatabaseDriver::StarRocks
+        | DatabaseDriver::Doris
+        | DatabaseDriver::SingleStore => {
             let config = effective_config.clone();
             Arc::new(on_runtime(async move { MySqlProvider::connect(&config).await }).await?)
         }
-        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => {
+        DatabaseDriver::PostgreSQL
+        | DatabaseDriver::CockroachDb
+        | DatabaseDriver::TimescaleDb
+        | DatabaseDriver::YugabyteDb
+        | DatabaseDriver::Greenplum
+        | DatabaseDriver::QuestDb
+        | DatabaseDriver::Redshift => {
             let config = effective_config.clone();
             Arc::new(on_runtime(async move { PostgresProvider::connect(&config).await }).await?)
         }
@@ -3650,7 +3715,7 @@ async fn build_provider(
             let config = effective_config.clone();
             Arc::new(on_runtime(async move { ClickHouseProvider::connect(&config).await }).await?)
         }
-        DatabaseDriver::Redis => {
+        DatabaseDriver::Redis | DatabaseDriver::Valkey => {
             let config = effective_config.clone();
             Arc::new(on_runtime(async move { RedisProvider::connect(&config).await }).await?)
         }
@@ -3699,6 +3764,38 @@ async fn build_provider(
         DatabaseDriver::BigQuery => {
             let config = effective_config.clone();
             Arc::new(on_runtime(async move { BigQueryProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::Kafka => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { KafkaProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::Couchbase => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { CouchbaseProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::SurrealDb => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { SurrealDbProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::Etcd => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { EtcdProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::Databricks => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { DatabricksProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::SapHana => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { SapHanaProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::Oracle => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { OracleProvider::connect(&config).await }).await?)
+        }
+        DatabaseDriver::DuckDb => {
+            let config = effective_config.clone();
+            Arc::new(on_runtime(async move { DuckDbProvider::connect(&config).await }).await?)
         }
     };
     let provider = guarded(config, Arc::new(RuntimeProvider::new(raw)));
@@ -6102,6 +6199,16 @@ mod tests {
             DatabaseDriver::Cassandra,
             DatabaseDriver::SqlServer,
             DatabaseDriver::Trino,
+            DatabaseDriver::TiDb,
+            DatabaseDriver::StarRocks,
+            DatabaseDriver::Doris,
+            DatabaseDriver::SingleStore,
+            DatabaseDriver::TimescaleDb,
+            DatabaseDriver::YugabyteDb,
+            DatabaseDriver::Greenplum,
+            DatabaseDriver::QuestDb,
+            DatabaseDriver::Redshift,
+            DatabaseDriver::DuckDb,
         ] {
             let console_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let read_only_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6122,12 +6229,17 @@ mod tests {
                 );
                 assert!(store.check_may_write(id).is_err());
             });
-            store
+            let answer = store
                 .update(cx, |store, cx| {
                     store.execute_query(id, String::new(), sql.into(), cx)
                 })
-                .await
-                .expect("the provider answers");
+                .await;
+            // Where the words do tell, the statement does not get as far.
+            if answer.is_err() {
+                assert!(writes(driver, sql), "{driver}");
+                assert_eq!(console_queries.load(std::sync::atomic::Ordering::SeqCst), 0);
+                continue;
+            }
 
             let provider = store
                 .read_with(cx, |store, _| {
@@ -6195,6 +6307,11 @@ mod tests {
             (DatabaseDriver::Neo4j, "CREATE (n) RETURN n"),
             (DatabaseDriver::Elasticsearch, "POST /orders/_doc\n{}"),
             (DatabaseDriver::OpenSearch, "DELETE /orders"),
+            (DatabaseDriver::Valkey, "INCR visits"),
+            (DatabaseDriver::Etcd, "del a"),
+            (DatabaseDriver::SurrealDb, "RETURN (CREATE person)"),
+            (DatabaseDriver::Oracle, "SELECT s.NEXTVAL FROM dual"),
+            (DatabaseDriver::Couchbase, "UPSERT INTO t VALUES ('a', {})"),
         ] {
             assert!(
                 super::may_change_something(driver, text),
@@ -6213,6 +6330,12 @@ mod tests {
             (DatabaseDriver::Neo4j, "MATCH (n) RETURN n"),
             (DatabaseDriver::Elasticsearch, "GET /orders/_search"),
             (DatabaseDriver::OpenSearch, "SELECT * FROM orders"),
+            (DatabaseDriver::Valkey, "GET greeting"),
+            (DatabaseDriver::Etcd, "get a --prefix"),
+            (DatabaseDriver::SurrealDb, "SELECT * FROM person // all"),
+            (DatabaseDriver::Oracle, "SELECT a FROM t -- all"),
+            (DatabaseDriver::Kafka, "SELECT * FROM \"orders\" LIMIT 5"),
+            (DatabaseDriver::DuckDb, "FROM orders"),
         ] {
             assert!(
                 !super::may_change_something(driver, text),
@@ -6264,6 +6387,43 @@ mod tests {
                 "SELECT `set` FROM `sales`.`orders`",
                 "SELECT '''a' '''; DROP TABLE t -- '",
             ),
+            (
+                DatabaseDriver::Databricks,
+                "SELECT `set` FROM main.sales.orders",
+                "SELECT '\\'; DROP TABLE t -- '",
+            ),
+            (
+                DatabaseDriver::Oracle,
+                "SELECT 'DROP' AS a FROM \"UPDATE\" -- all",
+                "SELECT 1 FROM dual; DROP TABLE t",
+            ),
+            (
+                DatabaseDriver::SapHana,
+                "SELECT TOP 5 * FROM t",
+                "UPSERT t VALUES (1)",
+            ),
+            (
+                DatabaseDriver::DuckDb,
+                "SUMMARIZE orders",
+                "COPY orders TO 'a.csv'",
+            ),
+            (
+                DatabaseDriver::Couchbase,
+                "SELECT META(o).id FROM orders AS o",
+                "DELETE FROM orders USE KEYS 'a'",
+            ),
+            (
+                DatabaseDriver::SurrealDb,
+                "SELECT * FROM person:tobie",
+                "DELETE person:tobie",
+            ),
+            (DatabaseDriver::Etcd, "get a", "put a b"),
+            (
+                DatabaseDriver::Kafka,
+                "SELECT * FROM \"orders\"",
+                "INSERT INTO \"orders\" VALUES (1)",
+            ),
+            (DatabaseDriver::Valkey, "GET greeting", "SET greeting bye"),
         ] {
             let mut config = ConnectionConfig::default();
             config.label = "prod".into();

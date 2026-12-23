@@ -38,3 +38,6 @@ repository.
 | `influxdb.svg`      | a measured line between two axes         |
 | `snowflake.svg`     | a six-armed ice crystal                  |
 | `bigquery.svg`      | a hexagonal magnifying glass over bars   |
+| `surrealdb.svg`     | a table linked to two records            |
+| `etcd.svg`          | three lines with a switch on each        |
+| `valkey.svg`        | a key                                    |

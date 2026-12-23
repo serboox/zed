@@ -6,6 +6,7 @@ mod data_import;
 mod db_agent_tools;
 mod db_migration;
 mod ddl_source;
+mod dialect_words;
 mod driver_icon;
 mod erd_diagram;
 mod execute_to_file;

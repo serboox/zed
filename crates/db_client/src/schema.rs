@@ -35,6 +35,19 @@ pub struct ColumnInfo {
     pub extra: String,
 }
 
+/// What a column says of itself when its primary key is a promise that the server does
+/// not check. `column_key` stays empty then: two rows may have the same key, and an edit
+/// that looks for its row by it would change both.
+pub(crate) const UNENFORCED_KEY: &str = "primary key, not enforced";
+
+/// Adds a remark to `extra`, after what is there.
+pub(crate) fn add_note(extra: &mut String, note: &str) {
+    if !extra.is_empty() {
+        extra.push_str(", ");
+    }
+    extra.push_str(note);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexInfo {
     pub name: String,

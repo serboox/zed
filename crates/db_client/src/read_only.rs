@@ -40,6 +40,12 @@ pub enum Language {
     InfluxDb,
     Snowflake,
     BigQuery,
+    Databricks,
+    Oracle,
+    SapHana,
+    DuckDb,
+    /// The SQL++ of Couchbase.
+    SqlPlusPlus,
 }
 
 /// Words a read may start with, per language. Anything else is refused.
@@ -61,6 +67,29 @@ fn starters(language: Language) -> &'static [&'static str] {
             "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES",
         ],
         Language::BigQuery => &["SELECT", "WITH", "EXPLAIN"],
+        Language::Databricks => &[
+            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE",
+        ],
+        // `EXPLAIN` writes the plan down, which `check_tokens` keeps to the table for it.
+        Language::Oracle | Language::SapHana => &["SELECT", "WITH", "EXPLAIN"],
+        Language::DuckDb => &[
+            "SELECT",
+            "WITH",
+            "FROM",
+            "SHOW",
+            "DESCRIBE",
+            "DESC",
+            "EXPLAIN",
+            "VALUES",
+            "TABLE",
+            "SUMMARIZE",
+            "PIVOT",
+            "UNPIVOT",
+        ],
+        // `PROFILE` runs the statement after it, whose words are looked at as well.
+        Language::SqlPlusPlus => &[
+            "SELECT", "WITH", "FROM", "EXPLAIN", "INFER", "ADVISE", "PROFILE",
+        ],
     }
 }
 
@@ -243,8 +272,27 @@ fn refused_functions(language: Language) -> RefusedFunctions {
                 "LO_UNLINK",
                 "LOWRITE",
                 "GIN_CLEAN_PENDING_LIST",
+                // Of QuestDB, which has no read-only mode to refuse them.
+                "CANCEL_QUERY",
+                "FLUSH_QUERY_CACHE",
+                "HYDRATE_TABLE_METADATA",
+                "RELOAD_CONFIG",
+                "SIMULATE_CRASH",
             ],
             &[
+                "GP_ADD_",
+                "GP_ADJUST_",
+                "GP_EXPAND_",
+                "GP_INJECT_",
+                "GP_REMOVE_",
+                "GP_REQUEST_",
+                "GP_SWITCH_",
+                "GP_TERMINATE_",
+                "GP_TRUNCATE_",
+                "YB_CANCEL_",
+                "YB_INCREMENT_",
+                "YB_QUERY_DIAGNOSTICS",
+                "YB_RESET_",
                 "BRIN_DESUMMARIZE",
                 "BRIN_SUMMARIZE",
                 "DBLINK",
@@ -308,10 +356,55 @@ fn refused_functions(language: Language) -> RefusedFunctions {
         Language::Snowflake => (&["GETNEXTVAL", "EXECUTE_AI_EVALUATION"], &["SYSTEM$"]),
         // The service does not promise that what it sends on only reads.
         Language::BigQuery => (&["EXTERNAL_QUERY"], &[]),
-        Language::Cql | Language::PartiQl | Language::InfluxDb => (&[], &[]),
+        // The second hands its text to another database.
+        Language::Databricks => (&["HTTP_REQUEST", "REMOTE_QUERY"], &[]),
+        // The logs and the profiles go to files, and three of these run the text they
+        // are given.
+        Language::DuckDb => (
+            &[
+                "NEXTVAL",
+                "CHECKPOINT",
+                "FORCE_CHECKPOINT",
+                "ADD_GRAMMAR_EXTENSION",
+                "REMOVE_GRAMMAR_EXTENSION",
+                "CREATE_EXTERNAL_RESOURCE",
+                "DESTROY_EXTERNAL_RESOURCE",
+                "REGISTER_EXTERNAL_RESOURCE",
+                "ENABLE_LOGGING",
+                "DISABLE_LOGGING",
+                "TRUNCATE_DUCKDB_LOGS",
+                "WRITE_LOG",
+                "ENABLE_PROFILING",
+                "DISABLE_PROFILING",
+                "QUERY",
+                "JSON_EXECUTE_SERIALIZED_SQL",
+                "MYSQL_EXECUTE",
+                "POSTGRES_EXECUTE",
+                "POSTGRES_ATTACH",
+                "SQLITE_ATTACH",
+            ],
+            &[],
+        ),
+        Language::SqlPlusPlus => (&["CURL"], &[]),
+        // The others of Oracle stand in packages, which `check_calls` looks at.
+        Language::Oracle => (&["HTTPURITYPE"], &[]),
+        Language::SapHana | Language::Cql | Language::PartiQl | Language::InfluxDb => (&[], &[]),
     };
     RefusedFunctions { names, prefixes }
 }
+
+/// The packages of Oracle whose functions only work something out. Among the others
+/// are those that send requests, write files, take locks and run text as a statement.
+const HARMLESS_ORACLE_PACKAGES: &[&str] = &[
+    "DBMS_LOB",
+    "DBMS_METADATA",
+    "DBMS_RANDOM",
+    "DBMS_ROWID",
+    "DBMS_XPLAN",
+    "UTL_I18N",
+    "UTL_MATCH",
+    "UTL_RAW",
+];
 
 const CLICKHOUSE_REFUSED_FUNCTIONS: &[&str] = &[
     "ARROWFLIGHT",
@@ -360,6 +453,13 @@ const REFUSED_PREFIXES: &[&str] = &[
     "DBLINK",
     // CockroachDB's own functions: some of them stop a node.
     "CRDB_INTERNAL",
+    "CANCEL_QUERY",
+    "FLUSH_QUERY_CACHE",
+    "HYDRATE_TABLE",
+    "RELOAD_CONFIG",
+    "GP_TERMINATE",
+    "GP_INJECT",
+    "YB_CANCEL",
 ];
 
 /// Refuses `text` unless it is provably a single statement that only reads.
@@ -395,7 +495,12 @@ pub fn check_sql(text: &str, language: Language) -> Result<()> {
 
     let backtick_is_a_quote = matches!(
         language,
-        Language::MySql | Language::Sqlite | Language::ClickHouse | Language::BigQuery
+        Language::MySql
+            | Language::Sqlite
+            | Language::ClickHouse
+            | Language::BigQuery
+            | Language::Databricks
+            | Language::SqlPlusPlus
     );
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -483,6 +588,45 @@ pub fn check_statement(text: &str, language: Language) -> Result<()> {
     Ok(())
 }
 
+/// Words that begin a write, or turn a read into one. Not `REPLACE`, which is a
+/// function in all of these languages and begins no statement that starts as a read.
+const WRITING_WORDS: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "TRUNCATE", "DROP", "ALTER", "CREATE",
+    "RENAME", "GRANT", "REVOKE", "CALL", "EXECUTE", "LOAD", "COPY", "INTO", "EXPORT", "IMPORT",
+    "ATTACH", "DETACH", "INSTALL",
+];
+
+/// `text` with a space after every two dashes. StarRocks and Doris open a comment with
+/// any two of them, and MySQL only with a space behind: read both ways, nothing can be
+/// hidden behind a quote that only one of them sees.
+pub(crate) fn with_spaced_dashes(text: &str) -> String {
+    text.replace("--", "-- ")
+}
+
+/// Refuses a statement of a console that is not a read by its words, comments and
+/// backslashes and quotes read the way its language has them.
+///
+/// Between [`check_sql`], which refuses all of those, and [`check_statement`], which
+/// leaves the writes to the server.
+pub fn check_console_statement(text: &str, language: Language) -> Result<()> {
+    check_statement(text, language)?;
+    for reading in readings(language) {
+        let (tokens, _) = tokens_of(text, language, *reading)?;
+        let mut before = None;
+        for token in &tokens {
+            let belongs_to_something = before == Some(&Token::Symbol('.'));
+            before = Some(token);
+            let Token::Word(word) = token else {
+                continue;
+            };
+            if WRITING_WORDS.contains(&word.as_str()) && !belongs_to_something {
+                refuse!("`{word}` can change data, so it is refused in a read-only query");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `text` starts as a read and yet does more than one: it calls a
 /// function known for that, or holds a second statement.
 ///
@@ -490,8 +634,19 @@ pub fn check_statement(text: &str, language: Language) -> Result<()> {
 /// What a function written by a user does cannot be known from here.
 pub fn does_more_than_it_says(driver: DatabaseDriver, text: &str) -> bool {
     let language = match driver {
-        DatabaseDriver::MySQL | DatabaseDriver::MariaDb => Language::MySql,
-        DatabaseDriver::PostgreSQL | DatabaseDriver::CockroachDb => Language::Postgres,
+        DatabaseDriver::MySQL
+        | DatabaseDriver::MariaDb
+        | DatabaseDriver::TiDb
+        | DatabaseDriver::StarRocks
+        | DatabaseDriver::Doris
+        | DatabaseDriver::SingleStore => Language::MySql,
+        DatabaseDriver::PostgreSQL
+        | DatabaseDriver::CockroachDb
+        | DatabaseDriver::TimescaleDb
+        | DatabaseDriver::YugabyteDb
+        | DatabaseDriver::Greenplum
+        | DatabaseDriver::QuestDb
+        | DatabaseDriver::Redshift => Language::Postgres,
         DatabaseDriver::SQLite => Language::Sqlite,
         DatabaseDriver::ClickHouse => Language::ClickHouse,
         DatabaseDriver::Cassandra => Language::Cql,
@@ -506,13 +661,26 @@ pub fn does_more_than_it_says(driver: DatabaseDriver, text: &str) -> bool {
         DatabaseDriver::Elasticsearch | DatabaseDriver::OpenSearch => {
             return crate::elasticsearch::check_reads_only(text).is_err();
         }
+        DatabaseDriver::Databricks => Language::Databricks,
+        DatabaseDriver::Oracle => Language::Oracle,
+        DatabaseDriver::SapHana => Language::SapHana,
+        DatabaseDriver::DuckDb => Language::DuckDb,
+        DatabaseDriver::Couchbase => Language::SqlPlusPlus,
+        DatabaseDriver::SurrealDb => return crate::surrealql::check_reads_only(text).is_err(),
         // The look at the words of these is as strict as it gets.
         DatabaseDriver::Redis
+        | DatabaseDriver::Valkey
+        | DatabaseDriver::Kafka
+        | DatabaseDriver::Etcd
         | DatabaseDriver::MongoDB
         | DatabaseDriver::Neo4j
         | DatabaseDriver::Aerospike => return false,
     };
+    let any_two_dashes_open_a_comment =
+        matches!(driver, DatabaseDriver::StarRocks | DatabaseDriver::Doris);
     check_statement(text, language).is_err()
+        || (any_two_dashes_open_a_comment
+            && check_statement(&with_spaced_dashes(text), language).is_err())
 }
 
 /// Whether a backslash escapes the character after it. In MySQL and PostgreSQL
@@ -542,9 +710,17 @@ pub(crate) fn readings(language: Language) -> &'static [Reading] {
     match language {
         Language::MySql => &[IN_BOTH, IN_STRINGS, PLAIN],
         Language::Postgres => &[PLAIN, IN_STRINGS],
-        Language::ClickHouse | Language::BigQuery => &[IN_BOTH],
+        Language::ClickHouse | Language::BigQuery | Language::SqlPlusPlus => &[IN_BOTH],
+        // In `r'C:\'` it does not.
+        Language::Databricks => &[IN_BOTH, PLAIN],
         Language::Snowflake | Language::InfluxDb => &[IN_STRINGS],
-        Language::Sqlite | Language::Cql | Language::Trino | Language::PartiQl => &[PLAIN],
+        Language::Sqlite
+        | Language::Cql
+        | Language::Trino
+        | Language::PartiQl
+        | Language::Oracle
+        | Language::SapHana
+        | Language::DuckDb => &[PLAIN],
     }
 }
 
@@ -581,7 +757,11 @@ fn tokens_of(text: &str, language: Language, reading: Reading) -> Result<(Vec<To
             || (character == '$'
                 && matches!(
                     language,
-                    Language::MySql | Language::Postgres | Language::ClickHouse
+                    Language::MySql
+                        | Language::Postgres
+                        | Language::ClickHouse
+                        | Language::Oracle
+                        | Language::SapHana
                 ))
     };
     let mut tokens = Vec::new();
@@ -645,7 +825,18 @@ fn tokens_of(text: &str, language: Language, reading: Reading) -> Result<(Vec<To
                 .iter()
                 .collect();
             let word = word.to_uppercase();
-            if at(index) == Some('\'') && word == "E" && language == Language::Postgres {
+            if opens_an_alternative_quote(&word, at(index), language) {
+                let Some((_, end)) = alternative_quoted(&characters, index) else {
+                    return Ok((tokens, false));
+                };
+                index = end;
+                tokens.push(Token::Text);
+                continue;
+            }
+            if at(index) == Some('\'')
+                && word == "E"
+                && matches!(language, Language::Postgres | Language::DuckDb)
+            {
                 let Some((_, end)) = quoted(&characters, index, '\'', true) else {
                     return Ok((tokens, false));
                 };
@@ -670,7 +861,10 @@ fn tokens_of(text: &str, language: Language, reading: Reading) -> Result<(Vec<To
             '"' => Some(('"', reading.escapes_in_double_quotes)),
             '`' => Some((
                 '`',
-                matches!(language, Language::ClickHouse | Language::BigQuery),
+                matches!(
+                    language,
+                    Language::ClickHouse | Language::BigQuery | Language::SqlPlusPlus
+                ),
             )),
             '[' if language == Language::Sqlite => Some((']', false)),
             _ => None,
@@ -728,7 +922,7 @@ pub(crate) fn dollar_quote(
 ) -> Option<Vec<char>> {
     if !matches!(
         language,
-        Language::Postgres | Language::ClickHouse | Language::Cql
+        Language::Postgres | Language::ClickHouse | Language::Cql | Language::DuckDb
     ) {
         return None;
     }
@@ -741,13 +935,41 @@ pub(crate) fn dollar_quote(
         .iter()
         .all(|character| character.is_alphanumeric() || *character == '_')
         && (language != Language::Cql || tag.is_empty())
-        && (language != Language::Postgres
+        && (!matches!(language, Language::Postgres | Language::DuckDb)
             || !tag.first().is_some_and(|first| first.is_ascii_digit()));
     is_a_tag.then(|| {
         characters
             .get(index..index + length + 2)
             .map(<[char]>::to_vec)
     })?
+}
+
+/// Whether `word` and the quote right after it open one of Oracle's strings that take
+/// a quote as it is: `q'[it's]'`.
+pub(crate) fn opens_an_alternative_quote(
+    word: &str,
+    next: Option<char>,
+    language: Language,
+) -> bool {
+    language == Language::Oracle
+        && next == Some('\'')
+        && ["Q", "NQ"]
+            .iter()
+            .any(|mark| word.eq_ignore_ascii_case(mark))
+}
+
+/// The text of such a string, whose quote is at `quote`, and the index after its end.
+pub(crate) fn alternative_quoted(characters: &[char], quote: usize) -> Option<(String, usize)> {
+    let closing = match *characters.get(quote + 1)? {
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '(' => ')',
+        other => other,
+    };
+    let text = characters.get(quote + 2..)?;
+    let length = text.windows(2).position(|pair| pair == [closing, '\''])?;
+    Some((text.get(..length)?.iter().collect(), quote + length + 4))
 }
 
 /// The text of the quote that opens at `start`, and the index after its end.
@@ -809,6 +1031,18 @@ fn check_tokens(tokens: &[Token], language: Language) -> Result<()> {
             starters(language).join(", ")
         );
     }
+    // `EXPLAIN PLAN INTO t FOR ...` would write into any table.
+    if first == "EXPLAIN"
+        && matches!(language, Language::Oracle | Language::SapHana)
+        && !(start.next().is_some_and(|token| token.is_word("PLAN"))
+            && start.next().is_some_and(|token| token.is_word("FOR")))
+    {
+        refuse!("only `EXPLAIN PLAN FOR` can be run here, without a table to write into");
+    }
+    // `EXPLAIN ANALYZE` runs what it explains, `SET` and `PRAGMA` included.
+    if first == "EXPLAIN" && language == Language::DuckDb && !explains_a_read(tokens) {
+        refuse!("only a query can be explained in a read-only query");
+    }
     // A read-only transaction does not keep the server from writing a file.
     if language == Language::MySql
         && let Some(target) = ["OUTFILE", "DUMPFILE"]
@@ -818,6 +1052,34 @@ fn check_tokens(tokens: &[Token], language: Language) -> Result<()> {
         refuse!("`{target}` writes a file on the server, so it is refused in a read-only query");
     }
     check_calls(tokens, language)
+}
+
+/// Whether what follows `EXPLAIN` of DuckDB and its options starts as a read.
+fn explains_a_read(tokens: &[Token]) -> bool {
+    let mut rest = tokens
+        .iter()
+        .skip_while(|token| !token.is_word("EXPLAIN"))
+        .skip(1)
+        .skip_while(|token| token.is_word("ANALYZE") || token.is_word("ANALYSE"))
+        .peekable();
+    if rest.peek() == Some(&&Token::Symbol('(')) {
+        let mut depth = 0usize;
+        for token in rest.by_ref() {
+            match token {
+                Token::Symbol('(') => depth += 1,
+                Token::Symbol(')') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    matches!(
+        rest.find(|token| **token != Token::Symbol('(')),
+        Some(Token::Word(word))
+            if word != "EXPLAIN" && starters(Language::DuckDb).contains(&word.as_str())
+    )
 }
 
 /// Refuses a call that does more than read, whether or not the function's name
@@ -834,11 +1096,32 @@ fn check_calls(tokens: &[Token], language: Language) -> Result<()> {
             continue;
         };
         let belongs_to_something = before(1) == Some(&Token::Symbol('.'));
-        if language == Language::Snowflake && name == "NEXTVAL" && belongs_to_something {
+        let has_sequences_with_a_column = matches!(
+            language,
+            Language::Snowflake | Language::Oracle | Language::SapHana
+        );
+        if has_sequences_with_a_column && name == "NEXTVAL" && belongs_to_something {
             refuse!("`{name}` moves a sequence, so it is refused in a read-only query");
+        }
+        if language == Language::SqlPlusPlus
+            && name == "NEXTVAL"
+            && tokens
+                .get(index + 1)
+                .is_some_and(|token| token.is_word("FOR"))
+        {
+            refuse!("`NEXTVAL FOR` moves a sequence, so it is refused in a read-only query");
         }
         if moves_a_sequence(tokens.get(index..).unwrap_or_default()) {
             refuse!("`NEXT VALUE FOR` moves a sequence, so it is refused in a read-only query");
+        }
+        if language == Language::Oracle
+            && ["DBMS_", "UTL_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            && tokens.get(index + 1) == Some(&Token::Symbol('.'))
+            && !HARMLESS_ORACLE_PACKAGES.contains(&name)
+        {
+            refuse!("`{name}` may do more than read, so it is refused in a read-only query");
         }
         if tokens.get(index + 1) != Some(&Token::Symbol('(')) {
             continue;
@@ -913,6 +1196,20 @@ const REDIS_READS: &[&str] = &[
     "HSTRLEN",
     "HRANDFIELD",
     "HSCAN",
+    "HTTL",
+    "HPTTL",
+    "HEXPIRETIME",
+    "HPEXPIRETIME",
+    // Valkey's, from version 9 on.
+    "CLUSTERSCAN",
+    "PHGET",
+    "PHGETALL",
+    "PHMGET",
+    "PHPATHCOUNT",
+    "PHPATHEXISTS",
+    "PHPATHSCAN",
+    "PHPREFIXES",
+    "PHSCAN",
     "LRANGE",
     "LLEN",
     "LINDEX",
@@ -981,6 +1278,9 @@ const REDIS_READS: &[&str] = &[
 
 /// Commands that read only for some subcommands, and the subcommands that do.
 const REDIS_READ_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    // The last two are Valkey's.
+    ("COMMANDLOG", &["GET", "LEN", "HELP"]),
+    ("HOTKEYS", &["GET", "HELP"]),
     (
         "OBJECT",
         &["ENCODING", "FREQ", "IDLETIME", "REFCOUNT", "HELP"],
@@ -1037,6 +1337,19 @@ pub fn check_mongo_pipeline(pipeline: &[mongodb::bson::Document]) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comment_with_no_space_after_its_dashes_hides_nothing_in_a_warehouse() {
+        let text = "SELECT 1 --'\n; DROP TABLE t; --'";
+        assert!(does_more_than_it_says(DatabaseDriver::StarRocks, text));
+        assert!(does_more_than_it_says(DatabaseDriver::Doris, text));
+        // To MySQL it is one statement: a string subtracted twice.
+        assert!(!does_more_than_it_says(DatabaseDriver::MySQL, text));
+        assert!(!does_more_than_it_says(
+            DatabaseDriver::Doris,
+            "SELECT 1 --it is one"
+        ));
+    }
 
     fn reads(text: &str, language: Language) -> bool {
         check_sql(text, language).is_ok()
@@ -1224,6 +1537,27 @@ mod tests {
             "SELECT crdb_internal.force_panic('x')",
             Language::Postgres
         ));
+    }
+
+    #[test]
+    fn functions_of_the_databases_like_postgres_that_do_more_than_read_are_refused() {
+        for sql in [
+            "SELECT cancel_query(29)",
+            "SELECT reload_config()",
+            "SELECT gp_terminate_mpp_backends()",
+            "SELECT yb_cancel_transaction('a')",
+        ] {
+            assert!(!reads(sql, Language::Postgres), "{sql}");
+            assert!(!console_reads(sql, Language::Postgres), "{sql}");
+        }
+        for sql in [
+            "SELECT query_id FROM query_activity()",
+            "SELECT yb_hash_code(1)",
+            "SELECT gp_segment_id FROM t",
+        ] {
+            assert!(reads(sql, Language::Postgres), "{sql}");
+            assert!(console_reads(sql, Language::Postgres), "{sql}");
+        }
     }
 
     #[test]
@@ -1478,5 +1812,105 @@ mod tests {
             .is_err(),
             "nested stages are looked into as well"
         );
+    }
+
+    #[test]
+    fn the_console_of_each_new_language_reads_and_does_not_write() {
+        for (language, text) in [
+            (
+                Language::Databricks,
+                "-- the orders\nSELECT `update`, 'it\\'s' FROM main.shop.orders",
+            ),
+            (Language::Databricks, "SHOW TABLES IN main.shop"),
+            (Language::Oracle, "SELECT t.\"DROP\", v$x FROM t /* all */;"),
+            (Language::Oracle, "EXPLAIN PLAN FOR SELECT 1 FROM dual"),
+            (
+                Language::Oracle,
+                "SELECT q'[it's; DROP]', nq'!a!' FROM dual",
+            ),
+            (
+                Language::Oracle,
+                "SELECT dbms_lob.substr(a, 10), REPLACE(b, 'a') FROM t",
+            ),
+            (Language::SapHana, "SELECT TOP 5 * FROM \"SHOP\".\"ORDERS\""),
+            (Language::DuckDb, "FROM orders SELECT $$it's DROP$$"),
+            (Language::DuckDb, "SUMMARIZE orders"),
+            (Language::DuckDb, "PIVOT orders ON city USING sum(total)"),
+            (Language::DuckDb, "EXPLAIN ANALYZE FROM orders"),
+            (
+                Language::DuckDb,
+                "EXPLAIN (ANALYZE, FORMAT JSON) (SELECT 1 /* one */)",
+            ),
+            (
+                Language::SqlPlusPlus,
+                "SELECT META(o).id, \"DROP\" FROM `shop`.live.orders AS o",
+            ),
+            (
+                Language::SqlPlusPlus,
+                "PROFILE SELECT REPLACE(a, 'b', 'c') FROM orders USE KEYS \"k\"",
+            ),
+            (
+                Language::SqlPlusPlus,
+                "INFER orders WITH {\"sample_size\": 10}",
+            ),
+        ] {
+            if let Err(error) = check_console_statement(text, language) {
+                panic!("{language:?}: {text}: {error}");
+            }
+        }
+        for (language, text) in [
+            (Language::Databricks, "SELECT '\\'; DROP TABLE t -- '"),
+            (
+                Language::Databricks,
+                "SELECT remote_query('a', query => 'b')",
+            ),
+            (Language::Oracle, "SELECT orders_seq.NEXTVAL FROM dual"),
+            (
+                Language::Oracle,
+                "SELECT utl_http.request('http://a') FROM dual",
+            ),
+            (Language::Oracle, "SELECT q'[it's' FROM dual"),
+            (Language::Oracle, "SELECT q'[a]' FROM dual; DROP TABLE t"),
+            (
+                Language::Oracle,
+                "EXPLAIN PLAN INTO orders FOR SELECT 1 FROM dual",
+            ),
+            (Language::SapHana, "SELECT s.NEXTVAL FROM DUMMY"),
+            (Language::SapHana, "SELECT * FROM t FOR UPDATE"),
+            (Language::DuckDb, "SELECT $$'$$; DROP TABLE t; SELECT $$'$$"),
+            (Language::DuckDb, "EXPLAIN ANALYZE DELETE FROM t"),
+            (Language::DuckDb, "EXPLAIN ANALYZE PRAGMA database_list"),
+            (Language::DuckDb, "EXPLAIN (ANALYZE) SET threads = 1"),
+            (Language::DuckDb, "EXPLAIN ANALYZE COPY t TO 'a.csv'"),
+            (
+                Language::DuckDb,
+                "SELECT * FROM query('SELECT nextval(''s'')')",
+            ),
+            (
+                Language::DuckDb,
+                "CALL enable_logging(storage = 'file', storage_path = 'a')",
+            ),
+            (
+                Language::DuckDb,
+                "FROM enable_logging(storage = 'file', storage_path = 'a')",
+            ),
+            (
+                Language::DuckDb,
+                "WITH x AS (SELECT $$'$$) DELETE FROM t WHERE a = $$'$$",
+            ),
+            (Language::SqlPlusPlus, "SELECT CURL('http://a')"),
+            (Language::SqlPlusPlus, "SELECT NEXTVAL FOR ids"),
+            (Language::SqlPlusPlus, "PROFILE DELETE FROM orders"),
+            (
+                Language::SqlPlusPlus,
+                "SELECT 1 AS `a\\``; DROP COLLECTION t; -- `",
+            ),
+            (Language::SqlPlusPlus, "UPSERT INTO t VALUES ('a', {})"),
+        ] {
+            assert!(
+                check_console_statement(text, language).is_err(),
+                "{language:?}: {text}"
+            );
+        }
     }
 }

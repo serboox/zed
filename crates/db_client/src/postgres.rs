@@ -5,6 +5,7 @@ use smol::lock::Mutex as AsyncMutex;
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::{Column as _, Connection as _, Row as _, ValueRef as _};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,9 @@ use crate::MAX_RESULT_ROWS;
 use crate::connection::{ConnectionConfig, DatabaseDriver, SslMode};
 use crate::interrupt::{
     BETWEEN_LOOKS, CONTROL_TIMEOUT, HOW_LONG_TO_LOOK_FOR_THE_STATEMENT, Interrupt, Interrupted,
-    StatementTracker, tag_comment,
+    RunningGuard, StatementCancelled, StatementTracker, tag_comment,
 };
+use crate::postgres_family::{self as family, Hypertable, Server, TextRow, quoted, quoted_literal};
 use crate::provider::DbProvider;
 use crate::schema::{
     CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, IndexInfo, ProcedureInfo, ProcedureKind,
@@ -21,9 +23,10 @@ use crate::schema::{
 };
 
 pub struct PostgresProvider {
-    /// PostgreSQL itself, or CockroachDB, which speaks its protocol and has
-    /// most of its catalogue but not its process list or its DDL functions.
-    driver: DatabaseDriver,
+    /// PostgreSQL itself or one of those that speak its protocol, as the server
+    /// says of itself: each lacks something of the catalogue, of the process list
+    /// or of the functions that print DDL.
+    server: Server,
     pool: PgPool,
     /// Kept so a held transaction can open a physical connection of its own
     /// rather than borrow the pool's -- see [`HeldTransaction`].
@@ -168,7 +171,7 @@ fn idle_in_transaction_timeout_statement(abandoned_after: Duration) -> String {
 /// Whether a statement returns rows, and so has to be read as a stream rather
 /// than executed for a row count.
 fn is_read_query(sql: &str) -> bool {
-    let trimmed_upper = sql.trim().to_uppercase();
+    let trimmed_upper = family::after_comments(sql).to_uppercase();
     trimmed_upper.starts_with("SELECT")
         || trimmed_upper.starts_with("SHOW")
         || trimmed_upper.starts_with("EXPLAIN")
@@ -180,6 +183,17 @@ fn is_read_query(sql: &str) -> bool {
 
 fn search_path_statement(schema: &str) -> String {
     format!("SET search_path = \"{}\"", schema.replace('"', "\"\""))
+}
+
+/// [`search_path_statement`] for this server. The functions of TimescaleDB are in
+/// `public` by default, and a query of another schema has to find them as well.
+fn search_path_on(server: Server, schema: &str) -> String {
+    let statement = search_path_statement(schema);
+    if server.is(DatabaseDriver::TimescaleDb) && schema != "public" {
+        format!("{statement}, public")
+    } else {
+        statement
+    }
 }
 
 /// Asks the server to stop the statement that carries `tag`, over a connection
@@ -200,11 +214,28 @@ async fn stop_the_statement(
         .await
         .context("Timed out opening a connection to stop the statement")?
         .context("Failed to open a connection to stop the statement")?;
-    let answer = if driver == DatabaseDriver::CockroachDb {
-        find_and_stop_in_cockroach(&mut control, statements, tag, how).await
-    } else {
-        find_and_stop(&mut control, statements, tag, how).await
+    let answer = match driver {
+        DatabaseDriver::CockroachDb => {
+            find_and_stop_in_cockroach(&mut control, statements, tag, how).await
+        }
+        DatabaseDriver::QuestDb | DatabaseDriver::Redshift => {
+            find_and_stop_by_its_text(driver, &mut control, statements, tag, how).await
+        }
+        DatabaseDriver::YugabyteDb => {
+            match find_and_stop(&mut control, statements, tag, how).await {
+                Ok(Interrupted::NothingRunning) => {
+                    stop_on_another_node(&mut control, options, statements, tag, how).await
+                }
+                answer => answer,
+            }
+        }
+        _ => find_and_stop(&mut control, statements, tag, how).await,
     };
+    hang_up(control).await;
+    answer
+}
+
+async fn hang_up(control: PgConnection) {
     match tokio::time::timeout(CONTROL_TIMEOUT, control.close()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -212,7 +243,56 @@ async fn stop_the_statement(
         }
         Err(_) => log::warn!("closing the connection that stopped a statement timed out"),
     }
-    answer
+}
+
+/// Every node of YugabyteDB lists only the statements sent to it, and behind a load
+/// balancer this connection may have reached another node than the statement's.
+async fn stop_on_another_node(
+    control: &mut PgConnection,
+    options: &PgConnectOptions,
+    statements: &StatementTracker,
+    tag: &str,
+    how: Interrupt,
+) -> Result<Interrupted> {
+    const TIME_TO_REACH_A_NODE: Duration = Duration::from_secs(3);
+    let nodes = tokio::time::timeout(
+        CONTROL_TIMEOUT,
+        text_rows_of(
+            control,
+            "SELECT host, port FROM yb_servers() WHERE host <> host(inet_server_addr())",
+        ),
+    )
+    .await
+    .context("Timed out listing the nodes of the cluster")?
+    .context("Failed to list the nodes of the cluster")?;
+    for node in &nodes {
+        let (Some(host), Some(port)) = (
+            family::cell(node, 0),
+            family::cell(node, 1).and_then(|port| port.parse::<u16>().ok()),
+        ) else {
+            continue;
+        };
+        let options = options.clone().host(host).port(port);
+        let connection =
+            tokio::time::timeout(TIME_TO_REACH_A_NODE, PgConnection::connect_with(&options)).await;
+        let mut control = match connection {
+            Ok(Ok(control)) => control,
+            Ok(Err(error)) => {
+                log::warn!("a node of the cluster cannot be reached to stop a statement: {error}");
+                continue;
+            }
+            Err(_) => {
+                log::warn!("a node of the cluster did not answer in time to stop a statement");
+                continue;
+            }
+        };
+        let answer = find_and_stop(&mut control, statements, tag, how).await;
+        hang_up(control).await;
+        if !matches!(answer, Ok(Interrupted::NothingRunning)) {
+            return answer;
+        }
+    }
+    Ok(Interrupted::NothingRunning)
 }
 
 async fn find_and_stop(
@@ -296,6 +376,116 @@ async fn find_and_stop_in_cockroach(
     }
 }
 
+/// Looks through the list of running statements here and not in the query, because
+/// QuestDB and Redshift list the search as well, with the tag in it.
+async fn find_and_stop_by_its_text(
+    driver: DatabaseDriver,
+    control: &mut PgConnection,
+    statements: &StatementTracker,
+    tag: &str,
+    how: Interrupt,
+) -> Result<Interrupted> {
+    let deadline = Instant::now() + HOW_LONG_TO_LOOK_FOR_THE_STATEMENT;
+    let mut queries = family::running_statements_queries(driver).iter();
+    let mut query = *queries.next().context("this server lists no statements")?;
+    loop {
+        let rows = tokio::time::timeout(CONTROL_TIMEOUT, text_rows_of(control, query))
+            .await
+            .context("Timed out listing the statements the server is running")?;
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) => {
+                let Some(next) = queries.next() else {
+                    return Err(error)
+                        .context("Failed to list the statements the server is running");
+                };
+                query = next;
+                continue;
+            }
+        };
+        let found = family::statements_with_tag(&rows, tag);
+        if !found.is_empty() {
+            let mut answer = Interrupted::NothingRunning;
+            for number in found {
+                if stop_by_number(driver, control, statements, tag, how, number).await? {
+                    answer = Interrupted::Requested;
+                }
+            }
+            return Ok(answer);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Interrupted::NothingRunning);
+        }
+        tokio::time::sleep(BETWEEN_LOOKS).await;
+    }
+}
+
+/// `false` where the statement ended by itself in between.
+async fn stop_by_number(
+    driver: DatabaseDriver,
+    control: &mut PgConnection,
+    statements: &StatementTracker,
+    tag: &str,
+    how: Interrupt,
+    number: i64,
+) -> Result<bool> {
+    // QuestDB has no way to end a session, so the second request is the first again.
+    let ends_the_session = driver == DatabaseDriver::Redshift && how == Interrupt::Session;
+    let stop = match driver {
+        DatabaseDriver::QuestDb => format!("CANCEL QUERY {number}"),
+        _ if ends_the_session => format!("SELECT pg_terminate_backend({number})"),
+        _ => format!("SELECT pg_cancel_backend({number})"),
+    };
+    if ends_the_session {
+        statements.session_is_being_ended(tag);
+    }
+    let answer = tokio::time::timeout(CONTROL_TIMEOUT, text_rows_of(control, &stop))
+        .await
+        .context("Timed out asking the server to stop the statement")?;
+    match answer {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            if ends_the_session {
+                statements.session_was_kept(tag);
+            }
+            if error.to_string().contains("not found in registry") {
+                return Ok(false);
+            }
+            Err(error).context("The server refused to stop the statement")
+        }
+    }
+}
+
+/// The rows of a statement as text, over the simple query protocol, which every
+/// server here has and which looks up no types.
+async fn text_rows_of(connection: &mut PgConnection, sql: &str) -> sqlx::Result<Vec<TextRow>> {
+    let rows = sqlx::raw_sql(AssertSqlSafe(sql))
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|index| PostgresProvider::extract_cell(row, index))
+                .collect()
+        })
+        .collect())
+}
+
+/// Runs a statement that returns no rows, the way the server takes it.
+async fn run_command(server: Server, connection: &mut PgConnection, sql: &str) -> sqlx::Result<()> {
+    if server.takes_plain_statements() {
+        sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&mut *connection)
+            .await?;
+    } else {
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Sends the request to stop the statement that carries `tag`. CockroachDB ends
 /// a session by closing its socket and saying nothing on it, so only the note
 /// left here tells that from a connection that died.
@@ -349,9 +539,11 @@ fn tagged_after_the_first_word(sql: &str, tag: &str) -> Option<String> {
             break;
         }
     }
-    let word = sql
-        .get(start..)?
-        .find(|character: char| !character.is_alphabetic())?;
+    // In QuestDB the name of a table is a statement too.
+    let statement = sql.get(start..)?;
+    let word = statement
+        .find(|character: char| !(character.is_alphanumeric() || "_$.".contains(character)))
+        .unwrap_or(statement.len());
     let (before, after) = sql.split_at_checked(start + word)?;
     (word > 0).then(|| format!("{before} {}{after}", tag_comment(Some(tag)).trim_end()))
 }
@@ -392,15 +584,37 @@ fn affected_result(rows_affected: u64, start: Instant) -> QueryResult {
     }
 }
 
-async fn execute_statement<'e, E>(executor: E, sql: &str) -> Result<u64>
+async fn execute_statement<'e, E>(server: Server, executor: E, sql: &str) -> Result<u64>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let result = sqlx::query(AssertSqlSafe(sql))
-        .execute(executor)
-        .await
-        .context("Query execution failed")?;
-    Ok(result.rows_affected())
+    let result = if server.takes_plain_statements() {
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(executor).await
+    } else {
+        sqlx::query(AssertSqlSafe(sql)).execute(executor).await
+    };
+    Ok(result.context("Query execution failed")?.rows_affected())
+}
+
+/// How to learn the names of the columns of a result that has no rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhenEmpty {
+    Prepare,
+    /// Not in a transaction, which a statement that the server refuses would end.
+    JoinToNothing,
+    LeaveUnnamed,
+}
+
+impl WhenEmpty {
+    fn of(server: Server, is_in_a_transaction: bool) -> Self {
+        if !server.is(DatabaseDriver::Redshift) {
+            WhenEmpty::Prepare
+        } else if is_in_a_transaction {
+            WhenEmpty::LeaveUnnamed
+        } else {
+            WhenEmpty::JoinToNothing
+        }
+    }
 }
 
 /// Takes the connection itself rather than something to run on, because this
@@ -411,6 +625,7 @@ where
 async fn collect_rows(
     connection: &mut sqlx::PgConnection,
     sql: &str,
+    when_empty: WhenEmpty,
 ) -> Result<(Vec<String>, Vec<Vec<Option<String>>>)> {
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch(&mut *connection);
     let mut columns: Vec<String> = Vec::new();
@@ -435,7 +650,7 @@ async fn collect_rows(
     }
     drop(stream);
     if columns.is_empty() {
-        columns = the_columns_the_statement_returns(connection, sql).await;
+        columns = the_columns_the_statement_returns(connection, sql, when_empty).await;
     }
     Ok((columns, result_rows))
 }
@@ -454,8 +669,34 @@ async fn collect_rows(
 async fn the_columns_the_statement_returns(
     connection: &mut sqlx::PgConnection,
     sql: &str,
+    when_empty: WhenEmpty,
 ) -> Vec<String> {
     use sqlx::{Executor as _, SqlSafeStr as _, Statement as _};
+
+    match when_empty {
+        WhenEmpty::Prepare => {}
+        WhenEmpty::LeaveUnnamed => return Vec::new(),
+        WhenEmpty::JoinToNothing => {
+            let Some(query) = family::names_without_rows_query(sql) else {
+                return Vec::new();
+            };
+            let row = sqlx::raw_sql(AssertSqlSafe(query.as_str()))
+                .fetch_optional(&mut *connection)
+                .await;
+            return match row {
+                Ok(Some(row)) => row
+                    .columns()
+                    .iter()
+                    .map(|column| column.name().to_string())
+                    .collect(),
+                Ok(None) => Vec::new(),
+                Err(error) => {
+                    log::debug!("the columns of an empty result stay unnamed: {error}");
+                    Vec::new()
+                }
+            };
+        }
+    }
 
     // Prepared rather than described: `describe` is hidden behind a feature
     // meant for the query macros, while preparing a statement is a public way
@@ -478,6 +719,7 @@ async fn the_columns_the_statement_returns(
 async fn stream_rows(
     connection: &mut sqlx::PgConnection,
     sql: &str,
+    when_empty: WhenEmpty,
     sink: &mut dyn crate::provider::RowSink,
 ) -> Result<u64> {
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch(&mut *connection);
@@ -505,7 +747,7 @@ async fn stream_rows(
         // header row is missing does not say the result was empty, it says
         // nothing at all about what was exported.
         drop(stream);
-        let asked = the_columns_the_statement_returns(connection, sql).await;
+        let asked = the_columns_the_statement_returns(connection, sql, when_empty).await;
         sink.write_columns(&asked)?;
     }
     Ok(row_count)
@@ -517,6 +759,7 @@ async fn stream_rows(
 /// Dropped rather than ended by whoever asked for it: sqlx then rolls it back
 /// before the connection is used again, which costs the reader no round trip.
 async fn begin_read_only<'connection>(
+    server: Server,
     connection: &'connection mut PgConnection,
     schema: &str,
 ) -> Result<sqlx::Transaction<'connection, sqlx::Postgres>> {
@@ -525,7 +768,7 @@ async fn begin_read_only<'connection>(
         .await
         .context("Failed to open a read-only transaction")?;
     if !schema.is_empty() {
-        let set_path = search_path_statement(schema).replacen("SET ", "SET LOCAL ", 1);
+        let set_path = search_path_on(server, schema).replacen("SET ", "SET LOCAL ", 1);
         sqlx::raw_sql(AssertSqlSafe(set_path.as_str()))
             .execute(&mut *transaction)
             .await
@@ -534,30 +777,42 @@ async fn begin_read_only<'connection>(
     Ok(transaction)
 }
 
+/// Whether a statement returns rows to this server's client.
+fn reads(server: Server, sql: &str) -> bool {
+    is_read_query(sql) || server.is(DatabaseDriver::QuestDb) && family::questdb_reads(sql)
+}
+
+async fn set_search_path(server: Server, pool: &PgPool, schema: &str) -> Result<()> {
+    // QuestDB takes the statement and does nothing: its tables are in no schema.
+    if schema.is_empty() || server.is(DatabaseDriver::QuestDb) {
+        return Ok(());
+    }
+    execute_statement(server, pool, &search_path_on(server, schema))
+        .await
+        .context("Failed to set search_path")?;
+    Ok(())
+}
+
 async fn run_on_pool(
+    server: Server,
     pool: &PgPool,
     schema: &str,
     sql: &str,
     prefixed: &str,
 ) -> Result<QueryResult> {
-    if !schema.is_empty() {
-        let set_path = search_path_statement(schema);
-        sqlx::query(AssertSqlSafe(set_path.as_str()))
-            .execute(pool)
-            .await
-            .context("Failed to set search_path")?;
-    }
+    set_search_path(server, pool, schema).await?;
 
     let start = Instant::now();
-    if is_read_query(sql) {
+    if reads(server, sql) {
         let mut connection = pool
             .acquire()
             .await
             .context("Failed to take a connection for the query")?;
-        let (columns, rows) = collect_rows(&mut connection, prefixed).await?;
+        let (columns, rows) =
+            collect_rows(&mut connection, prefixed, WhenEmpty::of(server, false)).await?;
         Ok(rows_result(columns, rows, start))
     } else {
-        let rows_affected = execute_statement(pool, prefixed).await?;
+        let rows_affected = execute_statement(server, pool, prefixed).await?;
         Ok(affected_result(rows_affected, start))
     }
 }
@@ -577,8 +832,21 @@ pub(crate) fn postgres_connect_options(config: &ConnectionConfig) -> PgConnectOp
         .port(config.port)
         .username(&config.username)
         .password(&config.password)
-        .database(config.database.as_deref().unwrap_or("postgres"))
+        .database(
+            config
+                .database
+                .as_deref()
+                .unwrap_or(family::default_database(config.driver)),
+        )
         .ssl_mode(postgres_ssl_mode(config.ssl_mode));
+    if matches!(
+        config.driver,
+        DatabaseDriver::Redshift | DatabaseDriver::QuestDb
+    ) {
+        // Neither is said to know it, and a server refuses a connection over a
+        // setting that it does not know.
+        opts = opts.extra_float_digits(None);
+    }
     if config.driver == DatabaseDriver::CockroachDb {
         // Said here because the comment that says it to PostgreSQL is dropped by
         // CockroachDB, like everything in front of a statement.
@@ -596,15 +864,23 @@ pub(crate) fn postgres_connect_options(config: &ConnectionConfig) -> PgConnectOp
     opts
 }
 
-/// Quotes an identifier the way the server would, doubling any quote inside it
-/// so that a name holding one cannot end the quoting early.
-fn quoted(identifier: &str) -> String {
-    format!("\"{}\"", identifier.replace('"', "\"\""))
-}
+/// Name, type, `NOT NULL`, default and comment of a column.
+type ColumnFacts = (String, String, bool, Option<String>, Option<String>);
 
-/// Quotes a string literal for `COMMENT ON`, doubling any apostrophe inside it.
-fn quoted_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+fn column_lines(columns: &[ColumnFacts]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|(name, kind, not_null, default, _comment)| {
+            let mut line = format!("  {} {}", quoted(name), kind);
+            if let Some(default) = default {
+                line.push_str(&format!(" DEFAULT {default}"));
+            }
+            if *not_null {
+                line.push_str(" NOT NULL");
+            }
+            line
+        })
+        .collect()
 }
 
 /// Puts the pieces the catalogue gave back together into one statement, then the
@@ -613,29 +889,24 @@ fn quoted_literal(text: &str) -> String {
 fn render_table_ddl(
     schema: &str,
     table: &str,
-    columns: &[(String, String, bool, Option<String>, Option<String>)],
+    columns: &[ColumnFacts],
     constraints: &[(String, String)],
     indexes: &[(String,)],
     table_comment: Option<&str>,
+    clauses: &[String],
 ) -> String {
     let qualified = format!("{}.{}", quoted(schema), quoted(table));
-    let mut lines: Vec<String> = Vec::with_capacity(columns.len() + constraints.len());
-
-    for (name, kind, not_null, default, _comment) in columns {
-        let mut line = format!("  {} {}", quoted(name), kind);
-        if let Some(default) = default {
-            line.push_str(&format!(" DEFAULT {default}"));
-        }
-        if *not_null {
-            line.push_str(" NOT NULL");
-        }
-        lines.push(line);
-    }
+    let mut lines = column_lines(columns);
     for (name, definition) in constraints {
         lines.push(format!("  CONSTRAINT {} {}", quoted(name), definition));
     }
 
-    let mut ddl = format!("CREATE TABLE {qualified} (\n{}\n);\n", lines.join(",\n"));
+    let mut ddl = format!("CREATE TABLE {qualified} (\n{}\n)", lines.join(",\n"));
+    for clause in clauses {
+        ddl.push('\n');
+        ddl.push_str(clause);
+    }
+    ddl.push_str(";\n");
 
     if !indexes.is_empty() {
         ddl.push('\n');
@@ -717,6 +988,87 @@ fn trigger_timing_and_event(definition: &str) -> (String, String) {
     (timing.to_string(), event)
 }
 
+async fn open_pool(options: &PgConnectOptions) -> sqlx::Result<PgPool> {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+}
+
+fn connection_failure(driver: DatabaseDriver, error: sqlx::Error) -> anyhow::Error {
+    let advice = family::connection_advice(driver, &error.to_string());
+    let error = anyhow::Error::new(error).context(format!("Failed to connect to {driver}"));
+    match advice {
+        Some(advice) => error.context(advice),
+        None => error,
+    }
+}
+
+async fn first_cell(pool: &PgPool, sql: &'static str) -> sqlx::Result<Option<String>> {
+    let row = sqlx::raw_sql(sql).fetch_optional(pool).await?;
+    Ok(row.and_then(|row| PostgresProvider::extract_cell(&row, 0)))
+}
+
+/// Asks the server what it is. Where it does not say, the connection is what the
+/// reader has chosen.
+async fn server_behind(pool: &PgPool, chosen: DatabaseDriver) -> Server {
+    let server = match first_cell(pool, "SELECT version()").await {
+        Ok(Some(version)) => Server::from_version(&version),
+        Ok(None) => return Server::assumed(chosen),
+        Err(error) => {
+            log::warn!("the server does not say its version: {error}");
+            return Server::assumed(chosen);
+        }
+    };
+    if !server.is(DatabaseDriver::PostgreSQL) {
+        return server;
+    }
+    let extension = "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'";
+    match first_cell(pool, extension).await {
+        Ok(Some(_)) => Server {
+            driver: DatabaseDriver::TimescaleDb,
+            ..server
+        },
+        Ok(None) => server,
+        Err(error) => {
+            log::warn!("the server does not list its extensions: {error}");
+            server
+        }
+    }
+}
+
+fn explained_by(server: Server, error: anyhow::Error) -> anyhow::Error {
+    const SERIALIZATION_FAILURE: &str = "40001";
+    let from_server = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<sqlx::Error>()?.as_database_error())
+        .map(|error| {
+            let is_a_conflict = error
+                .code()
+                .is_some_and(|code| code == SERIALIZATION_FAILURE);
+            (error.message().to_string(), is_a_conflict)
+        });
+    match from_server {
+        // QuestDB gives every error of a statement the same code.
+        Some((message, _))
+            if server.is(DatabaseDriver::QuestDb) && message.contains("cancelled by user") =>
+        {
+            StatementCancelled.into()
+        }
+        Some((message, true)) => error.context(format!("{message}. {}", family::RETRY_ADVICE)),
+        _ => error,
+    }
+}
+
+/// What a relation is and how the catalogue spells it.
+struct Relation {
+    number: i64,
+    schema: String,
+    name: String,
+    /// `pg_class.relkind`.
+    kind: String,
+}
+
 impl PostgresProvider {
     /// The schema and table as the catalogue actually spells them, or nothing if
     /// it holds no such table.
@@ -759,13 +1111,37 @@ impl PostgresProvider {
         // when both run on the same physical connection. The metadata
         // queries are fully qualified, so serializing them through one
         // connection is acceptable for a single-user GUI client.
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts.clone())
-            .await
-            .context("Failed to connect to PostgreSQL")?;
+        let (pool, opts) = match open_pool(&opts).await {
+            Ok(pool) => (pool, opts),
+            // What is taken for PostgreSQL may be a pooler or a Redshift.
+            Err(error) if error.to_string().contains("extra_float_digits") => {
+                let opts = opts.extra_float_digits(None);
+                (
+                    open_pool(&opts)
+                        .await
+                        .map_err(|error| connection_failure(config.driver, error))?,
+                    opts,
+                )
+            }
+            Err(error) => return Err(connection_failure(config.driver, error)),
+        };
+        let server = server_behind(&pool, config.driver).await;
+        if server.driver != config.driver {
+            log::info!(
+                "the {} connection leads to {}",
+                config.driver,
+                server.driver
+            );
+        }
+        // CockroachDB drops the comment that says it to the others, and a statement
+        // is sent on connections that are opened later than this.
+        let opts = if server.is(DatabaseDriver::CockroachDb) {
+            opts.application_name(crate::DEFAULT_APPLICATION_NAME)
+        } else {
+            opts
+        };
         Ok(Self {
-            driver: config.driver,
+            server,
             pool,
             connect_options: opts,
             transaction_idle_limit: config.transaction_idle_limit(),
@@ -799,26 +1175,29 @@ impl PostgresProvider {
         // Nothing is set where no limit was asked for: the reader stepping
         // through a migration by hand has said they want none, and a value
         // invented here would terminate their session under them.
-        if let Some(abandoned_after) = abandoned_after {
+        // Nor where the server has no such guard; the editor's own timer still runs.
+        if let Some(abandoned_after) = abandoned_after
+            && self.server.has_idle_transaction_guard()
+        {
             let guard = idle_in_transaction_timeout_statement(abandoned_after);
-            sqlx::query(AssertSqlSafe(guard.as_str()))
-                .execute(&mut connection)
+            run_command(self.server, &mut connection, &guard)
                 .await
                 .context("Failed to set the transaction's idle timeout")?;
         }
 
         let mut search_path = String::new();
         if !schema.is_empty() {
-            let set_path = search_path_statement(schema);
-            sqlx::query(AssertSqlSafe(set_path.as_str()))
-                .execute(&mut connection)
-                .await
-                .context("Failed to set search_path")?;
+            run_command(
+                self.server,
+                &mut connection,
+                &search_path_on(self.server, schema),
+            )
+            .await
+            .context("Failed to set search_path")?;
             search_path = schema.to_string();
         }
 
-        sqlx::query(AssertSqlSafe(opening_statement))
-            .execute(&mut connection)
+        run_command(self.server, &mut connection, opening_statement)
             .await
             .context("Failed to begin the transaction")?;
 
@@ -856,32 +1235,45 @@ impl PostgresProvider {
 
     /// Points `search_path` at `schema` on the held connection, unless it is
     /// already there.
-    async fn point_at_schema(transaction: &mut HeldTransaction, schema: &str) -> Result<()> {
+    async fn point_at_schema(
+        server: Server,
+        transaction: &mut HeldTransaction,
+        schema: &str,
+    ) -> Result<()> {
         if schema.is_empty() || transaction.search_path == schema {
             return Ok(());
         }
-        let set_path = search_path_statement(schema);
-        sqlx::query(AssertSqlSafe(set_path.as_str()))
-            .execute(&mut transaction.connection)
-            .await
-            .context("Failed to set search_path")?;
+        run_command(
+            server,
+            &mut transaction.connection,
+            &search_path_on(server, schema),
+        )
+        .await
+        .context("Failed to set search_path")?;
         transaction.search_path = schema.to_string();
         Ok(())
     }
 
     async fn run_held(
+        server: Server,
         transaction: &mut HeldTransaction,
         schema: &str,
         sql: &str,
         prefixed: &str,
     ) -> Result<QueryResult> {
-        Self::point_at_schema(transaction, schema).await?;
+        Self::point_at_schema(server, transaction, schema).await?;
         let start = Instant::now();
-        if is_read_query(sql) {
-            let (columns, rows) = collect_rows(&mut transaction.connection, prefixed).await?;
+        if reads(server, sql) {
+            let (columns, rows) = collect_rows(
+                &mut transaction.connection,
+                prefixed,
+                WhenEmpty::of(server, true),
+            )
+            .await?;
             Ok(rows_result(columns, rows, start))
         } else {
-            let rows_affected = execute_statement(&mut transaction.connection, prefixed).await?;
+            let rows_affected =
+                execute_statement(server, &mut transaction.connection, prefixed).await?;
             Ok(affected_result(rows_affected, start))
         }
     }
@@ -898,12 +1290,45 @@ impl PostgresProvider {
     }
 
     fn is_cockroach(&self) -> bool {
-        self.driver == DatabaseDriver::CockroachDb
+        self.server.is(DatabaseDriver::CockroachDb)
     }
 
-    /// The statement as it is sent, with the tag where the server will show it.
+    /// What typing a statement does to the transaction that the console holds.
+    /// QuestDB takes `BEGIN` and `COMMIT` for the sake of its clients, and what it
+    /// does between them cannot be rolled back.
+    fn effect_of(&self, sql: &str) -> TransactionEffect {
+        if self.server.has_transactions() {
+            transaction_effect(sql)
+        } else {
+            TransactionEffect::Neither
+        }
+    }
+
+    /// The error of the statement behind `running`, said so that the reader and
+    /// whoever stopped the statement know what to make of it.
+    fn explained(&self, running: &RunningGuard<'_>, error: anyhow::Error) -> anyhow::Error {
+        explained_by(self.server, running.explained(error))
+    }
+
+    /// The rows of a query of the catalogue, all of them, as text.
+    async fn text_rows(&self, sql: &str) -> sqlx::Result<Vec<TextRow>> {
+        let mut connection = self.pool.acquire().await?;
+        text_rows_of(&mut connection, sql).await
+    }
+
+    /// [`Self::text_rows`] of something that an older version may not have and that
+    /// the rest can do without.
+    async fn optional_rows(&self, sql: &str) -> Vec<TextRow> {
+        self.text_rows(sql).await.unwrap_or_else(|error| {
+            log::debug!("{} does not answer `{sql}`: {error}", self.server.driver);
+            Vec::new()
+        })
+    }
+
+    /// The statement as it is sent, with the tag where the server will show it:
+    /// QuestDB leaves out what stands in front of a statement, like CockroachDB.
     fn tagged_statement(&self, sql: &str, tag: &str) -> String {
-        self.is_cockroach()
+        (self.is_cockroach() || self.server.is(DatabaseDriver::QuestDb))
             .then(|| tagged_after_the_first_word(sql, tag))
             .flatten()
             .unwrap_or_else(|| prefixed_statement(sql, Some(tag)))
@@ -923,6 +1348,305 @@ impl PostgresProvider {
         } else {
             format!("{ddl};\n")
         })
+    }
+
+    fn qualified(&self, schema: &str, table: &str) -> String {
+        if self.server.is(DatabaseDriver::QuestDb) {
+            quoted(table)
+        } else {
+            format!("{}.{}", quoted(schema), quoted(table))
+        }
+    }
+
+    /// Refuses what is no read. QuestDB has no read-only mode of a session, so there
+    /// this is all that stands between a read-only connection and a write, and it
+    /// looks at every word.
+    fn check_reads_only(&self, sql: &str) -> Result<()> {
+        let language = crate::read_only::Language::Postgres;
+        if self.server.has_transactions() {
+            crate::read_only::check_statement(sql, language)
+        } else {
+            crate::read_only::check_console_statement(sql, language)
+        }
+    }
+
+    /// The relations of a schema with their kinds, where they are not read from
+    /// `information_schema` the way PostgreSQL's are.
+    async fn relations_as_text(&self, schema: &str) -> Result<Option<Vec<(String, String)>>> {
+        let query = if self.server.is(DatabaseDriver::QuestDb) {
+            family::QUESTDB_TABLES.to_string()
+        } else if self.server.lists_relations() || self.server.is(DatabaseDriver::Redshift) {
+            family::relations_query(self.server, schema)
+        } else {
+            return Ok(None);
+        };
+        let rows = self
+            .text_rows(&query)
+            .await
+            .context("Failed to list tables")?;
+        let is_redshift = self.server.is(DatabaseDriver::Redshift);
+        let mut relations: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|row| {
+                let name = family::cell(row, 0)?;
+                let kind = family::trimmed(row, 1);
+                (!is_redshift || !family::is_a_redshift_store(name))
+                    .then(|| (name.to_string(), kind.to_string()))
+            })
+            .collect();
+        relations.sort();
+        Ok(Some(relations))
+    }
+
+    /// The columns of the relations of a schema by the names of the relations, or of
+    /// those that are called `table` in one spelling or another.
+    async fn columns_of_relations(
+        &self,
+        schema: &str,
+        table: Option<&str>,
+    ) -> Result<HashMap<String, Vec<ColumnInfo>>> {
+        let rows = self
+            .text_rows(&family::columns_query(self.server, schema, table))
+            .await
+            .context("Failed to describe table")?;
+        let mut relations: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
+        for row in &rows {
+            if let Some((relation, column)) = family::column_of(self.server, row) {
+                relations.entry(relation).or_default().push(column);
+            }
+        }
+        let mut notes = Vec::new();
+        if self.server.is(DatabaseDriver::TimescaleDb) {
+            let dimensions = self
+                .optional_rows(&family::dimensions_query(schema, None))
+                .await;
+            notes.extend(dimensions.iter().filter_map(family::dimension_note));
+        }
+        if self.server.is(DatabaseDriver::Redshift)
+            && let Some(table) = table
+        {
+            let query = family::redshift_constraints_query("PRIMARY", schema, table);
+            let key = self.optional_rows(&query).await;
+            notes.extend(key.iter().filter_map(family::redshift_key_note));
+        }
+        for (relation, column, note) in notes {
+            let column = relations
+                .get_mut(&relation)
+                .and_then(|columns| columns.iter_mut().find(|found| found.name == column));
+            if let Some(column) = column {
+                crate::schema::add_note(&mut column.extra, &note);
+            }
+        }
+        Ok(relations)
+    }
+
+    /// The columns of the primary key, or none where the server does not say: the
+    /// grid then refuses to edit instead of guessing what a row is known by.
+    async fn primary_key_columns(&self, schema: &str, table: &str) -> Vec<String> {
+        let key = sqlx::query_scalar::<_, String>(
+            "-- name: ListPrimaryKeyColumns :many
+             SELECT attribute.attname
+             FROM pg_constraint constraint_
+             JOIN pg_class relation ON relation.oid = constraint_.conrelid
+             JOIN pg_namespace space ON space.oid = relation.relnamespace
+             JOIN pg_attribute attribute
+               ON attribute.attrelid = constraint_.conrelid
+              AND attribute.attnum = ANY (constraint_.conkey)
+             WHERE constraint_.contype = 'p'
+               AND space.nspname = $1 AND relation.relname = $2",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await;
+        key.unwrap_or_else(|error| {
+            log::warn!("the primary key of {schema}.{table} is not known: {error}");
+            Vec::new()
+        })
+    }
+
+    /// The relation as the catalogue holds it, however its name is spelled, see
+    /// [`Self::stored_table_name`]. Materialized views are in no other list.
+    async fn relation(&self, schema: &str, table: &str) -> Result<Option<Relation>> {
+        let found = sqlx::query_as::<_, (i64, String, String, String)>(
+            "-- name: ResolveRelation :one
+             SELECT relation.oid::bigint, space.nspname, relation.relname, relation.relkind::text
+             FROM pg_class relation
+             JOIN pg_namespace space ON space.oid = relation.relnamespace
+             WHERE lower(space.nspname::text) = lower($1)
+               AND lower(relation.relname::text) = lower($2)
+               AND relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+             ORDER BY (space.nspname::text = $1 AND relation.relname::text = $2) DESC,
+                      space.nspname,
+                      relation.relname
+             LIMIT 1",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_optional(&self.pool)
+        .await
+        .context("Failed to look up the table")?;
+        Ok(found.map(|(number, schema, name, kind)| Relation {
+            number,
+            schema,
+            name,
+            kind,
+        }))
+    }
+
+    /// The definition as the server prints it by a statement of its own.
+    async fn shown_ddl(&self, schema: &str, table: &str) -> Result<String> {
+        let relations = self.relations_as_text(schema).await?.unwrap_or_default();
+        let found = relations
+            .iter()
+            .find(|(name, _)| name == table)
+            .or_else(|| {
+                relations
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(table))
+            });
+        let Some((name, kind)) = found else {
+            anyhow::bail!("there is no table \"{table}\" in \"{schema}\"");
+        };
+        let mut first_failure = None;
+        for statement in family::show_definition_statements(self.server, schema, name, kind) {
+            match self.text_rows(&statement).await {
+                Ok(rows) => {
+                    let lines: Vec<&str> = rows
+                        .iter()
+                        .filter_map(|row| family::cell(row, row.len().saturating_sub(1)))
+                        .collect();
+                    anyhow::ensure!(
+                        !lines.is_empty(),
+                        "the server answered nothing to `{statement}`"
+                    );
+                    return Ok(family::definition_statement(
+                        schema,
+                        name,
+                        &lines.join("\n"),
+                    ));
+                }
+                Err(error) => {
+                    first_failure.get_or_insert(error);
+                }
+            }
+        }
+        match first_failure {
+            Some(error) => Err(error).context("Failed to read the definition of the table"),
+            None => anyhow::bail!("this server prints no definitions"),
+        }
+    }
+
+    async fn view_ddl(&self, relation: &Relation) -> Result<String> {
+        let (schema, name) = (relation.schema.as_str(), relation.name.as_str());
+        if self.server.is(DatabaseDriver::TimescaleDb) {
+            let rows = self
+                .optional_rows(&family::continuous_aggregate_query(schema, name))
+                .await;
+            if let Some(row) = rows.first() {
+                let jobs = Hypertable {
+                    jobs: self.optional_rows(&family::jobs_query(schema, name)).await,
+                    ..Hypertable::default()
+                };
+                return Ok(format!(
+                    "{}\n{}",
+                    family::continuous_aggregate_ddl(schema, name, row),
+                    family::hypertable_statements(schema, name, &jobs)
+                ));
+            }
+        }
+        let definition = self
+            .text_rows(&format!("SELECT pg_get_viewdef({}, true)", relation.number))
+            .await
+            .context("Failed to read the definition of the view")?
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next().flatten())
+            .context("the server has no definition of this view")?;
+        let kind = if relation.kind == "m" {
+            "MATERIALIZED VIEW"
+        } else {
+            "VIEW"
+        };
+        Ok(format!(
+            "CREATE {kind} {}.{} AS\n{};\n",
+            quoted(schema),
+            quoted(name),
+            definition.trim_end().trim_end_matches(';')
+        ))
+    }
+
+    /// What follows the columns in the statement that creates the table.
+    async fn clauses_of(&self, relation: &Relation) -> Vec<String> {
+        match self.server.driver {
+            DatabaseDriver::YugabyteDb => {
+                let [properties, range_split] = family::yugabyte_clauses_queries(relation.number);
+                let properties = self.optional_rows(&properties).await;
+                let range_split = self.optional_rows(&range_split).await;
+                family::yugabyte_clauses(&properties, &range_split)
+            }
+            DatabaseDriver::Greenplum => {
+                let query = family::greenplum_clauses_query(self.server, relation.number);
+                self.optional_rows(&query)
+                    .await
+                    .first()
+                    .map(|row| family::greenplum_clauses(self.server, row))
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    async fn hypertable(&self, schema: &str, table: &str) -> Hypertable {
+        let facts = self
+            .optional_rows(&family::hypertable_query(schema, table))
+            .await;
+        if facts.is_empty() {
+            return Hypertable::default();
+        }
+        Hypertable {
+            facts,
+            dimensions: self
+                .optional_rows(&family::dimensions_query(schema, Some(table)))
+                .await,
+            compression: self
+                .optional_rows(&family::compression_settings_query(schema, table))
+                .await,
+            jobs: self.optional_rows(&family::jobs_query(schema, table)).await,
+        }
+    }
+
+    /// Before `pg_sequences` a sequence is a table of one row that says where it is.
+    async fn sequences_of_an_old_catalog(&self, schema: &str) -> Result<Vec<SequenceInfo>> {
+        let names = self
+            .text_rows(&family::old_sequences_query(schema))
+            .await
+            .context("Failed to list sequences")?;
+        let mut sequences = Vec::with_capacity(names.len());
+        for name in names
+            .into_iter()
+            .filter_map(|row| row.into_iter().next().flatten())
+        {
+            let state = self
+                .optional_rows(&format!(
+                    "SELECT last_value, increment_by FROM {}.{}",
+                    quoted(schema),
+                    quoted(&name)
+                ))
+                .await;
+            let number = |index: usize| {
+                state
+                    .first()
+                    .and_then(|row| family::cell(row, index))
+                    .and_then(|number| number.parse().ok())
+            };
+            sequences.push(SequenceInfo {
+                current_value: number(0),
+                increment: number(1),
+                name,
+            });
+        }
+        Ok(sequences)
     }
 
     async fn cockroach_indexes(&self, schema: &str, table: &str) -> Result<Vec<IndexInfo>> {
@@ -1027,6 +1751,10 @@ impl PostgresProvider {
 #[async_trait]
 impl DbProvider for PostgresProvider {
     async fn ping(&self) -> Result<()> {
+        if self.server.takes_plain_statements() {
+            self.text_rows("SELECT 1").await.context("Ping failed")?;
+            return Ok(());
+        }
         sqlx::query("SELECT 1")
             .execute(&self.pool)
             .await
@@ -1035,6 +1763,23 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn list_databases(&self) -> Result<Vec<DatabaseInfo>> {
+        if self.server.is(DatabaseDriver::QuestDb) {
+            return Ok(vec![DatabaseInfo {
+                name: "public".to_string(),
+            }]);
+        }
+        if self.server.lists_relations() || self.server.is(DatabaseDriver::Redshift) {
+            let rows = self
+                .text_rows(family::schemas_query(self.server))
+                .await
+                .context("Failed to list schemas")?;
+            return Ok(rows
+                .into_iter()
+                .filter_map(|row| row.into_iter().next().flatten())
+                .filter(|name| !family::is_system_schema(self.server, name))
+                .map(|name| DatabaseInfo { name })
+                .collect());
+        }
         let rows = sqlx::query_as::<_, (String,)>(
             "-- name: ListSchemas :many
              SELECT schema_name
@@ -1058,6 +1803,19 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn list_tables(&self, schema: &str) -> Result<Vec<TableInfo>> {
+        if let Some(relations) = self.relations_as_text(schema).await? {
+            return Ok(relations
+                .into_iter()
+                .map(|(name, kind)| TableInfo {
+                    name,
+                    kind: if kind.to_uppercase().contains("VIEW") {
+                        TableKind::View
+                    } else {
+                        TableKind::Table
+                    },
+                })
+                .collect());
+        }
         let rows = sqlx::query_as::<_, (String, String)>(
             "-- name: ListTables :many
              SELECT table_name, table_type
@@ -1082,7 +1840,53 @@ impl DbProvider for PostgresProvider {
             .collect())
     }
 
+    async fn list_views(&self, schema: &str) -> Result<Vec<String>> {
+        Ok(self
+            .list_tables(schema)
+            .await?
+            .into_iter()
+            .filter(|table| matches!(table.kind, TableKind::View))
+            .map(|table| table.name)
+            .collect())
+    }
+
+    async fn describe_database(
+        &self,
+        schema: &str,
+        tables: &[String],
+    ) -> Result<HashMap<String, Vec<ColumnInfo>>> {
+        if self.server.lists_relations() || self.server.is(DatabaseDriver::Redshift) {
+            let mut columns = self.columns_of_relations(schema, None).await?;
+            columns.retain(|table, _| tables.contains(table));
+            return Ok(columns);
+        }
+        let mut columns = HashMap::new();
+        for table in tables {
+            match self.describe_table(schema, table).await {
+                Ok(found) => {
+                    columns.insert(table.clone(), found);
+                }
+                Err(error) => log::warn!("cannot describe {schema}.{table}: {error:#}"),
+            }
+        }
+        Ok(columns)
+    }
+
     async fn describe_table(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        if self.server.is(DatabaseDriver::QuestDb) {
+            let rows = self
+                .text_rows(&family::questdb_columns_query(table))
+                .await
+                .context("Failed to describe table")?;
+            return Ok(rows.iter().filter_map(family::questdb_column).collect());
+        }
+        if self.server.lists_relations() || self.server.is(DatabaseDriver::Redshift) {
+            let mut found = self.columns_of_relations(schema, Some(table)).await?;
+            let exact = found.remove(table);
+            return Ok(exact
+                .or_else(|| found.into_values().next())
+                .unwrap_or_default());
+        }
         // Same reason as the DDL: the name arrives spelled however it was
         // written, and the catalogue holds one spelling.
         let (schema, table) = self
@@ -1101,14 +1905,15 @@ impl DbProvider for PostgresProvider {
         .fetch_all(&self.pool)
         .await
         .context("Failed to describe table")?;
+        let key = self.primary_key_columns(&schema, &table).await;
         Ok(rows
             .into_iter()
             .map(
                 |(name, data_type, nullable, default_value, _extra)| ColumnInfo {
+                    column_key: key.contains(&name).then(|| "PRI".to_string()),
                     name,
                     data_type,
                     is_nullable: nullable == "YES",
-                    column_key: None,
                     default_value,
                     extra: String::new(),
                 },
@@ -1126,14 +1931,24 @@ impl DbProvider for PostgresProvider {
     /// definition the way the server would, so nothing here is reassembled by
     /// hand and nothing is guessed.
     async fn get_table_ddl(&self, schema: &str, table: &str) -> Result<String> {
-        let Some((schema, table)) = self.stored_table_name(schema, table).await? else {
-            anyhow::bail!("there is no table \"{schema}\".\"{table}\" in this database");
-        };
+        if self.server.takes_plain_statements() {
+            return self.shown_ddl(schema, table).await;
+        }
         if self.is_cockroach() {
+            let Some((schema, table)) = self.stored_table_name(schema, table).await? else {
+                anyhow::bail!("there is no table \"{schema}\".\"{table}\" in this database");
+            };
             return self.cockroach_ddl(&schema, &table).await;
         }
+        let Some(relation) = self.relation(schema, table).await? else {
+            anyhow::bail!("there is no table \"{schema}\".\"{table}\" in this database");
+        };
+        if matches!(relation.kind.as_str(), "v" | "m") {
+            return self.view_ddl(&relation).await;
+        }
+        let (schema, table) = (relation.schema.as_str(), relation.name.as_str());
 
-        let columns = sqlx::query_as::<_, (String, String, bool, Option<String>, Option<String>)>(
+        let columns = sqlx::query_as::<_, ColumnFacts>(
             "-- name: GetTableColumnsForDDL :many
              SELECT attribute.attname,
                     format_type(attribute.atttypid, attribute.atttypmod),
@@ -1152,18 +1967,33 @@ impl DbProvider for PostgresProvider {
                AND NOT attribute.attisdropped
              ORDER BY attribute.attnum",
         )
-        .bind(&schema)
-        .bind(&table)
+        .bind(schema)
+        .bind(table)
         .fetch_all(&self.pool)
         .await
         .context("Failed to read the table's columns")?;
 
+        if self.server.is(DatabaseDriver::Greenplum)
+            && let [external] = self
+                .optional_rows(&family::external_table_query(relation.number))
+                .await
+                .as_slice()
+        {
+            return Ok(family::external_table_ddl(
+                &column_lines(&columns).join(",\n"),
+                &format!("{}.{}", quoted(schema), quoted(table)),
+                external,
+            ));
+        }
+
         // Printed by the server, so a check expression or a foreign key reads
         // exactly as it would in a dump. Primary key first, then unique, then
         // foreign keys, then checks -- the order a reader expects.
-        let constraints = sqlx::query_as::<_, (String, String)>(
+        let constraints = sqlx::query_as::<_, (String, String, Option<String>)>(
             "-- name: GetTableConstraintsForDDL :many
-             SELECT constraint_.conname, pg_get_constraintdef(constraint_.oid)
+             SELECT constraint_.conname, pg_get_constraintdef(constraint_.oid),
+                    CASE WHEN constraint_.contype IN ('p', 'u')
+                         THEN pg_get_indexdef(constraint_.conindid) END
              FROM pg_constraint constraint_
              JOIN pg_class relation ON relation.oid = constraint_.conrelid
              JOIN pg_namespace space ON space.oid = relation.relnamespace
@@ -1174,11 +2004,20 @@ impl DbProvider for PostgresProvider {
                       END,
                       constraint_.conname",
         )
-        .bind(&schema)
-        .bind(&table)
+        .bind(schema)
+        .bind(table)
         .fetch_all(&self.pool)
         .await
         .context("Failed to read the table's constraints")?;
+        let constraints: Vec<(String, String)> = constraints
+            .into_iter()
+            .map(|(name, definition, index)| {
+                let with_order = index
+                    .filter(|_| self.server.is(DatabaseDriver::YugabyteDb))
+                    .and_then(|index| family::yugabyte_key(&definition, &index));
+                (name, with_order.unwrap_or(definition))
+            })
+            .collect();
 
         // An index that exists only to enforce a constraint is left out: it is
         // already stated by the constraint above, and repeating it would read as
@@ -1198,8 +2037,8 @@ impl DbProvider for PostgresProvider {
                    )
              ORDER BY index_relation.relname",
         )
-        .bind(&schema)
-        .bind(&table)
+        .bind(schema)
+        .bind(table)
         .fetch_all(&self.pool)
         .await
         .context("Failed to read the table's indexes")?;
@@ -1211,26 +2050,36 @@ impl DbProvider for PostgresProvider {
              JOIN pg_namespace space ON space.oid = relation.relnamespace
              WHERE space.nspname = $1 AND relation.relname = $2",
         )
-        .bind(&schema)
-        .bind(&table)
+        .bind(schema)
+        .bind(table)
         .fetch_optional(&self.pool)
         .await
         .context("Failed to read the table's comment")?
         .and_then(|(comment,)| comment);
 
-        Ok(render_table_ddl(
-            &schema,
-            &table,
+        let mut ddl = render_table_ddl(
+            schema,
+            table,
             &columns,
             &constraints,
             &indexes,
             table_comment.as_deref(),
-        ))
+            &self.clauses_of(&relation).await,
+        );
+        if self.server.is(DatabaseDriver::TimescaleDb) {
+            let hypertable = self.hypertable(schema, table).await;
+            ddl.push_str(&family::hypertable_statements(schema, table, &hypertable));
+        }
+        Ok(ddl)
     }
 
     async fn get_database_ddl(&self, database: &str) -> Result<String> {
-        // CockroachDB's `schemata` has no `schema_owner`.
-        let query = if self.is_cockroach() {
+        if self.server.is(DatabaseDriver::QuestDb) {
+            anyhow::bail!("QuestDB has no schemas, so there is no statement that creates one");
+        }
+        // CockroachDB's `schemata` has no `schema_owner`, and that of the others has
+        // only the schemas of the connected user.
+        let query = if self.is_cockroach() || self.server.lists_relations() {
             "-- name: GetSchemaOwner :one
              SELECT owner.rolname
              FROM pg_catalog.pg_namespace space
@@ -1241,11 +2090,28 @@ impl DbProvider for PostgresProvider {
              SELECT schema_owner FROM information_schema.schemata
              WHERE schema_name = $1"
         };
-        let owner = sqlx::query_as::<_, (Option<String>,)>(query)
-            .bind(database)
-            .fetch_optional(&self.pool)
-            .await
-            .context("Failed to query schema metadata")?;
+        let owner = if self.server.is(DatabaseDriver::Redshift) {
+            let rows = self
+                .text_rows(&format!(
+                    "-- name: GetSchemaOwner :one
+             SELECT owner.usename
+             FROM pg_namespace space
+             JOIN pg_user owner ON owner.usesysid = space.nspowner
+             WHERE space.nspname = {}",
+                    quoted_literal(database)
+                ))
+                .await
+                .context("Failed to query schema metadata")?;
+            rows.into_iter()
+                .next()
+                .map(|row| (row.into_iter().next().flatten(),))
+        } else {
+            sqlx::query_as::<_, (Option<String>,)>(query)
+                .bind(database)
+                .fetch_optional(&self.pool)
+                .await
+                .context("Failed to query schema metadata")?
+        };
 
         let escaped = database.replace('"', "\"\"");
         match owner {
@@ -1267,7 +2133,7 @@ impl DbProvider for PostgresProvider {
             return Ok(Interrupted::NothingRunning);
         };
         stop_the_statement(
-            self.driver,
+            self.server.driver,
             &self.connect_options,
             &self.statements,
             &running.tag,
@@ -1277,7 +2143,7 @@ impl DbProvider for PostgresProvider {
     }
 
     fn holds_transactions(&self) -> bool {
-        true
+        self.server.has_transactions()
     }
 
     async fn begin_transaction(
@@ -1285,6 +2151,11 @@ impl DbProvider for PostgresProvider {
         schema: &str,
         abandoned_after: Option<Duration>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            self.server.has_transactions(),
+            "{} has no transactions: every statement takes effect at once",
+            self.server.driver
+        );
         let mut held = self.held_transaction.lock().await;
         anyhow::ensure!(
             held.is_none(),
@@ -1303,11 +2174,8 @@ impl DbProvider for PostgresProvider {
         let mut transaction = held
             .take()
             .context("no transaction is open on this connection")?;
-        match sqlx::query("COMMIT")
-            .execute(&mut transaction.connection)
-            .await
-        {
-            Ok(_) => {
+        match run_command(self.server, &mut transaction.connection, "COMMIT").await {
+            Ok(()) => {
                 self.record_transaction_opened_at(None);
                 Self::release(transaction).await
             }
@@ -1323,7 +2191,8 @@ impl DbProvider for PostgresProvider {
                     Some(transaction) => *held = Some(transaction),
                     None => self.record_transaction_opened_at(None),
                 }
-                Err(error).context("Failed to commit the transaction")
+                let error = anyhow::Error::new(error).context("Failed to commit the transaction");
+                Err(explained_by(self.server, error))
             }
         }
     }
@@ -1334,8 +2203,7 @@ impl DbProvider for PostgresProvider {
             return Ok(());
         };
         self.record_transaction_opened_at(None);
-        let hung_up = sqlx::query("ROLLBACK")
-            .execute(&mut transaction.connection)
+        let hung_up = run_command(self.server, &mut transaction.connection, "ROLLBACK")
             .await
             .is_err();
         // A failed `ROLLBACK` is not a failure to roll back. Hanging up makes
@@ -1363,7 +2231,7 @@ impl DbProvider for PostgresProvider {
         let arrival = self.statements.arrive();
         let mut held = self.held_transaction.lock().await;
         let running = self.statements.start(arrival)?;
-        let effect = transaction_effect(sql);
+        let effect = self.effect_of(sql);
         let prefixed = self.tagged_statement(sql, running.tag());
 
         let Some(mut transaction) = held.take() else {
@@ -1375,12 +2243,19 @@ impl DbProvider for PostgresProvider {
                 *held = Some(transaction);
                 return Ok(affected_result(0, Instant::now()));
             }
-            return run_on_pool(&self.pool, schema, sql, prefixed.as_str())
+            return run_on_pool(self.server, &self.pool, schema, sql, prefixed.as_str())
                 .await
-                .map_err(|error| running.explained(error));
+                .map_err(|error| self.explained(&running, error));
         };
 
-        let outcome = Self::run_held(&mut transaction, schema, sql, prefixed.as_str()).await;
+        let outcome = Self::run_held(
+            self.server,
+            &mut transaction,
+            schema,
+            sql,
+            prefixed.as_str(),
+        )
+        .await;
         match outcome {
             Ok(result) => {
                 if effect == TransactionEffect::Ends {
@@ -1396,7 +2271,7 @@ impl DbProvider for PostgresProvider {
                     Some(transaction) => *held = Some(transaction),
                     None => self.record_transaction_opened_at(None),
                 }
-                Err(running.explained(error))
+                Err(self.explained(&running, error))
             }
         }
     }
@@ -1407,13 +2282,18 @@ impl DbProvider for PostgresProvider {
         // open transaction or carry a `search_path` of theirs.
         let mut connection = sqlx::PgConnection::connect_with(&self.connect_options)
             .await
-            .context("Failed to open a read-only connection to PostgreSQL")?;
-        let mut statements = vec![
-            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY".to_string(),
-            "BEGIN READ ONLY".to_string(),
-        ];
-        if !schema.is_empty() {
-            statements.push(search_path_statement(schema).replacen("SET ", "SET LOCAL ", 1));
+            .context("Failed to open a read-only connection")?;
+        let has_transactions = self.server.has_transactions();
+        let mut statements = Vec::new();
+        // Redshift knows a read-only transaction and not a read-only session.
+        if has_transactions && !self.server.is(DatabaseDriver::Redshift) {
+            statements.push("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY".to_string());
+        }
+        if has_transactions {
+            statements.push("BEGIN READ ONLY".to_string());
+        }
+        if has_transactions && !schema.is_empty() {
+            statements.push(search_path_on(self.server, schema).replacen("SET ", "SET LOCAL ", 1));
         }
         for statement in &statements {
             sqlx::raw_sql(AssertSqlSafe(statement.as_str()))
@@ -1422,12 +2302,17 @@ impl DbProvider for PostgresProvider {
                 .with_context(|| format!("Failed to run `{statement}`"))?;
         }
         let start = Instant::now();
-        let answer = collect_rows(&mut connection, prefixed_statement(query, None).as_str())
-            .await
-            .map(|(columns, rows)| rows_result(columns, rows, start));
-        if let Err(error) = sqlx::raw_sql(AssertSqlSafe("ROLLBACK"))
-            .execute(&mut connection)
-            .await
+        let answer = collect_rows(
+            &mut connection,
+            prefixed_statement(query, None).as_str(),
+            WhenEmpty::of(self.server, has_transactions),
+        )
+        .await
+        .map(|(columns, rows)| rows_result(columns, rows, start));
+        if has_transactions
+            && let Err(error) = sqlx::raw_sql(AssertSqlSafe("ROLLBACK"))
+                .execute(&mut connection)
+                .await
         {
             log::warn!("rolling back a read-only query: {error:#}");
         }
@@ -1438,7 +2323,7 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn execute_guarded(&self, schema: &str, sql: &str) -> Result<QueryResult> {
-        crate::read_only::check_statement(sql, crate::read_only::Language::Postgres)?;
+        self.check_reads_only(sql)?;
         let arrival = self.statements.arrive();
         let _held = self.nothing_held().await?;
         let running = self.statements.start(arrival)?;
@@ -1449,13 +2334,22 @@ impl DbProvider for PostgresProvider {
                 .acquire()
                 .await
                 .context("Failed to take a connection for the query")?;
-            let mut transaction = begin_read_only(&mut connection, schema).await?;
             let start = Instant::now();
-            let (columns, rows) = collect_rows(&mut transaction, prefixed.as_str()).await?;
+            if !self.server.has_transactions() {
+                let when_empty = WhenEmpty::of(self.server, false);
+                let (columns, rows) =
+                    collect_rows(&mut connection, prefixed.as_str(), when_empty).await?;
+                return anyhow::Ok(rows_result(columns, rows, start));
+            }
+            let mut transaction = begin_read_only(self.server, &mut connection, schema).await?;
+            let start = Instant::now();
+            let when_empty = WhenEmpty::of(self.server, true);
+            let (columns, rows) =
+                collect_rows(&mut transaction, prefixed.as_str(), when_empty).await?;
             anyhow::Ok(rows_result(columns, rows, start))
         }
         .await;
-        answer.map_err(|error| running.explained(error))
+        answer.map_err(|error| self.explained(&running, error))
     }
 
     async fn execute_guarded_streaming(
@@ -1464,7 +2358,7 @@ impl DbProvider for PostgresProvider {
         sql: &str,
         sink: &mut dyn crate::provider::RowSink,
     ) -> Result<u64> {
-        crate::read_only::check_statement(sql, crate::read_only::Language::Postgres)?;
+        self.check_reads_only(sql)?;
         let arrival = self.statements.arrive();
         let _held = self.nothing_held().await?;
         let running = self.statements.start(arrival)?;
@@ -1475,11 +2369,16 @@ impl DbProvider for PostgresProvider {
                 .acquire()
                 .await
                 .context("Failed to take a connection for the export")?;
-            let mut transaction = begin_read_only(&mut connection, schema).await?;
-            stream_rows(&mut transaction, prefixed.as_str(), sink).await
+            if !self.server.has_transactions() {
+                let when_empty = WhenEmpty::of(self.server, false);
+                return stream_rows(&mut connection, prefixed.as_str(), when_empty, sink).await;
+            }
+            let mut transaction = begin_read_only(self.server, &mut connection, schema).await?;
+            let when_empty = WhenEmpty::of(self.server, true);
+            stream_rows(&mut transaction, prefixed.as_str(), when_empty, sink).await
         }
         .await;
-        answer.map_err(|error| running.explained(error))
+        answer.map_err(|error| self.explained(&running, error))
     }
 
     async fn execute_query_streaming(
@@ -1494,7 +2393,7 @@ impl DbProvider for PostgresProvider {
         let arrival = self.statements.arrive();
         let mut held = self.held_transaction.lock().await;
         let running = self.statements.start(arrival)?;
-        let effect = transaction_effect(sql);
+        let effect = self.effect_of(sql);
         let prefixed = self.tagged_statement(sql, running.tag());
 
         let Some(mut transaction) = held.take() else {
@@ -1507,15 +2406,11 @@ impl DbProvider for PostgresProvider {
                 sink.write_columns(&[])?;
                 return Ok(0);
             }
-            if !schema.is_empty() {
-                let set_path = search_path_statement(schema);
-                sqlx::query(AssertSqlSafe(set_path.as_str()))
-                    .execute(&self.pool)
+            set_search_path(self.server, &self.pool, schema).await?;
+            if !reads(self.server, sql) {
+                execute_statement(self.server, &self.pool, prefixed.as_str())
                     .await
-                    .context("Failed to set search_path")?;
-            }
-            if !is_read_query(sql) {
-                execute_statement(&self.pool, prefixed.as_str()).await?;
+                    .map_err(|error| self.explained(&running, error))?;
                 return Ok(0);
             }
             let mut connection = self
@@ -1523,18 +2418,27 @@ impl DbProvider for PostgresProvider {
                 .acquire()
                 .await
                 .context("Failed to take a connection for the export")?;
-            return stream_rows(&mut connection, prefixed.as_str(), sink)
+            let when_empty = WhenEmpty::of(self.server, false);
+            return stream_rows(&mut connection, prefixed.as_str(), when_empty, sink)
                 .await
-                .map_err(|error| running.explained(error));
+                .map_err(|error| self.explained(&running, error));
         };
 
         let outcome = async {
-            Self::point_at_schema(&mut transaction, schema).await?;
-            if !is_read_query(sql) {
-                execute_statement(&mut transaction.connection, prefixed.as_str()).await?;
+            Self::point_at_schema(self.server, &mut transaction, schema).await?;
+            if !reads(self.server, sql) {
+                let connection = &mut transaction.connection;
+                execute_statement(self.server, connection, prefixed.as_str()).await?;
                 return Ok(0);
             }
-            stream_rows(&mut transaction.connection, prefixed.as_str(), sink).await
+            let when_empty = WhenEmpty::of(self.server, true);
+            stream_rows(
+                &mut transaction.connection,
+                prefixed.as_str(),
+                when_empty,
+                sink,
+            )
+            .await
         }
         .await;
 
@@ -1553,7 +2457,7 @@ impl DbProvider for PostgresProvider {
                     Some(transaction) => *held = Some(transaction),
                     None => self.record_transaction_opened_at(None),
                 }
-                Err(running.explained(error))
+                Err(self.explained(&running, error))
             }
         }
     }
@@ -1561,6 +2465,24 @@ impl DbProvider for PostgresProvider {
     async fn list_indexes(&self, database: &str, table: &str) -> Result<Vec<IndexInfo>> {
         if self.is_cockroach() {
             return self.cockroach_indexes(database, table).await;
+        }
+        if self.server.is(DatabaseDriver::QuestDb) {
+            // An index there belongs to its column and has no name of its own.
+            let columns = self.describe_table(database, table).await?;
+            return Ok(columns
+                .into_iter()
+                .filter(|column| column.extra.contains("indexed"))
+                .map(|column| IndexInfo {
+                    name: column.name.clone(),
+                    columns: vec![column.name],
+                    unique: false,
+                    index_type: "symbol".to_string(),
+                })
+                .collect());
+        }
+        // It has none: `SHOW TABLE` says the sort key, which stands in for them.
+        if self.server.is(DatabaseDriver::Redshift) {
+            return Ok(Vec::new());
         }
         let rows = sqlx::query_as::<_, (String, String, bool, String)>(
             "-- name: ListIndexes :many
@@ -1594,6 +2516,20 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn list_foreign_keys(&self, database: &str, table: &str) -> Result<Vec<FkInfo>> {
+        if self.server.is(DatabaseDriver::QuestDb) {
+            return Ok(Vec::new());
+        }
+        if self.server.is(DatabaseDriver::Redshift) {
+            let query = family::redshift_constraints_query("FOREIGN", database, table);
+            let rows = self
+                .text_rows(&query)
+                .await
+                .context("Failed to list foreign keys")?;
+            return Ok(rows
+                .iter()
+                .filter_map(family::redshift_foreign_key)
+                .collect());
+        }
         let rows = sqlx::query_as::<_, (String, String, String, String)>(
             "-- name: ListForeignKeys :many
              SELECT tc.constraint_name, kcu.column_name, ccu.table_name, ccu.column_name
@@ -1630,6 +2566,10 @@ impl DbProvider for PostgresProvider {
         database: &str,
         table: &str,
     ) -> Result<Vec<CheckConstraintInfo>> {
+        // Neither has any.
+        if self.server.takes_plain_statements() {
+            return Ok(Vec::new());
+        }
         let rows = sqlx::query_as::<_, (String, String)>(
             "-- name: ListCheckConstraints :many
              SELECT tc.constraint_name, cc.check_clause
@@ -1654,6 +2594,16 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn list_procedures(&self, database: &str) -> Result<Vec<ProcedureInfo>> {
+        if self.server.is(DatabaseDriver::QuestDb) {
+            return Ok(Vec::new());
+        }
+        if let Some(query) = family::procedures_query(self.server, database) {
+            let rows = self
+                .text_rows(&query)
+                .await
+                .context("Failed to list procedures")?;
+            return Ok(rows.into_iter().filter_map(family::procedure).collect());
+        }
         let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
             "-- name: ListProcedures :many
              SELECT p.proname, p.prokind::text, pg_get_functiondef(p.oid)
@@ -1684,6 +2634,10 @@ impl DbProvider for PostgresProvider {
     async fn list_triggers(&self, database: &str, table: &str) -> Result<Vec<TriggerInfo>> {
         if self.is_cockroach() {
             return self.cockroach_triggers(database, table).await;
+        }
+        // Neither has any.
+        if self.server.takes_plain_statements() {
+            return Ok(Vec::new());
         }
         let rows = sqlx::query_as::<_, (String, String, String, String, String)>(
             "-- name: ListTriggers :many
@@ -1718,6 +2672,13 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn list_sequences(&self, database: &str) -> Result<Vec<SequenceInfo>> {
+        // Neither has any.
+        if self.server.takes_plain_statements() {
+            return Ok(Vec::new());
+        }
+        if !self.server.has_sequence_view() {
+            return self.sequences_of_an_old_catalog(database).await;
+        }
         let rows = sqlx::query_as::<_, (String, Option<i64>, Option<i64>)>(
             "-- name: ListSequences :many
              SELECT sequencename, last_value, increment_by
@@ -1741,6 +2702,27 @@ impl DbProvider for PostgresProvider {
     }
 
     async fn list_users(&self) -> Result<Vec<UserInfo>> {
+        if self.server.takes_plain_statements() {
+            let is_redshift = self.server.is(DatabaseDriver::Redshift);
+            let rows = if is_redshift {
+                self.text_rows("SELECT usename FROM pg_user ORDER BY usename")
+                    .await
+                    .context("Failed to list users")?
+            } else {
+                self.text_rows("SHOW USERS")
+                    .await
+                    .context("Only QuestDB Enterprise has a list of users")?
+            };
+            return Ok(rows
+                .into_iter()
+                .filter_map(|row| row.into_iter().next().flatten())
+                .map(|name| UserInfo {
+                    name,
+                    host: String::new(),
+                    grants: Vec::new(),
+                })
+                .collect());
+        }
         let rows = sqlx::query_as::<_, (String,)>(
             "-- name: ListUsers :many
              SELECT usename FROM pg_user ORDER BY usename",
@@ -1761,12 +2743,10 @@ impl DbProvider for PostgresProvider {
 
     async fn truncate_table(&self, database: &str, table: &str) -> Result<()> {
         let sql = format!(
-            "-- name: TruncateTable :exec\nTRUNCATE TABLE \"{}\".\"{}\"",
-            database.replace('"', "\"\""),
-            table.replace('"', "\"\""),
+            "-- name: TruncateTable :exec\nTRUNCATE TABLE {}",
+            self.qualified(database, table)
         );
-        sqlx::query(AssertSqlSafe(sql.as_str()))
-            .execute(&self.pool)
+        execute_statement(self.server, &self.pool, &sql)
             .await
             .context("Failed to truncate table")?;
         Ok(())
@@ -1774,24 +2754,28 @@ impl DbProvider for PostgresProvider {
 
     async fn drop_table(&self, database: &str, table: &str) -> Result<()> {
         let sql = format!(
-            "-- name: DropTable :exec\nDROP TABLE \"{}\".\"{}\"",
-            database.replace('"', "\"\""),
-            table.replace('"', "\"\""),
+            "-- name: DropTable :exec\nDROP TABLE {}",
+            self.qualified(database, table)
         );
-        sqlx::query(AssertSqlSafe(sql.as_str()))
-            .execute(&self.pool)
+        execute_statement(self.server, &self.pool, &sql)
             .await
             .context("Failed to drop table")?;
         Ok(())
     }
 
     async fn rename_table(&self, database: &str, old_name: &str, new_name: &str) -> Result<()> {
-        sqlx::query(AssertSqlSafe(rename_table_sql(
-            database, old_name, new_name,
-        )))
-        .execute(&self.pool)
-        .await
-        .context("Failed to rename table")?;
+        let sql = if self.server.is(DatabaseDriver::QuestDb) {
+            format!(
+                "-- name: RenameTable :exec\nRENAME TABLE {} TO {}",
+                quoted(old_name),
+                quoted(new_name)
+            )
+        } else {
+            rename_table_sql(database, old_name, new_name)
+        };
+        execute_statement(self.server, &self.pool, &sql)
+            .await
+            .context("Failed to rename table")?;
         Ok(())
     }
 }
@@ -1822,13 +2806,15 @@ mod cockroach_tests {
                 "WITH x AS (SELECT 1) SELECT * FROM x",
                 "WITH /* t-1 */ x AS (SELECT 1) SELECT * FROM x",
             ),
+            ("COMMIT", "COMMIT /* t-1 */"),
+            ("fx_2 LATEST ON ts", "fx_2 /* t-1 */ LATEST ON ts"),
         ] {
             assert_eq!(
                 tagged_after_the_first_word(sql, "t-1").as_deref(),
                 Some(expected)
             );
         }
-        for sql in ["", "COMMIT", "/* open", "-- only a note", "\"x\""] {
+        for sql in ["", "/* open", "-- only a note", "\"x\""] {
             assert_eq!(tagged_after_the_first_word(sql, "t-1"), None, "{sql}");
         }
     }
@@ -1887,6 +2873,83 @@ mod cockroach_tests {
             trigger_timing_and_event("CREATE TRIGGER log"),
             (String::new(), String::new())
         );
+    }
+}
+
+#[cfg(test)]
+mod explained_error_tests {
+    use super::*;
+    use crate::interrupt::is_interruption;
+
+    #[derive(Debug)]
+    struct FromServer {
+        message: &'static str,
+        code: &'static str,
+    }
+
+    impl std::fmt::Display for FromServer {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for FromServer {}
+
+    impl sqlx::error::DatabaseError for FromServer {
+        fn message(&self) -> &str {
+            self.message
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.code.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn explained(
+        driver: DatabaseDriver,
+        message: &'static str,
+        code: &'static str,
+    ) -> anyhow::Error {
+        let error = sqlx::Error::Database(Box::new(FromServer { message, code }));
+        let error = anyhow::Error::new(error).context("Query execution failed");
+        explained_by(Server::assumed(driver), error)
+    }
+
+    #[test]
+    fn a_stopped_query_of_questdb_is_known_by_its_words() {
+        let words = "[32] cancelled by user";
+        assert!(is_interruption(&explained(
+            DatabaseDriver::QuestDb,
+            words,
+            "00000"
+        )));
+        assert!(!is_interruption(&explained(
+            DatabaseDriver::PostgreSQL,
+            words,
+            "00000"
+        )));
+        let other = explained(DatabaseDriver::QuestDb, "table does not exist", "00000");
+        assert!(!is_interruption(&other));
+        assert_eq!(other.to_string(), "Query execution failed");
+    }
+
+    #[test]
+    fn a_conflict_of_transactions_says_to_run_them_again() {
+        let error = explained(DatabaseDriver::YugabyteDb, "Restart read required", "40001");
+        let shown = error.to_string();
+        assert!(shown.starts_with("Restart read required"), "{shown}");
+        assert!(shown.contains("run again from its start"), "{shown}");
     }
 }
 
@@ -2024,6 +3087,8 @@ mod transaction_statement_tests {
             "EXPLAIN SELECT 1",
             "TABLE users",
             "SHOW search_path",
+            "-- a note\nSELECT 1",
+            "/* a note */ SELECT 1",
         ] {
             assert!(is_read_query(sql), "{sql:?} should be read as a query");
         }
@@ -2036,6 +3101,35 @@ mod transaction_statement_tests {
         ] {
             assert!(!is_read_query(sql), "{sql:?} should not be read as a query");
         }
+    }
+
+    #[test]
+    fn a_query_of_any_schema_finds_the_functions_of_timescaledb() {
+        let on = |driver, schema| search_path_on(Server::assumed(driver), schema);
+        assert_eq!(
+            on(DatabaseDriver::TimescaleDb, "sales"),
+            "SET search_path = \"sales\", public"
+        );
+        assert_eq!(
+            on(DatabaseDriver::TimescaleDb, "public"),
+            "SET search_path = \"public\""
+        );
+        assert_eq!(
+            on(DatabaseDriver::PostgreSQL, "sales"),
+            "SET search_path = \"sales\""
+        );
+    }
+
+    #[test]
+    fn only_redshift_is_not_asked_to_prepare_a_result_without_rows() {
+        let of = |driver, held| WhenEmpty::of(Server::assumed(driver), held);
+        assert_eq!(
+            of(DatabaseDriver::Redshift, false),
+            WhenEmpty::JoinToNothing
+        );
+        assert_eq!(of(DatabaseDriver::Redshift, true), WhenEmpty::LeaveUnnamed);
+        assert_eq!(of(DatabaseDriver::QuestDb, false), WhenEmpty::Prepare);
+        assert_eq!(of(DatabaseDriver::PostgreSQL, true), WhenEmpty::Prepare);
     }
 
     #[test]
@@ -2090,6 +3184,23 @@ mod connect_options_tests {
     }
 
     #[test]
+    fn a_connection_that_names_no_database_goes_to_the_one_of_its_server() {
+        for (driver, database) in [
+            (DatabaseDriver::PostgreSQL, "postgres"),
+            (DatabaseDriver::TimescaleDb, "postgres"),
+            (DatabaseDriver::Greenplum, "postgres"),
+            (DatabaseDriver::YugabyteDb, "yugabyte"),
+            (DatabaseDriver::QuestDb, "qdb"),
+            (DatabaseDriver::Redshift, "dev"),
+        ] {
+            let mut config = base_config();
+            config.driver = driver;
+            let options = postgres_connect_options(&config);
+            assert_eq!(options.get_database(), Some(database), "{driver}");
+        }
+    }
+
+    #[test]
     fn ssl_mode_verify_full_maps_to_verify_full() {
         let mut config = base_config();
         config.ssl_mode = SslMode::VerifyFull;
@@ -2127,6 +3238,7 @@ mod ddl_rendering_tests {
             &[],
             &[],
             None,
+            &[],
         );
         assert!(
             ddl.contains("\"amount\" numeric(32,9)"),
@@ -2143,6 +3255,7 @@ mod ddl_rendering_tests {
             &[("pk_prices".to_string(), "PRIMARY KEY (id)".to_string())],
             &[("CREATE INDEX idx_prices_id ON public.prices USING btree (id)".to_string(),)],
             None,
+            &[],
         );
         let statement_ends = ddl.find(");").expect("the table statement is closed");
         let constraint = ddl.find("CONSTRAINT").expect("the constraint is stated");
@@ -2166,6 +3279,7 @@ mod ddl_rendering_tests {
             &[],
             &[],
             Some("a table"),
+            &[],
         );
         assert!(ddl.contains("COMMENT ON TABLE \"public\".\"prices\" IS 'a table';"));
         assert!(
@@ -2183,10 +3297,28 @@ mod ddl_rendering_tests {
             &[],
             &[],
             None,
+            &[],
         );
         assert_eq!(
             ddl,
             "CREATE TABLE \"public\".\"plain\" (\n  \"id\" integer\n);\n"
+        );
+    }
+
+    #[test]
+    fn what_a_table_is_spread_by_stands_before_the_end_of_its_statement() {
+        let ddl = render_table_ddl(
+            "public",
+            "orders",
+            &[column("id", "integer", false, None, None)],
+            &[],
+            &[],
+            None,
+            &["DISTRIBUTED BY (id)".to_string()],
+        );
+        assert_eq!(
+            ddl,
+            "CREATE TABLE \"public\".\"orders\" (\n  \"id\" integer\n)\nDISTRIBUTED BY (id);\n"
         );
     }
 
@@ -2199,6 +3331,7 @@ mod ddl_rendering_tests {
             &[],
             &[],
             None,
+            &[],
         );
         assert!(
             ddl.contains("\"od\"\"d\""),
@@ -3422,5 +4555,642 @@ mod integration_tests {
             .execute_query("public", "DROP TABLE zed_cancel_session_probe")
             .await
             .expect("drop");
+    }
+}
+
+/// The databases that speak PostgreSQL's protocol, each against its own server:
+/// `TIMESCALEDB_TEST_URL`, `YUGABYTEDB_TEST_URL`, `GREENPLUM_TEST_URL`,
+/// `QUESTDB_TEST_URL` and `REDSHIFT_TEST_URL`, all of the form
+/// `postgres://user:password@host:port/database`.
+#[cfg(test)]
+mod family_integration_tests {
+    use super::PostgresProvider;
+    use crate::interrupt::{Interrupt, Interrupted, is_interruption};
+    use crate::provider::{DbProvider, RowSink};
+    use crate::schema::TableKind;
+    use crate::{ConnectionConfig, DatabaseDriver, SslMode};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    fn config_of(driver: DatabaseDriver) -> ConnectionConfig {
+        let variable = match driver {
+            DatabaseDriver::TimescaleDb => "TIMESCALEDB_TEST_URL",
+            DatabaseDriver::YugabyteDb => "YUGABYTEDB_TEST_URL",
+            DatabaseDriver::Greenplum => "GREENPLUM_TEST_URL",
+            DatabaseDriver::QuestDb => "QUESTDB_TEST_URL",
+            _ => "REDSHIFT_TEST_URL",
+        };
+        let url = std::env::var(variable)
+            .unwrap_or_else(|_| panic!("{variable} env var required for integration tests"));
+        let url = url.strip_prefix("postgres://").expect("a postgres:// url");
+        let (user, place) = url.rsplit_once('@').expect("user:password@host");
+        let (username, password) = user.split_once(':').unwrap_or((user, ""));
+        let (host, database) = place.split_once('/').expect("host/database");
+        let (host, port) = host.split_once(':').expect("host:port");
+        ConnectionConfig {
+            id: Uuid::new_v4(),
+            driver,
+            host: host.to_string(),
+            port: port.parse().expect("a port"),
+            username: username.to_string(),
+            password: password.to_string(),
+            database: (!database.is_empty()).then(|| database.to_string()),
+            ssl_mode: if driver == DatabaseDriver::Redshift {
+                SslMode::Require
+            } else {
+                SslMode::Disabled
+            },
+            ..ConnectionConfig::default()
+        }
+    }
+
+    async fn connected(driver: DatabaseDriver) -> Arc<PostgresProvider> {
+        Arc::new(
+            PostgresProvider::connect(&config_of(driver))
+                .await
+                .expect("connect"),
+        )
+    }
+
+    async fn run(provider: &PostgresProvider, sql: &str) -> Vec<Vec<Option<String>>> {
+        provider
+            .execute_query("public", sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:#}"))
+            .rows
+    }
+
+    /// A table with a key, a moment, an exact number and a text, made the way each
+    /// database wants its tables.
+    async fn create_probe(provider: &PostgresProvider, driver: DatabaseDriver) -> String {
+        let table = format!("zdbt_{}", Uuid::new_v4().simple());
+        let statements = match driver {
+            DatabaseDriver::TimescaleDb => vec![
+                format!(
+                    "CREATE TABLE {table} (id bigint, ts timestamptz NOT NULL, \
+                     price numeric(20,6), note text, body bytea, PRIMARY KEY (id, ts))"
+                ),
+                format!("SELECT create_hypertable('{table}', by_range('ts', INTERVAL '1 day'))"),
+                format!(
+                    "SELECT add_retention_policy('{table}', drop_after => INTERVAL '900 days')"
+                ),
+            ],
+            DatabaseDriver::YugabyteDb => vec![format!(
+                "CREATE TABLE {table} (id bigint, ts timestamptz, price numeric(20,6), \
+                 note text, body bytea, PRIMARY KEY (id HASH, ts ASC)) SPLIT INTO 3 TABLETS"
+            )],
+            DatabaseDriver::Greenplum => vec![format!(
+                "CREATE TABLE {table} (id bigint, ts timestamptz, price numeric(20,6), \
+                 note text, body bytea, PRIMARY KEY (id, ts)) DISTRIBUTED BY (id)"
+            )],
+            DatabaseDriver::QuestDb => vec![format!(
+                "CREATE TABLE {table} (id LONG, ts TIMESTAMP, price DOUBLE, note VARCHAR, \
+                 side SYMBOL INDEX) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, id)"
+            )],
+            _ => vec![format!(
+                "CREATE TABLE {table} (id bigint NOT NULL, ts timestamptz NOT NULL, \
+                 price numeric(20,6), note varchar(200), body varbyte(20), \
+                 PRIMARY KEY (id, ts)) DISTKEY (id) SORTKEY (ts)"
+            )],
+        };
+        for statement in statements {
+            run(provider, &statement).await;
+        }
+        table
+    }
+
+    async fn drop_probe(provider: &PostgresProvider, table: &str) {
+        provider.drop_table("public", table).await.expect("drop");
+    }
+
+    /// QuestDB answers a write before a read can see it.
+    async fn wait_for(provider: &PostgresProvider, sql: &str, expected: &str) {
+        for _ in 0..50 {
+            let rows = run(provider, sql).await;
+            if rows.first().and_then(|row| row.first()?.as_deref()) == Some(expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!(
+            "{sql} never said {expected}: {:?}",
+            run(provider, sql).await
+        );
+    }
+
+    async fn connects_and_knows_the_server(driver: DatabaseDriver) {
+        let provider = connected(driver).await;
+        provider.ping().await.expect("ping");
+        assert_eq!(provider.server.driver, driver);
+
+        let mut config = config_of(driver);
+        config.driver = DatabaseDriver::PostgreSQL;
+        let provider = PostgresProvider::connect(&config)
+            .await
+            .expect("connect as PostgreSQL");
+        assert_eq!(provider.server.driver, driver, "whatever it was saved as");
+
+        // The images of Greenplum trust everyone.
+        if driver != DatabaseDriver::Greenplum {
+            let mut config = config_of(driver);
+            config.password = "certainly not this one".to_string();
+            let error = PostgresProvider::connect(&config)
+                .await
+                .err()
+                .expect("a wrong password is refused");
+            assert!(
+                format!("{error:#}").contains(&driver.to_string()),
+                "{error:#}"
+            );
+        }
+    }
+
+    async fn shows_its_tables(driver: DatabaseDriver) {
+        let provider = connected(driver).await;
+        let table = create_probe(&provider, driver).await;
+
+        let schemas = provider.list_databases().await.expect("schemas");
+        assert!(schemas.iter().any(|schema| schema.name == "public"));
+        for schema in &schemas {
+            assert!(
+                !schema.name.starts_with("pg_")
+                    && !schema.name.starts_with("_timescaledb")
+                    && schema.name != "information_schema"
+                    && schema.name != "gp_toolkit",
+                "{schema:?} belongs to the server"
+            );
+        }
+        let tables = provider.list_tables("public").await.expect("tables");
+        assert!(
+            tables
+                .iter()
+                .any(|found| found.name == table && matches!(found.kind, TableKind::Table)),
+            "{tables:?}"
+        );
+
+        let columns = provider
+            .describe_table("public", &table)
+            .await
+            .expect("columns");
+        let column = |name: &str| {
+            columns
+                .iter()
+                .find(|column| column.name == name)
+                .unwrap_or_else(|| panic!("{name} is not in {columns:?}"))
+        };
+        assert_eq!(columns.len(), 5);
+        let has_an_enforced_key =
+            !matches!(driver, DatabaseDriver::Redshift | DatabaseDriver::QuestDb);
+        let key = has_an_enforced_key.then_some("PRI");
+        assert_eq!(column("id").column_key.as_deref(), key);
+        assert_eq!(column("ts").column_key.as_deref(), key);
+        assert_eq!(column("note").column_key, None);
+        assert!(column("note").is_nullable);
+        let ddl = provider
+            .get_table_ddl("public", &table)
+            .await
+            .expect("the definition");
+        let expected: &[&str] = match driver {
+            DatabaseDriver::TimescaleDb => {
+                assert!(
+                    column("ts").extra.contains("chunks of 1 day"),
+                    "{columns:?}"
+                );
+                assert_eq!(column("price").data_type, "numeric(20,6)");
+                &[
+                    "create_hypertable",
+                    "INTERVAL '1 day'",
+                    "add_retention_policy",
+                ]
+            }
+            DatabaseDriver::YugabyteDb => &["SPLIT INTO 3 TABLETS", "HASH"],
+            DatabaseDriver::Greenplum => {
+                assert!(
+                    column("id").extra.contains("distribution key"),
+                    "{columns:?}"
+                );
+                &["DISTRIBUTED BY (id)", "PRIMARY KEY"]
+            }
+            DatabaseDriver::QuestDb => {
+                assert!(column("ts").extra.contains("designated timestamp"));
+                let indexes = provider
+                    .list_indexes("public", &table)
+                    .await
+                    .expect("indexes");
+                assert_eq!(indexes.len(), 1, "{indexes:?}");
+                &["PARTITION BY DAY", "DEDUP UPSERT KEYS"]
+            }
+            _ => {
+                assert!(column("id").extra.contains("not enforced"), "{columns:?}");
+                assert_eq!(column("price").data_type, "numeric(20,6)");
+                &["ENCODE", "SORTKEY"]
+            }
+        };
+        for part in expected {
+            assert!(ddl.contains(part), "{part} is not in {ddl}");
+        }
+
+        let all = provider
+            .describe_database("public", std::slice::from_ref(&table))
+            .await
+            .expect("every column at once");
+        assert_eq!(all.get(&table).map(Vec::len), Some(5));
+        for list in [
+            provider.list_triggers("public", &table).await.map(|_| ()),
+            provider
+                .list_foreign_keys("public", &table)
+                .await
+                .map(|_| ()),
+            provider
+                .list_check_constraints("public", &table)
+                .await
+                .map(|_| ()),
+            provider.list_indexes("public", &table).await.map(|_| ()),
+            provider.list_procedures("public").await.map(|_| ()),
+            provider.list_sequences("public").await.map(|_| ()),
+        ] {
+            list.expect("every branch of the tree is answered");
+        }
+
+        let renamed = format!("{table}_b");
+        provider
+            .rename_table("public", &table, &renamed)
+            .await
+            .expect("rename");
+        drop_probe(&provider, &renamed).await;
+    }
+
+    async fn reads_what_was_written(driver: DatabaseDriver) {
+        let provider = connected(driver).await;
+        let table = create_probe(&provider, driver).await;
+        let is_questdb = driver == DatabaseDriver::QuestDb;
+
+        let empty = provider
+            .execute_query("public", &format!("SELECT * FROM {table}"))
+            .await
+            .expect("an empty table");
+        assert_eq!(empty.columns.len(), 5, "{:?}", empty.columns);
+
+        let last = match driver {
+            DatabaseDriver::QuestDb => "'buy'",
+            DatabaseDriver::Redshift => "from_hex('00ff')",
+            _ => "'\\x00ff'",
+        };
+        for (id, price, note) in [
+            (1, "1234.500000", "'Zo\u{eb} \u{6771}\u{4eac} it''s'"),
+            (2, "NULL", "NULL"),
+            (3, "0.25", "''"),
+        ] {
+            run(
+                &provider,
+                &format!(
+                    "INSERT INTO {table} VALUES ({id}, '2026-08-02T16:28:50.123456Z', {price}, {note}, {last})"
+                ),
+            )
+            .await;
+        }
+        let count = format!("SELECT count(*) FROM {table}");
+        wait_for(&provider, &count, "3").await;
+
+        let rows = run(&provider, &format!("SELECT * FROM {table} ORDER BY id")).await;
+        assert_eq!(
+            rows[0][3].as_deref(),
+            Some("Zo\u{eb} \u{6771}\u{4eac} it's")
+        );
+        assert!(
+            rows[0][1]
+                .as_deref()
+                .is_some_and(|moment| moment.starts_with("2026-08-02 16:28:50.123456")),
+            "{rows:?}"
+        );
+        assert_eq!(rows[1][2], None);
+        assert_eq!(rows[1][3], None);
+        assert_eq!(rows[2][3].as_deref(), Some(""));
+        if !is_questdb {
+            assert_eq!(rows[0][2].as_deref(), Some("1234.500000"));
+        }
+
+        let page = driver
+            .page_query(&format!("SELECT id FROM {table} ORDER BY id DESC"), 2, 1)
+            .expect("a page");
+        let ids: Vec<_> = run(&provider, &page).await.into_iter().flatten().collect();
+        assert_eq!(ids, [Some("2".to_string()), Some("1".to_string())]);
+
+        run(
+            &provider,
+            &format!("UPDATE {table} SET note = 'changed' WHERE id = 3"),
+        )
+        .await;
+        wait_for(
+            &provider,
+            &format!("SELECT note FROM {table} WHERE id = 3"),
+            "changed",
+        )
+        .await;
+
+        let plan = driver
+            .explain_query(&format!("SELECT * FROM {table} WHERE id = 3"))
+            .expect("a plan");
+        assert!(!run(&provider, &plan).await.is_empty());
+        if let Some(plan) = driver.explain_analyze_query(&format!("SELECT * FROM {table}")) {
+            assert!(!run(&provider, &plan).await.is_empty());
+        }
+
+        provider
+            .truncate_table("public", &table)
+            .await
+            .expect("truncate");
+        wait_for(&provider, &count, "0").await;
+        drop_probe(&provider, &table).await;
+    }
+
+    async fn holds_a_transaction_or_says_that_it_cannot(driver: DatabaseDriver) {
+        let provider = connected(driver).await;
+        let patience = Some(Duration::from_secs(600));
+        if driver == DatabaseDriver::QuestDb {
+            assert!(!provider.holds_transactions());
+            let error = provider
+                .begin_transaction("public", patience)
+                .await
+                .expect_err("it has none");
+            assert!(error.to_string().contains("no transactions"), "{error:#}");
+            return;
+        }
+        let table = create_probe(&provider, driver).await;
+        provider
+            .begin_transaction("public", patience)
+            .await
+            .expect("begin");
+        run(
+            &provider,
+            &format!("INSERT INTO {table} (id, ts) VALUES (1, '2026-08-02')"),
+        )
+        .await;
+        let count = format!("SELECT count(*) FROM {table}");
+        assert_eq!(run(&provider, &count).await, [[Some("1".to_string())]]);
+        provider.rollback_transaction().await.expect("roll back");
+        assert_eq!(run(&provider, &count).await, [[Some("0".to_string())]]);
+        drop_probe(&provider, &table).await;
+    }
+
+    async fn a_read_only_connection_writes_nothing(driver: DatabaseDriver) {
+        let provider = connected(driver).await;
+        let table = create_probe(&provider, driver).await;
+        let read = format!("SELECT count(*) FROM {table}");
+        for answer in [
+            provider.execute_guarded("public", &read).await,
+            provider.execute_read_only("public", &read).await,
+        ] {
+            assert_eq!(answer.expect("a read runs").rows, [[Some("0".to_string())]]);
+        }
+        for write in [
+            format!("INSERT INTO {table} (id, ts) VALUES (1, '2026-08-02')"),
+            format!("TRUNCATE TABLE {table}"),
+            format!("DROP TABLE {table}"),
+        ] {
+            provider
+                .execute_guarded("public", &write)
+                .await
+                .expect_err("a write is refused");
+            provider
+                .execute_read_only("public", &write)
+                .await
+                .expect_err("here as well");
+        }
+        assert_eq!(run(&provider, &read).await, [[Some("0".to_string())]]);
+        drop_probe(&provider, &table).await;
+    }
+
+    #[derive(Default)]
+    struct CountedRows(usize);
+
+    impl RowSink for CountedRows {
+        fn write_columns(&mut self, _columns: &[String]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn write_row(&mut self, _row: &[Option<String>]) -> anyhow::Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    async fn an_export_has_no_grid_cap(driver: DatabaseDriver) {
+        let provider = connected(driver).await;
+        let sql = match driver {
+            DatabaseDriver::QuestDb => "SELECT x FROM long_sequence(1200)",
+            DatabaseDriver::Redshift => {
+                "SELECT a.attnum FROM pg_attribute a, pg_attribute b LIMIT 1200"
+            }
+            _ => "SELECT generate_series(1, 1200)",
+        };
+        let mut sink = CountedRows::default();
+        let streamed = provider
+            .execute_query_streaming("public", sql, &mut sink)
+            .await
+            .expect("an export");
+        assert_eq!((streamed, sink.0), (1200, 1200));
+    }
+
+    async fn a_long_query_is_stopped(driver: DatabaseDriver) {
+        let sql = match driver {
+            DatabaseDriver::QuestDb => {
+                "SELECT count() FROM long_sequence(1000000000000) WHERE rnd_double() < 0.5"
+            }
+            DatabaseDriver::Redshift => {
+                "SELECT count(*) FROM pg_attribute a, pg_attribute b, pg_attribute c, pg_attribute d"
+            }
+            _ => "SELECT pg_sleep(120)",
+        };
+        let provider = connected(driver).await;
+        let running = tokio::spawn({
+            let provider = provider.clone();
+            async move { provider.execute_query("public", sql).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            provider
+                .interrupt(Interrupt::Statement)
+                .await
+                .expect("the request is sent"),
+            Interrupted::Requested
+        );
+        let error = tokio::time::timeout(Duration::from_secs(20), running)
+            .await
+            .expect("the statement ended soon after")
+            .expect("the task ran")
+            .expect_err("a stopped statement is an error");
+        assert!(is_interruption(&error), "{error:#}");
+        assert_eq!(
+            run(&provider, "SELECT 41 + 1").await,
+            [[Some("42".to_string())]]
+        );
+    }
+
+    macro_rules! tests_of {
+        ($database:ident, $driver:expr) => {
+            mod $database {
+                use crate::DatabaseDriver;
+
+                #[tokio::test]
+                #[ignore]
+                async fn connects_and_knows_the_server() {
+                    super::connects_and_knows_the_server($driver).await;
+                }
+
+                #[tokio::test]
+                #[ignore]
+                async fn shows_its_tables() {
+                    super::shows_its_tables($driver).await;
+                }
+
+                #[tokio::test]
+                #[ignore]
+                async fn reads_what_was_written() {
+                    super::reads_what_was_written($driver).await;
+                }
+
+                #[tokio::test]
+                #[ignore]
+                async fn holds_a_transaction_or_says_that_it_cannot() {
+                    super::holds_a_transaction_or_says_that_it_cannot($driver).await;
+                }
+
+                #[tokio::test]
+                #[ignore]
+                async fn a_read_only_connection_writes_nothing() {
+                    super::a_read_only_connection_writes_nothing($driver).await;
+                }
+
+                #[tokio::test]
+                #[ignore]
+                async fn an_export_has_no_grid_cap() {
+                    super::an_export_has_no_grid_cap($driver).await;
+                }
+
+                #[tokio::test]
+                #[ignore]
+                async fn a_long_query_is_stopped() {
+                    super::a_long_query_is_stopped($driver).await;
+                }
+            }
+        };
+    }
+
+    tests_of!(timescaledb, DatabaseDriver::TimescaleDb);
+    tests_of!(yugabytedb, DatabaseDriver::YugabyteDb);
+    tests_of!(greenplum, DatabaseDriver::Greenplum);
+    tests_of!(questdb, DatabaseDriver::QuestDb);
+    tests_of!(redshift, DatabaseDriver::Redshift);
+
+    #[tokio::test]
+    #[ignore]
+    async fn a_continuous_aggregate_is_a_view_with_a_definition_of_its_own() {
+        let provider = connected(DatabaseDriver::TimescaleDb).await;
+        let table = create_probe(&provider, DatabaseDriver::TimescaleDb).await;
+        let view = format!("{table}_daily");
+        run(
+            &provider,
+            &format!(
+                "CREATE MATERIALIZED VIEW {view} WITH (timescaledb.continuous) AS \
+                 SELECT time_bucket('1 day', ts) AS day, count(*) FROM {table} GROUP BY 1 \
+                 WITH NO DATA"
+            ),
+        )
+        .await;
+        let views = provider.list_views("public").await.expect("views");
+        assert!(views.contains(&view), "{views:?}");
+        let ddl = provider
+            .get_table_ddl("public", &view)
+            .await
+            .expect("the definition");
+        assert!(ddl.contains("timescaledb.continuous"), "{ddl}");
+        run(&provider, &format!("DROP MATERIALIZED VIEW {view}")).await;
+        drop_probe(&provider, &table).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn partitions_of_greenplum_are_in_the_definition_and_not_in_the_tree() {
+        let provider = connected(DatabaseDriver::Greenplum).await;
+        let table = format!("zdbt_{}", Uuid::new_v4().simple());
+        run(
+            &provider,
+            &format!(
+                "CREATE TABLE {table} (id int, day date) WITH (appendonly=true, orientation=column) \
+                 DISTRIBUTED BY (id) PARTITION BY RANGE (day) \
+                 (START (date '2026-01-01') END (date '2026-04-01') EVERY (INTERVAL '1 month'))"
+            ),
+        )
+        .await;
+        let tables = provider.list_tables("public").await.expect("tables");
+        let related: Vec<&str> = tables
+            .iter()
+            .map(|found| found.name.as_str())
+            .filter(|name| name.starts_with(&table))
+            .collect();
+        assert_eq!(related, [table.as_str()]);
+        let ddl = provider
+            .get_table_ddl("public", &table)
+            .await
+            .expect("the definition");
+        assert!(ddl.contains("PARTITION BY"), "{ddl}");
+        assert!(ddl.contains("DISTRIBUTED BY (id)"), "{ddl}");
+
+        let external = format!("{table}_ext");
+        run(
+            &provider,
+            &format!(
+                "CREATE EXTERNAL WEB TABLE {external} (a int) EXECUTE 'echo 1' ON SEGMENT 0 FORMAT 'TEXT'"
+            ),
+        )
+        .await;
+        let ddl = provider
+            .get_table_ddl("public", &external)
+            .await
+            .expect("the definition of an external table");
+        assert!(ddl.contains("EXTERNAL WEB TABLE"), "{ddl}");
+        assert!(ddl.contains("echo 1"), "{ddl}");
+        run(&provider, &format!("DROP EXTERNAL TABLE {external}")).await;
+        drop_probe(&provider, &table).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn the_name_of_a_questdb_table_is_a_query_and_its_views_are_views() {
+        let provider = connected(DatabaseDriver::QuestDb).await;
+        let table = create_probe(&provider, DatabaseDriver::QuestDb).await;
+        run(
+            &provider,
+            &format!("INSERT INTO {table} (id, ts, side) VALUES (1, '2026-08-02', 'buy')"),
+        )
+        .await;
+        let latest = format!("{table} LATEST ON ts PARTITION BY side");
+        for _ in 0..50 {
+            if !run(&provider, &latest).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(run(&provider, &latest).await.len(), 1);
+
+        let view = format!("{table}_hourly");
+        run(
+            &provider,
+            &format!(
+                "CREATE MATERIALIZED VIEW {view} AS (SELECT ts, count() AS trades FROM {table} \
+                 SAMPLE BY 1h) PARTITION BY DAY"
+            ),
+        )
+        .await;
+        let views = provider.list_views("public").await.expect("views");
+        assert!(views.contains(&view), "{views:?}");
+        let ddl = provider
+            .get_table_ddl("public", &view)
+            .await
+            .expect("the definition");
+        assert!(ddl.contains("MATERIALIZED VIEW"), "{ddl}");
+        run(&provider, &format!("DROP MATERIALIZED VIEW {view}")).await;
+        drop_probe(&provider, &table).await;
     }
 }

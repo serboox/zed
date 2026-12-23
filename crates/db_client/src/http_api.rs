@@ -8,6 +8,7 @@ use crate::connection::{ConnectionConfig, SslMode};
 use crate::interrupt::{RunningGuard, StatementCancelled};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const GZIP_MARK: [u8; 2] = [0x1f, 0x8b];
 
 pub(crate) fn base_url(config: &ConnectionConfig) -> String {
     let scheme = if config.ssl_mode == SslMode::Disabled {
@@ -89,7 +90,6 @@ pub(crate) fn expand_home(path: &str) -> PathBuf {
 /// The body of a reply that may be compressed. The client itself is built without
 /// support for that.
 pub(crate) async fn read_body(response: reqwest::Response) -> Result<Vec<u8>> {
-    const GZIP_MARK: [u8; 2] = [0x1f, 0x8b];
     let body = response.bytes().await.context("Failed to read the reply")?;
     if !body.starts_with(&GZIP_MARK) {
         return Ok(body.to_vec());
@@ -98,6 +98,51 @@ pub(crate) async fn read_body(response: reqwest::Response) -> Result<Vec<u8>> {
     flate2::read::MultiGzDecoder::new(&body[..])
         .read_to_end(&mut unpacked)
         .context("Failed to unpack the reply")?;
+    Ok(unpacked)
+}
+
+/// A reply that would not be read whole, for a service that gives an answer up as one
+/// piece however large it is.
+#[derive(Debug)]
+pub(crate) struct ReplyTooLarge {
+    most: usize,
+}
+
+impl std::fmt::Display for ReplyTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the reply is larger than {} MB and was not read",
+            self.most.div_ceil(1024 * 1024)
+        )
+    }
+}
+
+impl std::error::Error for ReplyTooLarge {}
+
+/// [`read_body`] that stops with [`ReplyTooLarge`] after `most` bytes, packed or not.
+pub(crate) async fn read_body_up_to(
+    mut response: reqwest::Response,
+    most: usize,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(piece) = response.chunk().await.context("Failed to read the reply")? {
+        if body.len().saturating_add(piece.len()) > most {
+            return Err(ReplyTooLarge { most }.into());
+        }
+        body.extend_from_slice(&piece);
+    }
+    if !body.starts_with(&GZIP_MARK) {
+        return Ok(body);
+    }
+    let mut unpacked = Vec::new();
+    flate2::read::MultiGzDecoder::new(body.as_slice())
+        .take((most as u64).saturating_add(1))
+        .read_to_end(&mut unpacked)
+        .context("Failed to unpack the reply")?;
+    if unpacked.len() > most {
+        return Err(ReplyTooLarge { most }.into());
+    }
     Ok(unpacked)
 }
 

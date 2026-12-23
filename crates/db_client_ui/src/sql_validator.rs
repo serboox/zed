@@ -9,8 +9,8 @@ use sqlparser::ast::{
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Location, Span};
 
-use crate::console_statements::statement_spans;
-use crate::sql_ast::dialect_for_driver;
+use crate::console_statements::{is_a_block, statement_spans};
+use crate::sql_ast::{dialect_for_driver, has_clauses_of_its_own};
 use crate::sql_binder::{
     BindCtx, NavigationTarget, SchemaLookup, database_and_table, offset_for_location,
     resolve_navigation,
@@ -56,7 +56,7 @@ pub(crate) fn validate(
         let Some(statement_text) = text.get(span.clone()) else {
             continue;
         };
-        if statement_text.trim().is_empty() {
+        if statement_text.trim().is_empty() || is_a_block(statement_text, dialect.as_ref()) {
             continue;
         }
         match Parser::parse_sql(dialect.as_ref(), statement_text) {
@@ -83,6 +83,9 @@ pub(crate) fn validate(
                         &mut diagnostics,
                     )
                 {
+                    continue;
+                }
+                if has_clauses_of_its_own(driver) {
                     continue;
                 }
                 let local_range =
@@ -758,9 +761,26 @@ mod tests {
     }
 
     #[test]
+    fn what_only_duckdb_understands_is_not_flagged() {
+        let schema = FakeSchema::default();
+        for text in [
+            "PIVOT cities ON year USING sum(population)",
+            "FROM orders SELECT * EXCLUDE (note) WHERE total > $lowest",
+            "SUMMARIZE orders",
+            "SELECT list_filter([1, 2], lambda x: x > 1)",
+            "SELECT * FROM a ASOF JOIN b USING (id, at)",
+        ] {
+            let diagnostics = validate(text, DatabaseDriver::DuckDb, None, &schema);
+            assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+        }
+    }
+
+    #[test]
     fn redis_never_produces_a_diagnostic() {
         let schema = FakeSchema::default();
         assert!(validate("not sql at all (((", DatabaseDriver::Redis, None, &schema).is_empty());
+        let sampled = "SELECT ts, avg(price) FROM trades SAMPLE BY 1h FILL(PREV)";
+        assert!(validate(sampled, DatabaseDriver::QuestDb, None, &schema).is_empty());
         assert!(
             validate(
                 "SELECT * FROM db.missing",

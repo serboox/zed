@@ -1,14 +1,199 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, Range};
 
+use db_client::sql_script::{self, ScriptDialect};
+use db_client::{etcd, surrealql};
 use sqlparser::ast::{Expr, Query, SetExpr, Spanned, Statement, TableFactor, Visit, Visitor};
 use sqlparser::dialect::{
-    BigQueryDialect, ClickHouseDialect, Dialect, HiveDialect, MySqlDialect, SnowflakeDialect,
+    BigQueryDialect, ClickHouseDialect, Dialect, HiveDialect, MySqlDialect, OracleDialect,
+    SnowflakeDialect,
 };
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::sql_binder::offset_for_location;
+
+/// Marks a console of SurrealQL, whose blocks and transactions hold `;` of their own.
+/// It has no grammar to offer: what sees it must ask only where statements end.
+#[derive(Debug)]
+pub(crate) struct SurrealQlStatements;
+
+/// Marks a console of commands of etcd, which end with their lines.
+#[derive(Debug)]
+pub(crate) struct EtcdCommands;
+
+/// The SQL of SAP HANA. The parser has no dialect for it, and a console has to know
+/// it from the others by the blocks of SQLScript.
+#[derive(Debug)]
+pub(crate) struct SapHanaSql;
+
+impl Dialect for SapHanaSql {
+    fn is_delimited_identifier_start(&self, character: char) -> bool {
+        character == '"'
+    }
+
+    fn is_identifier_start(&self, character: char) -> bool {
+        character.is_alphabetic() || matches!(character, '_' | '#')
+    }
+
+    fn is_identifier_part(&self, character: char) -> bool {
+        character.is_alphanumeric() || matches!(character, '_' | '#' | '$')
+    }
+
+    fn supports_group_by_expr(&self) -> bool {
+        true
+    }
+
+    fn supports_comment_on(&self) -> bool {
+        true
+    }
+
+    fn supports_create_table_select(&self) -> bool {
+        true
+    }
+
+    fn supports_window_function_null_treatment_arg(&self) -> bool {
+        true
+    }
+}
+
+/// The language of the blocks that a script of `dialect` may hold, if it may.
+fn script_dialect(dialect: Option<&dyn Dialect>) -> Option<ScriptDialect> {
+    let dialect = dialect?;
+    if dialect.is::<OracleDialect>() {
+        Some(ScriptDialect::Oracle)
+    } else if dialect.is::<SapHanaSql>() {
+        Some(ScriptDialect::SapHana)
+    } else {
+        None
+    }
+}
+
+/// Whether `statement` is a block of PL/SQL or SQLScript, or creates one. The parser
+/// reads neither.
+pub(crate) fn is_a_block(statement: &str, dialect: &dyn Dialect) -> bool {
+    script_dialect(Some(dialect)).is_some_and(|script| {
+        sql_script::statements(statement, script)
+            .iter()
+            .any(|statement| statement.is_a_block)
+    })
+}
+
+/// The SQL of StarRocks and Doris: MySQL's, where any two dashes open a comment and not
+/// only two with a space behind them.
+#[derive(Debug)]
+pub(crate) struct WarehouseSql {
+    pub(crate) nests_comments: bool,
+}
+
+macro_rules! as_in_mysql {
+    ($($method:ident),* $(,)?) => {
+        $(fn $method(&self) -> bool {
+            MySqlDialect {}.$method()
+        })*
+    };
+}
+
+impl Dialect for WarehouseSql {
+    /// To the parser it is MySQL's dialect in everything that is not said here.
+    fn dialect(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<MySqlDialect>()
+    }
+
+    fn is_identifier_start(&self, character: char) -> bool {
+        MySqlDialect {}.is_identifier_start(character)
+    }
+
+    fn is_identifier_part(&self, character: char) -> bool {
+        MySqlDialect {}.is_identifier_part(character)
+    }
+
+    fn is_delimited_identifier_start(&self, character: char) -> bool {
+        MySqlDialect {}.is_delimited_identifier_start(character)
+    }
+
+    fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
+        MySqlDialect {}.identifier_quote_style(identifier)
+    }
+
+    fn is_table_factor_alias(
+        &self,
+        explicit: bool,
+        keyword: &Keyword,
+        parser: &mut Parser,
+    ) -> bool {
+        MySqlDialect {}.is_table_factor_alias(explicit, keyword, parser)
+    }
+
+    fn parse_infix(
+        &self,
+        parser: &mut Parser,
+        expression: &Expr,
+        precedence: u8,
+    ) -> Option<Result<Expr, ParserError>> {
+        MySqlDialect {}.parse_infix(parser, expression, precedence)
+    }
+
+    fn requires_single_line_comment_whitespace(&self) -> bool {
+        false
+    }
+
+    fn supports_nested_comments(&self) -> bool {
+        self.nests_comments
+    }
+
+    as_in_mysql!(
+        supports_string_literal_backslash_escape,
+        supports_string_literal_concatenation,
+        ignores_wildcard_escapes,
+        supports_numeric_prefix,
+        supports_bitwise_shift_operators,
+        supports_multiline_comment_hints,
+        require_interval_qualifier,
+        supports_limit_comma,
+        supports_create_table_select,
+        supports_insert_set,
+        supports_user_host_grantee,
+        supports_table_hints,
+        supports_match_against,
+        supports_select_modifiers,
+        supports_set_names,
+        supports_comma_separated_set_assignments,
+        supports_update_order_by,
+        supports_data_type_signed_suffix,
+        supports_cross_join_constraint,
+        supports_double_ampersand_operator,
+        supports_binary_kw_as_cast,
+        supports_comment_optimizer_hint,
+        supports_constraint_keyword_without_name,
+        supports_key_column_option,
+    );
+}
+
+impl Dialect for SurrealQlStatements {
+    fn is_identifier_start(&self, character: char) -> bool {
+        character.is_alphabetic() || character == '_'
+    }
+
+    fn is_identifier_part(&self, character: char) -> bool {
+        character.is_alphanumeric() || character == '_'
+    }
+}
+
+impl Dialect for EtcdCommands {
+    fn is_identifier_start(&self, character: char) -> bool {
+        !character.is_whitespace()
+    }
+
+    fn is_identifier_part(&self, character: char) -> bool {
+        !character.is_whitespace()
+    }
+}
+
+fn is_not_sql(dialect: &dyn Dialect) -> bool {
+    dialect.is::<SurrealQlStatements>() || dialect.is::<EtcdCommands>()
+}
 
 /// A statement longer than this is not read for implied boundaries: every cut
 /// reads the rest of it again, so the work grows with the square of its length.
@@ -103,6 +288,7 @@ pub(crate) fn hash_starts_a_comment(dialect: Option<&dyn Dialect>) -> bool {
             || dialect.is::<SnowflakeDialect>()
             || dialect.is::<BigQueryDialect>()
             || dialect.is::<HiveDialect>()
+            || is_not_sql(dialect)
     })
 }
 
@@ -127,7 +313,7 @@ pub(crate) fn nested_queries_at(
     cursor: usize,
     dialect: Option<&dyn Dialect>,
 ) -> Vec<NestedQuery> {
-    let Some(dialect) = dialect else {
+    let Some(dialect) = dialect.filter(|dialect| !is_not_sql(*dialect)) else {
         return Vec::new();
     };
     read_nested_queries(text, cursor, dialect, MOST_BYTES_READ_BACK)
@@ -881,12 +1067,48 @@ fn separators(
     dialect: Option<&dyn Dialect>,
     recover_after_unterminated_quote: bool,
 ) -> Vec<usize> {
+    if dialect.is_some_and(|dialect| dialect.is::<SurrealQlStatements>()) {
+        return surrealql::separators(text, recover_after_unterminated_quote);
+    }
+    if dialect.is_some_and(|dialect| dialect.is::<EtcdCommands>()) {
+        return etcd::separators(text, recover_after_unterminated_quote);
+    }
+    if let (Some(dialect), Some(script)) = (dialect, script_dialect(dialect)) {
+        return separators_of_a_script(text, dialect, script, recover_after_unterminated_quote);
+    }
     let (mut semicolons, ends_inside_a_quote) =
         unquoted_semicolon_offsets(text, hash_starts_a_comment(dialect));
     if recover_after_unterminated_quote && ends_inside_a_quote {
         semicolons = semicolons_read_without_quotes(text, semicolons);
     }
     separators_with_implied(text, &semicolons, dialect)
+}
+
+/// The separators of a script with blocks. A block ends at the `/` under it or right
+/// after its last `;`, which stays with it, and only what stands between blocks is read
+/// for the statements that have no `;`.
+fn separators_of_a_script(
+    text: &str,
+    dialect: &dyn Dialect,
+    script: ScriptDialect,
+    recover_after_unterminated_quote: bool,
+) -> Vec<usize> {
+    let reading = sql_script::read(text, script);
+    let mut separators = Vec::new();
+    for statement in sql_script::statements_of(text, &reading.code, script) {
+        let start = statement.range.start;
+        if !statement.is_a_block
+            && let Some(segment) = text.get(statement.range)
+        {
+            let implied = implied_starts(segment, dialect);
+            separators.extend(implied.into_iter().map(|line| start + line - 1));
+        }
+        separators.extend(statement.separator);
+    }
+    if recover_after_unterminated_quote && reading.ends_inside_a_quote {
+        separators = semicolons_read_without_quotes(text, separators);
+    }
+    separators
 }
 
 // Byte offsets of every top-level `;` in `text`, and whether the text ends
@@ -1200,6 +1422,57 @@ mod tests {
     }
 
     #[test]
+    fn a_block_of_a_script_is_one_statement() {
+        let run = |text: &str, dialect: &dyn Dialect| -> Vec<String> {
+            let mut statements = Vec::new();
+            let mut start = 0;
+            for end in statement_separators(text, Some(dialect))
+                .into_iter()
+                .chain([text.len()])
+            {
+                let statement = text[start..end].trim();
+                if !statement.is_empty() {
+                    statements.push(statement.to_string());
+                }
+                start = (end + 1).min(text.len());
+            }
+            statements
+        };
+        let block = "BEGIN\n  p(q'[a;b]');\nEND;";
+        assert_eq!(
+            run(
+                &format!("SELECT 1 FROM dual;\n{block}\n/\nSELECT 2 FROM dual;\n"),
+                &OracleDialect {}
+            ),
+            ["SELECT 1 FROM dual", block, "SELECT 2 FROM dual"]
+        );
+        let block = "DO BEGIN\n  SELECT 1 FROM DUMMY;\nEND;";
+        assert_eq!(
+            run(&format!("{block}\nSELECT 2 FROM DUMMY"), &SapHanaSql),
+            [block, "SELECT 2 FROM DUMMY"]
+        );
+        assert!(is_a_block(block, &SapHanaSql));
+        assert!(!is_a_block("SELECT 1 FROM DUMMY;", &SapHanaSql));
+        assert!(!is_a_block(block, &MySqlDialect {}));
+    }
+
+    #[test]
+    fn statements_of_a_script_need_no_semicolon_between_them() {
+        for dialect in [&OracleDialect {} as &dyn Dialect, &SapHanaSql] {
+            let text = "SELECT a FROM t\nSELECT b FROM t";
+            assert_eq!(statement_separators(text, Some(dialect)), [15]);
+        }
+    }
+
+    #[test]
+    fn a_dangling_quote_colours_only_its_own_statement_of_a_script() {
+        let text = "SELECT 'open;\nSELECT 1 FROM dual;";
+        let dialect = OracleDialect {};
+        assert!(statement_separators(text, Some(&dialect)).is_empty());
+        assert_eq!(statement_spans(text, Some(&dialect)).len(), 2);
+    }
+
+    #[test]
     fn statement_spans_ignores_semicolon_inside_string_literal() {
         let text = "SELECT 'a;b' FROM t;";
         let spans = statement_spans(text, Some(&MySqlDialect {}));
@@ -1213,6 +1486,41 @@ mod tests {
         let spans = statement_spans(text, Some(&MySqlDialect {}));
         assert_eq!(spans.len(), 1);
         assert_eq!(&text[spans[0].clone()], "SELECT `weird;name` FROM t");
+    }
+
+    #[test]
+    fn a_console_of_surrealql_keeps_blocks_and_transactions_whole() {
+        let function = "DEFINE FUNCTION fn::a() { LET $b = 1; RETURN $b; }";
+        let transaction = "BEGIN; CREATE a:1; CREATE a:2; COMMIT";
+        let text = format!("{function};\n{transaction};\nSELECT * FROM a // one; two");
+        let statements: Vec<&str> = statement_spans(&text, Some(&SurrealQlStatements))
+            .into_iter()
+            .map(|span| text[span].trim())
+            .collect();
+        assert_eq!(
+            statements,
+            [function, transaction, "SELECT * FROM a // one; two"]
+        );
+        assert!(
+            nested_queries_at("SELECT * FROM (SELECT 1)", 16, Some(&SurrealQlStatements))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_console_of_etcd_is_cut_at_the_end_of_every_line() {
+        let text = "get /a --prefix\nput /a/b 'one;\ntwo'\n# note; more\ndel /a/b";
+        assert_eq!(
+            statement_spans(text, Some(&EtcdCommands))
+                .into_iter()
+                .map(|span| text[span].trim())
+                .collect::<Vec<_>>(),
+            [
+                "get /a --prefix",
+                "put /a/b 'one;\ntwo'",
+                "# note; more\ndel /a/b"
+            ]
+        );
     }
 
     #[test]

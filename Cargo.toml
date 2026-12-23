@@ -1157,6 +1157,8 @@ proc-macro2 = { opt-level = 3 }
 # proc-macros end
 
 tree-sitter = { opt-level = 3 }
+# Without `debug = false` DuckDB is built with its assertions and self-checks.
+libduckdb-sys = { opt-level = 3, debug = false }
 taffy = { opt-level = 3 }
 resvg = { opt-level = 3 }
 wasmtime = { opt-level = 3 }
@@ -1210,6 +1212,9 @@ codegen-units = 1
 
 [profile.release.package]
 zed = { codegen-units = 16 }
+# Its build script takes any debug information for a debug build of DuckDB, whose
+# assertions and self-checks make it many times slower.
+libduckdb-sys = { debug = false }
 
 [profile.release-fast]
 inherits = "release"

@@ -2,7 +2,7 @@ use crate::store::{CliQueryOutput, DatabaseStore};
 use agent::{AgentTool, ToolCallEventStream, ToolInput, ToolPermissionContext};
 use agent_client_protocol::v2::schema as acp;
 use db_client::DatabaseDriver;
-use db_client::read_only::{Language, check_sql};
+use db_client::read_only::{Language, check_console_statement, check_sql};
 use gpui::{App, SharedString, Task};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -172,6 +172,26 @@ pub(crate) fn is_read_only_sql(sql: &str, driver: DatabaseDriver) -> bool {
 pub(crate) fn requires_confirmation(sql: &str, driver: DatabaseDriver) -> bool {
     if driver == DatabaseDriver::Neo4j {
         return db_client::neo4j::check_read_only(sql).is_err();
+    }
+    if driver == DatabaseDriver::Etcd {
+        return db_client::etcd::check_reads_only(sql).is_err();
+    }
+    if driver == DatabaseDriver::SurrealDb {
+        return db_client::surrealql::check_reads_only(sql).is_err();
+    }
+    if driver == DatabaseDriver::Kafka {
+        return db_client::kafka::check_read_only(sql).is_err();
+    }
+    let language = match driver {
+        DatabaseDriver::Databricks => Some(Language::Databricks),
+        DatabaseDriver::Oracle => Some(Language::Oracle),
+        DatabaseDriver::SapHana => Some(Language::SapHana),
+        DatabaseDriver::DuckDb => Some(Language::DuckDb),
+        DatabaseDriver::Couchbase => Some(Language::SqlPlusPlus),
+        _ => None,
+    };
+    if let Some(language) = language {
+        return check_console_statement(sql, language).is_err();
     }
     // Each has strings or comments that the reader of words below does not know.
     let language = match driver {

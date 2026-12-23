@@ -14,7 +14,7 @@ use workspace::{ModalView, StatusItemView, item::ItemHandle};
 
 use sqlparser::dialect::Dialect;
 
-use crate::sql_ast::dialect_for_driver;
+use crate::sql_ast::splitting_dialect_for_driver;
 use crate::store::{DatabaseStore, DatabaseStoreEvent};
 
 /// Splits `text` into individual SQL statements using the same quote/comment
@@ -77,7 +77,7 @@ impl DatabaseStore {
             .connections()
             .iter()
             .find(|connection| connection.config.id == id)
-            .and_then(|connection| dialect_for_driver(connection.config.driver));
+            .and_then(|connection| splitting_dialect_for_driver(connection.config.driver));
         let statements = split_sql_statements(&sql_text, dialect.as_deref());
         if statements.is_empty() {
             return None;
