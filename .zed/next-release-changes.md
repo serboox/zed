@@ -42,6 +42,9 @@
   it off.
 - Compare the rows of two open results, from any two connections, in the View
   menu of a result.
+- The dialog of a new connection finds a database by name, and its list and form
+  scroll separately.
+- A table that a script creates is no longer underlined as unknown further down.
 - PostgreSQL: rows can be edited by their primary key, views are listed, and a name
   without a schema is looked for in `public`.
 - MySQL: a user without a password can connect.

@@ -52,6 +52,7 @@ pub(crate) fn validate(
         return Vec::new();
     };
     let mut diagnostics = Vec::new();
+    let mut created = HashSet::default();
     for span in statement_spans(text, Some(dialect.as_ref())) {
         let Some(statement_text) = text.get(span.clone()) else {
             continue;
@@ -62,12 +63,16 @@ pub(crate) fn validate(
         match Parser::parse_sql(dialect.as_ref(), statement_text) {
             Ok(statements) => {
                 for statement in &statements {
+                    created.extend(created_table(statement));
                     check_semantics(
                         statement,
                         statement_text,
                         span.start,
                         default_database,
-                        schema,
+                        &WithCreated {
+                            schema,
+                            created: &created,
+                        },
                         &mut diagnostics,
                     );
                 }
@@ -361,6 +366,47 @@ fn check_semantics(
         check_qualified_column(statement, expr, &ctx, statement_text, statement_offset, out);
         std::ops::ControlFlow::Continue(())
     });
+}
+
+/// The table or view a statement makes, in lower case. It is not in the cache while
+/// the statement is written, nor for the statements after it.
+fn created_table(statement: &Statement) -> Option<String> {
+    let name = match statement {
+        Statement::CreateTable(create) => &create.name,
+        Statement::CreateView(create) => &create.name,
+        _ => return None,
+    };
+    Some(database_and_table(name).1.to_ascii_lowercase())
+}
+
+/// The schema as it is once the statements above have run.
+struct WithCreated<'a> {
+    schema: &'a dyn SchemaLookup,
+    created: &'a HashSet<String>,
+}
+
+impl WithCreated<'_> {
+    fn is_created(&self, table: &str) -> bool {
+        self.created.contains(&table.to_ascii_lowercase())
+    }
+}
+
+impl SchemaLookup for WithCreated<'_> {
+    fn table_has_column(&self, database: &str, table: &str, column: &str) -> bool {
+        self.schema.table_has_column(database, table, column)
+    }
+
+    fn has_schema_for_database(&self, database: &str) -> bool {
+        self.schema.has_schema_for_database(database)
+    }
+
+    fn table_exists(&self, database: &str, table: &str) -> bool {
+        self.is_created(table) || self.schema.table_exists(database, table)
+    }
+
+    fn has_columns_for_table(&self, database: &str, table: &str) -> bool {
+        !self.is_created(table) && self.schema.has_columns_for_table(database, table)
+    }
 }
 
 fn check_table_reference(
@@ -706,6 +752,23 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
         assert!(diagnostics[0].message.contains("db.missing"));
         assert_eq!(&text[diagnostics[0].range.clone()], "db.missing");
+    }
+
+    #[test]
+    fn a_table_that_the_text_itself_makes_is_no_unknown_table() {
+        let schema = FakeSchema::default().and_table("db", "orders", &["id"]);
+        let check = |text: &str| validate(text, DatabaseDriver::MySQL, Some("db"), &schema);
+        assert!(check("CREATE TABLE fresh AS SELECT * FROM orders").is_empty());
+        assert!(check("CREATE TABLE fresh (id INT); SELECT f.id FROM Fresh f").is_empty());
+        assert!(check("CREATE VIEW seen AS SELECT * FROM orders; SELECT * FROM seen").is_empty());
+        assert_eq!(
+            check("SELECT * FROM fresh; CREATE TABLE fresh (id INT)").len(),
+            1
+        );
+        assert_eq!(
+            check("CREATE TABLE fresh AS SELECT * FROM missing").len(),
+            1
+        );
     }
 
     #[test]

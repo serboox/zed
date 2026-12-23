@@ -6,14 +6,15 @@ use db_client::{
 };
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Render, Size,
-    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, point,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Render,
+    ScrollHandle, Size, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowOptions, point,
 };
 use platform_title_bar::PlatformTitleBar;
 use settings::Settings;
 use ui::{
-    Button, ButtonCommon, ButtonStyle, Checkbox, Icon, IconName, Label, LabelSize, ToggleState,
-    cyberpunk, prelude::*,
+    Button, ButtonCommon, ButtonStyle, Checkbox, Icon, IconName, Label, LabelSize, ScrollAxes,
+    Scrollbars, ToggleState, WithScrollbar, cyberpunk, prelude::*,
 };
 use util::ResultExt as _;
 use uuid::Uuid;
@@ -199,6 +200,10 @@ pub struct ConnectionView {
     focus_handle: FocusHandle,
     title: SharedString,
     selected_driver: DatabaseDriver,
+    /// Narrows the list of databases.
+    driver_filter_editor: Entity<Editor>,
+    driver_list_scroll: ScrollHandle,
+    form_scroll: ScrollHandle,
     label_editor: Entity<Editor>,
     host_editor: Entity<Editor>,
     port_editor: Entity<Editor>,
@@ -278,6 +283,7 @@ impl ConnectionView {
         };
 
         let focus_handle = cx.focus_handle();
+        let driver_filter_editor = make_editor(DRIVER_FILTER_PLACEHOLDER, "", window, cx);
         let label_editor = make_editor("Connection name (optional)", "", window, cx);
         let host_editor = make_editor("Host / IP", "127.0.0.1", window, cx);
         let port_editor = make_editor("Port", "3306", window, cx);
@@ -331,6 +337,9 @@ impl ConnectionView {
             focus_handle,
             title: "New Connection".into(),
             selected_driver: DatabaseDriver::MySQL,
+            driver_filter_editor,
+            driver_list_scroll: ScrollHandle::new(),
+            form_scroll: ScrollHandle::new(),
             label_editor,
             host_editor,
             port_editor,
@@ -520,6 +529,9 @@ impl ConnectionView {
             focus_handle,
             title: "Edit Connection".into(),
             selected_driver: config.driver,
+            driver_filter_editor: make_editor(DRIVER_FILTER_PLACEHOLDER, "", window, cx),
+            driver_list_scroll: scrolled_to(config.driver),
+            form_scroll: ScrollHandle::new(),
             label_editor,
             host_editor,
             port_editor,
@@ -1344,21 +1356,73 @@ impl Render for ConnectionView {
         let field_bg = colors.background;
         let divider = colors.border_variant;
 
+        let filter = Self::read_text(&self.driver_filter_editor, cx);
+        let drivers = drivers_matching(&filter);
         let sidebar = v_flex()
             .w(px(220.))
+            .h_full()
             .flex_none()
-            .gap_0p5()
-            .p_3()
             .border_r_1()
             .border_color(divider)
             .child(
-                Label::new("Databases")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
+                div().flex_none().px_3().pt_3().pb_1().child(
+                    h_flex()
+                        .debug_selector(|| "driver-filter".to_string())
+                        .w_full()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(field_border)
+                        .bg(field_bg)
+                        .child(
+                            Icon::new(IconName::MagnifyingGlass)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.driver_filter_editor.clone()),
+                        ),
+                ),
             )
-            .children(
-                DRIVERS_IN_THE_LIST
-                    .map(|driver| Self::render_driver_row(driver, selected_driver, cx)),
+            .child(
+                div()
+                    .debug_selector(|| "driver-list".to_string())
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .id("driver-list")
+                            .size_full()
+                            .gap_0p5()
+                            .px_3()
+                            .pb_3()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.driver_list_scroll)
+                            .when(drivers.is_empty(), |list| {
+                                list.child(
+                                    Label::new("No such database")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            })
+                            .children(drivers.into_iter().map(|driver| {
+                                Self::render_driver_row(driver, selected_driver, cx)
+                            })),
+                    )
+                    .custom_scrollbars(
+                        Scrollbars::always_visible(ScrollAxes::Vertical)
+                            .id("driver-list-scrollbar")
+                            .tracked_scroll_handle(&self.driver_list_scroll),
+                        window,
+                        cx,
+                    ),
             );
 
         let header = h_flex()
@@ -1370,7 +1434,8 @@ impl Render for ConnectionView {
             );
 
         let fields = v_flex()
-            .flex_1()
+            .w_full()
+            .flex_none()
             .gap_3()
             .p_4()
             .child(header)
@@ -1951,13 +2016,35 @@ impl Render for ConnectionView {
         // inside it reads as a window within a window, and the space between the
         // two borders is spent saying nothing. The list and the form are told
         // apart by the divider between them, which is what a divider is for.
-        let card = h_flex()
-            .w_full()
+        // Each side scrolls by itself: the list is longer than most windows, and
+        // the form must not leave with the row that was picked at its end.
+        let form = div()
+            .relative()
+            .h_full()
             .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .id("connection-form")
+                    .debug_selector(|| "connection-form".to_string())
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.form_scroll)
+                    .child(fields),
+            )
+            .custom_scrollbars(
+                Scrollbars::always_visible(ScrollAxes::Vertical)
+                    .id("connection-form-scrollbar")
+                    .tracked_scroll_handle(&self.form_scroll),
+                window,
+                cx,
+            );
+        let card = h_flex()
+            .size_full()
             .items_stretch()
             .bg(card_bg)
             .child(sidebar)
-            .child(fields);
+            .child(form);
 
         let body = div()
             .id("connection-view")
@@ -1966,9 +2053,7 @@ impl Render for ConnectionView {
             .key_context("ConnectionView")
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.close(window, cx)))
             .bg(page_bg)
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .child(card);
 
         // A window of its own gets a window's shell: a bar to drag it by and
@@ -2003,6 +2088,59 @@ impl Render for ConnectionView {
         )
         .into_any_element()
     }
+}
+
+const DRIVER_FILTER_PLACEHOLDER: &str = "Find a database…";
+
+/// Other names people look for a database by.
+fn other_names(driver: DatabaseDriver) -> &'static str {
+    match driver {
+        DatabaseDriver::PostgreSQL => "pg psql",
+        DatabaseDriver::SqlServer => "mssql azure microsoft",
+        DatabaseDriver::MongoDB => "documentdb atlas",
+        DatabaseDriver::Cassandra => "scylladb cql",
+        DatabaseDriver::Redshift => "aws",
+        DatabaseDriver::DynamoDb => "aws",
+        DatabaseDriver::BigQuery => "google gcp",
+        DatabaseDriver::Trino => "presto starburst",
+        DatabaseDriver::SingleStore => "memsql",
+        DatabaseDriver::Kafka => "redpanda",
+        DatabaseDriver::DuckDb => "parquet csv json",
+        _ => "",
+    }
+}
+
+/// The databases whose name holds what was typed, whatever its case and spaces, or
+/// else those that go by another name beginning with it.
+fn drivers_matching(typed: &str) -> Vec<DatabaseDriver> {
+    let plain = |text: &str| -> String {
+        text.chars()
+            .filter(|character| character.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let typed = plain(typed);
+    DRIVERS_IN_THE_LIST
+        .into_iter()
+        .filter(|driver| {
+            plain(&driver.to_string()).contains(&typed)
+                || other_names(*driver)
+                    .split_whitespace()
+                    .any(|name| name.starts_with(&typed))
+        })
+        .collect()
+}
+
+/// A list that opens with the database of the connection in sight.
+fn scrolled_to(driver: DatabaseDriver) -> ScrollHandle {
+    let scroll = ScrollHandle::new();
+    if let Some(row) = DRIVERS_IN_THE_LIST
+        .iter()
+        .position(|listed| *listed == driver)
+    {
+        scroll.scroll_to_item(row);
+    }
+    scroll
 }
 
 /// In the order the list has always had, and then the newer ones by family.
@@ -3059,7 +3197,7 @@ mod tests {
             let _ = window.draw(cx);
         });
         let form = window_cx
-            .debug_bounds("connection-view")
+            .debug_bounds("connection-form")
             .expect("the form is painted");
         let footer = window_cx
             .debug_bounds("connection-view-footer")
@@ -3108,6 +3246,90 @@ mod tests {
                  {painted:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_database_is_found_by_its_name_and_by_what_else_it_is_called() {
+        let found = |typed: &str| drivers_matching(typed);
+        assert_eq!(found(""), DRIVERS_IN_THE_LIST);
+        assert_eq!(found("sap"), [DatabaseDriver::SapHana]);
+        assert_eq!(found("sqlserver"), [DatabaseDriver::SqlServer]);
+        assert_eq!(found("mssql"), [DatabaseDriver::SqlServer]);
+        assert_eq!(found("scylla"), [DatabaseDriver::Cassandra]);
+        assert_eq!(found("presto"), [DatabaseDriver::Trino]);
+        assert!(found("db2").is_empty());
+    }
+
+    /// The list is longer than the window: what is at its end can be picked, and the
+    /// form stays where it is.
+    #[gpui::test]
+    async fn the_last_database_is_picked_without_losing_the_form(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let window = cx.add_window(ConnectionView::new);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(900.), px(560.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut cx);
+        let last = DRIVERS_IN_THE_LIST
+            .last()
+            .expect("the list is not empty")
+            .to_string();
+        let last_row: &'static str = format!("driver-row-{last}").leak();
+        let first_row: &'static str = format!("driver-row-{}", DRIVERS_IN_THE_LIST[0]).leak();
+        let list = cx.debug_bounds("driver-list").expect("the list is painted");
+        let first_field = cx.debug_bounds("field-Name").expect("the form is painted");
+        let wheel = |cx: &mut gpui::VisualTestContext, delta: f32| {
+            cx.simulate_mouse_move(list.center(), None, gpui::Modifiers::none());
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: list.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            });
+            draw(cx);
+        };
+        let is_in_sight = |cx: &mut gpui::VisualTestContext, row: &'static str| {
+            cx.debug_bounds(row).is_some_and(|row| {
+                row.top() >= list.top() && row.bottom() <= list.bottom() + px(1.)
+            })
+        };
+
+        assert!(is_in_sight(&mut cx, first_row));
+        assert!(
+            !is_in_sight(&mut cx, last_row),
+            "the list has to be too long"
+        );
+        wheel(&mut cx, -5_000.);
+        assert!(is_in_sight(&mut cx, last_row), "the end is reached");
+        let row = cx.debug_bounds(last_row).expect("the last row");
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        draw(&mut cx);
+        window
+            .read_with(&cx, |view, _| {
+                assert_eq!(view.selected_driver.to_string(), last)
+            })
+            .expect("the window is open");
+        assert_eq!(
+            cx.debug_bounds("field-Name").map(|field| field.origin),
+            Some(first_field.origin),
+            "the form has not moved"
+        );
+        wheel(&mut cx, 5_000.);
+        assert!(is_in_sight(&mut cx, first_row), "and so is the beginning");
+
+        let filter = cx.debug_bounds("driver-filter").expect("the filter");
+        cx.simulate_click(filter.center(), gpui::Modifiers::none());
+        cx.simulate_input("duck");
+        draw(&mut cx);
+        assert!(is_in_sight(&mut cx, "driver-row-DuckDB"));
+        assert!(cx.debug_bounds(first_row).is_none(), "the others are gone");
     }
 
     #[test]
