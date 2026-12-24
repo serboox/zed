@@ -1052,9 +1052,10 @@ impl crate::sql_binder::SchemaLookup for ActiveConnection {
     }
 
     fn table_exists(&self, database: &str, table: &str) -> bool {
-        self.expanded_databases
-            .get(database)
-            .is_some_and(|tables| tables.iter().any(|t| t.name.eq_ignore_ascii_case(table)))
+        let tables = self.expanded_databases.get(database);
+        let views = self.db_views.get(database);
+        tables.is_some_and(|tables| tables.iter().any(|t| t.name.eq_ignore_ascii_case(table)))
+            || views.is_some_and(|views| views.iter().any(|v| v.eq_ignore_ascii_case(table)))
     }
 
     fn has_columns_for_table(&self, database: &str, table: &str) -> bool {
@@ -3381,7 +3382,8 @@ const SQL_VALIDATOR_SERVER_ID: language::LanguageServerId =
 /// (three levels of subqueries, two derived tables, an `INSERT ... ON
 /// DUPLICATE KEY UPDATE`) -- trivial next to this window, and only ever
 /// matters once typing pauses.
-const SQL_VALIDATION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const SQL_VALIDATION_DEBOUNCE: std::time::Duration =
+    std::time::Duration::from_millis(500);
 
 /// Revalidates `editor`'s buffer against the cached schema whenever it is
 /// edited, debounced so a validation pass never runs mid-keystroke. Reads
@@ -3447,11 +3449,12 @@ async fn run_sql_validation(
     }) else {
         return;
     };
-    apply_sql_diagnostics(&buffer, diagnostics, cx).await;
+    apply_sql_diagnostics(&buffer, SQL_VALIDATOR_SERVER_ID, diagnostics, cx);
 }
 
-async fn apply_sql_diagnostics(
+pub(crate) fn apply_sql_diagnostics(
     buffer: &Entity<Buffer>,
+    server_id: language::LanguageServerId,
     diagnostics: Vec<crate::sql_validator::SqlDiagnostic>,
     cx: &mut AsyncApp,
 ) {
@@ -3481,7 +3484,7 @@ async fn apply_sql_diagnostics(
             })
             .collect();
         let diagnostic_set = language::DiagnosticSet::new(entries, &snapshot);
-        buffer.update_diagnostics(SQL_VALIDATOR_SERVER_ID, diagnostic_set, cx);
+        buffer.update_diagnostics(server_id, diagnostic_set, cx);
     });
 }
 

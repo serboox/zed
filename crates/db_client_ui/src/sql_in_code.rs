@@ -1,15 +1,19 @@
+use std::cell::RefCell;
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collections::{HashMap, HashSet};
-use db_client::{ConnectionId, DatabaseDriver, QueryLanguage};
+use db_client::{ConnectionId, DatabaseDriver, QueryLanguage, TableInfo};
 use editor::{CompletionContext, Editor, GotoDefinitionKind, RenameTarget, SemanticsProvider};
 use futures::future::Shared;
-use gpui::{App, Entity, SharedString, Task, WeakEntity, Window};
+use gpui::{
+    App, AppContext as _, AsyncApp, Context, Entity, SharedString, Task, WeakEntity, Window,
+};
 use language::{
-    Anchor, Bias, Buffer, BufferId, BufferRow, BufferSnapshot, Language, LanguageServerId,
-    PointUtf16, ToOffset as _,
+    Anchor, Bias, Buffer, BufferEvent, BufferId, BufferRow, BufferSnapshot, Language,
+    LanguageServerId, PointUtf16, ToOffset as _,
 };
 use project::lsp_command::SignatureHelp;
 use project::lsp_store::{BufferSemanticTokens, CacheInlayHints};
@@ -18,9 +22,15 @@ use project::{
     InlayHint, InvalidationStrategy, LocationLink, Project, ProjectTransaction,
 };
 
-use crate::panel::{DbSemanticsProvider, LinksOpenIn, statement_bounds_at_offset};
+use crate::panel::{
+    DbSemanticsProvider, LinksOpenIn, SQL_VALIDATION_DEBOUNCE, apply_sql_diagnostics,
+    statement_bounds_at_offset,
+};
+use crate::sql_binder::SchemaLookup;
 use crate::sql_completion_provider::{complete_sql, parse_table_refs, resolve_connection};
+use crate::sql_validator::{SqlDiagnostic, tables_created_in, unknown_names};
 use crate::store::{ActiveConnection, ConnectionStatus, DatabaseStore};
+use util::ResultExt as _;
 
 pub(crate) fn init(cx: &mut App) {
     let last_asked = Arc::new(LastAsked::default());
@@ -31,7 +41,8 @@ pub(crate) fn init(cx: &mut App) {
         cx,
     );
     cx.observe_new(
-        move |editor: &mut Editor, _window: Option<&mut Window>, _cx| {
+        move |editor: &mut Editor, _window: Option<&mut Window>, cx| {
+            watch_names(editor, cx);
             let (Some(rest), Some(project)) = (editor.semantics_provider(), editor.project())
             else {
                 return;
@@ -73,16 +84,7 @@ fn sql_around(snapshot: &BufferSnapshot, offset: usize) -> Option<String> {
     }
     let from = snapshot.clip_offset(offset.saturating_sub(1), Bias::Left);
     let to = snapshot.clip_offset((offset + 1).min(snapshot.len()), Bias::Right);
-    let pieces = snapshot
-        .syntax_layers_for_range(from..to, false)
-        .filter(|layer| is_sql(layer.language))
-        .map(|layer| match layer.included_sub_ranges {
-            Some(pieces) => pieces
-                .iter()
-                .map(|piece| piece.start.to_offset(snapshot)..piece.end.to_offset(snapshot))
-                .collect::<Vec<_>>(),
-            None => vec![layer.node().byte_range()],
-        })
+    let pieces = pieces_of_sql(snapshot, from..to)
         // A cursor at the very end of a string is still in it.
         .find(|pieces| {
             pieces
@@ -91,7 +93,32 @@ fn sql_around(snapshot: &BufferSnapshot, offset: usize) -> Option<String> {
         })?;
 
     let text = snapshot.text();
-    let mut alone = String::with_capacity(text.len());
+    let mut alone = put_together(&text, &pieces)?;
+    let rest = text.get(alone.len()..)?;
+    push_blank(&mut alone, rest, " ");
+    Some(alone)
+}
+
+/// The ranges that each piece of SQL in the strings of a program is written in.
+fn pieces_of_sql(
+    snapshot: &BufferSnapshot,
+    range: Range<usize>,
+) -> impl Iterator<Item = Vec<Range<usize>>> {
+    snapshot
+        .syntax_layers_for_range(range, false)
+        .filter(|layer| is_sql(layer.language))
+        .map(|layer| match layer.included_sub_ranges {
+            Some(pieces) => pieces
+                .iter()
+                .map(|piece| piece.start.to_offset(snapshot)..piece.end.to_offset(snapshot))
+                .collect::<Vec<_>>(),
+            None => vec![layer.node().byte_range()],
+        })
+}
+
+/// The SQL of some pieces with the text before them blanked out, up to where it ends.
+fn put_together(text: &str, pieces: &[Range<usize>]) -> Option<String> {
+    let mut alone = String::with_capacity(pieces.last()?.end);
     let mut open_quote = None;
     for piece in pieces {
         let between = text.get(alone.len()..piece.start)?;
@@ -101,7 +128,7 @@ fn sql_around(snapshot: &BufferSnapshot, offset: usize) -> Option<String> {
             let is_a_name = !alone.trim().is_empty();
             push_blank(&mut alone, between, if is_a_name { "_" } else { " " });
         }
-        alone.push_str(text.get(piece)?);
+        alone.push_str(text.get(piece.clone())?);
     }
     // The last thing in a string may be an escape: the quote after a name.
     let rest = text.get(alone.len()..)?;
@@ -111,9 +138,7 @@ fn sql_around(snapshot: &BufferSnapshot, offset: usize) -> Option<String> {
     })
     .last()
     .unwrap_or_default();
-    let (escapes, rest) = rest.split_at_checked(escapes)?;
-    push_escapes(&mut alone, escapes, &mut open_quote);
-    push_blank(&mut alone, rest, " ");
+    push_escapes(&mut alone, rest.get(..escapes)?, &mut open_quote);
     Some(alone)
 }
 
@@ -190,17 +215,7 @@ fn schema_of(store: &DatabaseStore, sql: &str, last_asked: &LastAsked) -> Option
     let mut best: Option<((usize, bool, bool, bool), Schema)> = None;
     for conn in store.connections().iter().filter(|conn| speaks_sql(conn)) {
         for (database, tables) in &conn.expanded_databases {
-            let known = named
-                .iter()
-                .filter(|(schema, name)| {
-                    schema
-                        .as_ref()
-                        .is_none_or(|schema| schema.eq_ignore_ascii_case(database))
-                        && tables
-                            .iter()
-                            .any(|table| table.name.eq_ignore_ascii_case(name))
-                })
-                .count();
+            let known = how_many_are_in(&named, database, tables);
             let was_asked = last_asked
                 .as_ref()
                 .is_some_and(|(id, last)| *id == conn.config.id && last == database);
@@ -247,6 +262,359 @@ fn schema_of(store: &DatabaseStore, sql: &str, last_asked: &LastAsked) -> Option
         driver: conn.config.driver,
         database,
     })
+}
+
+/// Marks what the SQL in the code of an editor names and what none of the schemas it can
+/// be about has.
+const NAMES_SERVER_ID: LanguageServerId = LanguageServerId(usize::MAX - 1102);
+
+/// More schemas with the same tables than this are not asked.
+const MOST_SCHEMAS: usize = 8;
+
+/// A piece of SQL in a program, as it is told apart from the text around it.
+struct SqlInAString {
+    starts_at: usize,
+    sql: String,
+    /// What of it is written there as it is read. The rest is put in when the program runs.
+    written: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+struct NamesOfAnEditor {
+    /// What was found in each statement, for as long as the schemas stay as they are.
+    found: HashMap<String, Vec<SqlDiagnostic>>,
+    schemas: u64,
+    created: HashSet<String>,
+    is_marked: bool,
+    looking: Option<Task<()>>,
+}
+
+fn watch_names(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let Some(buffer) = editor
+        .buffer()
+        .read(cx)
+        .as_singleton()
+        .filter(|_| editor.mode().is_full())
+    else {
+        return;
+    };
+    let names = Rc::new(RefCell::new(NamesOfAnEditor::default()));
+    let look = {
+        let buffer = buffer.downgrade();
+        move |cx: &mut App| {
+            let looking = cx.spawn({
+                let (buffer, names) = (buffer.clone(), Rc::downgrade(&names));
+                async move |cx| {
+                    cx.background_executor()
+                        .timer(SQL_VALIDATION_DEBOUNCE)
+                        .await;
+                    if let (Some(buffer), Some(names)) = (buffer.upgrade(), names.upgrade()) {
+                        mark_unknown_names(&buffer, &names, cx).await;
+                    }
+                }
+            });
+            names.borrow_mut().looking = Some(looking);
+        }
+    };
+    look(cx);
+    if let Some(store) = DatabaseStore::global(cx) {
+        let look = look.clone();
+        cx.observe(&store, move |_, _, cx| look(cx)).detach();
+    }
+    cx.subscribe(&buffer, move |_, _, event, cx| {
+        if matches!(event, BufferEvent::Edited { .. } | BufferEvent::Reparsed) {
+            look(cx);
+        }
+    })
+    .detach();
+}
+
+async fn mark_unknown_names(
+    buffer: &Entity<Buffer>,
+    names: &RefCell<NamesOfAnEditor>,
+    cx: &mut AsyncApp,
+) {
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let version = snapshot.version().clone();
+    let reading = cx.background_spawn(async move {
+        let strings = sql_in_strings(&snapshot);
+        let created: HashSet<String> = strings
+            .iter()
+            .filter(|one| may_create_tables(&one.sql))
+            .flat_map(|one| tables_created_in(&one.sql, DatabaseDriver::MySQL))
+            .collect();
+        (strings, created)
+    });
+    let (strings, created) = reading.await;
+    let Some(store) = cx.update(|cx| DatabaseStore::global(cx)) else {
+        return;
+    };
+    let schemas = store.read_with(cx, |store, _| what_is_known(store));
+    if names.borrow().schemas != schemas || names.borrow().created != created {
+        let mut names = names.borrow_mut();
+        names.schemas = schemas;
+        names.created = created.clone();
+        names.found.clear();
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut still_there = HashMap::default();
+    for one in strings {
+        let known = names.borrow_mut().found.remove(&one.sql);
+        let is_known = known.is_some();
+        let found = known.unwrap_or_else(|| {
+            store.read_with(cx, |store, _| {
+                unknown_in_every_schema(store, &one, &created)
+            })
+        });
+        diagnostics.extend(found.iter().cloned().map(|mut diagnostic| {
+            diagnostic.range.start += one.starts_at;
+            diagnostic.range.end += one.starts_at;
+            diagnostic
+        }));
+        still_there.insert(one.sql, found);
+        if !is_known {
+            // A file full of statements must not hold up a frame.
+            smol::future::yield_now().await;
+        }
+    }
+    names.borrow_mut().found = still_there;
+    let is_as_it_was = buffer.read_with(cx, |buffer, _| buffer.version() == version);
+    let was_marked = names.borrow().is_marked;
+    if is_as_it_was && (was_marked || !diagnostics.is_empty()) {
+        names.borrow_mut().is_marked = !diagnostics.is_empty();
+        apply_sql_diagnostics(buffer, NAMES_SERVER_ID, diagnostics, cx);
+    }
+}
+
+fn may_create_tables(sql: &str) -> bool {
+    sql.split(|letter: char| !letter.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("create") || word.eq_ignore_ascii_case("into"))
+}
+
+fn sql_in_strings(snapshot: &BufferSnapshot) -> Vec<SqlInAString> {
+    if snapshot.len() > LONGEST_TEXT_READ || snapshot.language().is_none_or(is_sql) {
+        return Vec::new();
+    }
+    let text = snapshot.text();
+    let is_php = snapshot
+        .language()
+        .is_some_and(|language| language.name().as_ref() == "PHP");
+    pieces_of_sql(snapshot, 0..snapshot.len())
+        .filter_map(|pieces| {
+            let starts_at = pieces.first()?.start;
+            let written: Vec<Range<usize>> = pieces
+                .iter()
+                .map(|piece| piece.start - starts_at..piece.end - starts_at)
+                .collect();
+            let mut sql = put_together(text.get(starts_at..)?, &written)?;
+            let ends_at = starts_at + sql.len();
+            if goes_on(&text, ends_at, is_php) || is_added_to(&text, starts_at) {
+                if sql.ends_with(is_of_a_word) {
+                    // What is put behind it may be the rest of a name, or one more table.
+                    return None;
+                }
+                // It stands where a name can: for a value, or for one more table.
+                sql.push_str("__");
+            }
+            let has_half_a_name = pieces.windows(2).any(|pair| {
+                let between = text.get(pair[0].end..pair[1].start).unwrap_or_default();
+                let ends = text.get(pair[0].clone()).unwrap_or_default();
+                let begins = text.get(pair[1].clone()).unwrap_or_default();
+                !between.starts_with('\\')
+                    && (ends.ends_with(is_of_a_word) || begins.starts_with(is_of_a_word))
+            });
+            if has_half_a_name {
+                return None;
+            }
+            Some(SqlInAString {
+                starts_at,
+                sql: with_values_for_placeholders(sql),
+                written,
+            })
+        })
+        .collect()
+}
+
+fn is_of_a_word(letter: char) -> bool {
+    letter.is_alphanumeric() || letter == '_'
+}
+
+/// Whether a program puts something behind the SQL that ends at a place: a value in the
+/// string itself, or another string.
+fn goes_on(text: &str, ends_at: usize, is_php: bool) -> bool {
+    let rest = text.get(ends_at..).unwrap_or_default();
+    if rest.starts_with(['{', '$', '#', '\\']) {
+        return true;
+    }
+    let behind = rest.trim_start_matches(['"', '\'', '`']).trim_start();
+    let another = behind.trim_start_matches(|letter: char| letter.is_ascii_alphabetic());
+    let is_another_string =
+        behind.len() - another.len() <= 2 && another.starts_with(['"', '\'', '`']);
+    let out_of_brackets =
+        behind.trim_start_matches(|letter: char| letter == ')' || letter.is_whitespace());
+    out_of_brackets.starts_with('+') || is_php && behind.starts_with('.') || is_another_string
+}
+
+/// Whether the string that some SQL begins in goes to a variable that more is added to.
+fn is_added_to(text: &str, starts_at: usize) -> bool {
+    let before = text.get(..starts_at).unwrap_or_default();
+    let before = before.trim_end_matches(|letter: char| {
+        letter.is_ascii_alphabetic() || matches!(letter, '"' | '\'' | '`' | '@' | '$')
+    });
+    let before = before.trim_end_matches(|letter: char| letter.is_whitespace() || letter == '(');
+    let Some(assigned) = before.strip_suffix('=') else {
+        return false;
+    };
+    let assigned = assigned.trim_end_matches([':', '+', ' ', '\t']);
+    let name_starts_at = assigned
+        .rfind(|letter: char| !letter.is_alphanumeric() && letter != '_')
+        .map_or(0, |at| {
+            let letter = assigned.get(at..).and_then(|rest| rest.chars().next());
+            at + letter.map_or(1, char::len_utf8)
+        });
+    let name = assigned.get(name_starts_at..).unwrap_or_default();
+    if name.is_empty() {
+        return false;
+    }
+    text.match_indices(name).any(|(at, _)| {
+        let rest = text.get(at + name.len()..).unwrap_or_default();
+        let before = text.get(..at).unwrap_or_default();
+        if before.ends_with(is_of_a_word) || rest.starts_with(is_of_a_word) {
+            return false;
+        }
+        let rest = rest.trim_start();
+        rest.starts_with("+=")
+            || rest.starts_with(".=")
+            || rest
+                .strip_prefix('=')
+                .and_then(|rest| rest.trim_start().strip_prefix(name))
+                .is_some_and(|rest| rest.trim_start().starts_with('+'))
+    })
+}
+
+/// `%s` and `%(id)s` as strings of the same length: they stand for a value, and no dialect
+/// reads them.
+fn with_values_for_placeholders(sql: String) -> String {
+    static PLACEHOLDER: LazyLock<Option<regex::Regex>> =
+        LazyLock::new(|| regex::Regex::new(r"%(?:\(\w+\))?[sdifvq]\b").log_err());
+    let Some(pattern) = PLACEHOLDER.as_ref().filter(|_| sql.contains('%')) else {
+        return sql;
+    };
+    pattern
+        .replace_all(&sql, |found: &regex::Captures| {
+            let length = found.get(0).map_or(0, |whole| whole.len());
+            format!("'{}'", "x".repeat(length.saturating_sub(2)))
+        })
+        .into_owned()
+}
+
+/// Tells the schemas apart from what they were before.
+fn what_is_known(store: &DatabaseStore) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for conn in store.connections() {
+        conn.config.id.hash(&mut hasher);
+        for (database, tables) in &conn.expanded_databases {
+            database.hash(&mut hasher);
+            for table in tables {
+                table.name.hash(&mut hasher);
+            }
+        }
+        for (database, views) in &conn.db_views {
+            (database, views).hash(&mut hasher);
+        }
+        for (table, columns) in &conn.expanded_tables {
+            // Columns that are read again are kept in another place.
+            (table, Arc::as_ptr(columns).addr(), columns.len()).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// A schema that says of no table that it is missing while its views are not read.
+struct SchemaWithItsViews<'a>(&'a ActiveConnection);
+
+impl SchemaLookup for SchemaWithItsViews<'_> {
+    fn table_has_column(&self, database: &str, table: &str, column: &str) -> bool {
+        self.0.table_has_column(database, table, column)
+    }
+
+    fn has_schema_for_database(&self, database: &str) -> bool {
+        self.0.db_views.contains_key(database) && self.0.has_schema_for_database(database)
+    }
+
+    fn table_exists(&self, database: &str, table: &str) -> bool {
+        self.0.table_exists(database, table)
+    }
+
+    fn has_columns_for_table(&self, database: &str, table: &str) -> bool {
+        self.0.has_columns_for_table(database, table)
+    }
+}
+
+/// What a statement names and none of the schemas that have the most of its tables has.
+/// Nothing says which of them the program uses.
+fn unknown_in_every_schema(
+    store: &DatabaseStore,
+    one: &SqlInAString,
+    created: &HashSet<String>,
+) -> Vec<SqlDiagnostic> {
+    let named = tables_named_in(&one.sql);
+    let mut schemas: Vec<(usize, &ActiveConnection, &String)> = Vec::new();
+    for conn in store.connections().iter().filter(|conn| speaks_sql(conn)) {
+        for (database, tables) in &conn.expanded_databases {
+            schemas.push((how_many_are_in(&named, database, tables), conn, database));
+        }
+    }
+    let most = schemas.iter().map(|(known, ..)| *known).max().unwrap_or(0);
+    schemas.retain(|(known, ..)| *known == most);
+    if most == 0 || schemas.len() > MOST_SCHEMAS {
+        return Vec::new();
+    }
+    let mut unknown: Option<Vec<SqlDiagnostic>> = None;
+    for (_, conn, database) in schemas {
+        let mut found = unknown_names(
+            &one.sql,
+            conn.config.driver,
+            Some(database),
+            &SchemaWithItsViews(conn),
+            created,
+        );
+        found.retain(|diagnostic| {
+            one.written.iter().any(|piece| {
+                piece.start <= diagnostic.range.start && diagnostic.range.end <= piece.end
+            })
+        });
+        if let Some(unknown) = &mut unknown {
+            unknown.retain(|one| found.iter().any(|other| other.range == one.range));
+        } else {
+            unknown = Some(found);
+        }
+        if unknown.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
+    }
+    let mut unknown = unknown.unwrap_or_default();
+    unknown.dedup_by(|one, other| one.range == other.range);
+    unknown
+}
+
+fn how_many_are_in(
+    named: &[(Option<String>, String)],
+    database: &str,
+    tables: &[TableInfo],
+) -> usize {
+    named
+        .iter()
+        .filter(|(schema, name)| {
+            schema
+                .as_ref()
+                .is_none_or(|schema| schema.eq_ignore_ascii_case(database))
+                && tables
+                    .iter()
+                    .any(|table| table.name.eq_ignore_ascii_case(name))
+        })
+        .count()
 }
 
 fn speaks_sql(conn: &ActiveConnection) -> bool {
@@ -695,7 +1063,7 @@ mod tests {
     use db_client::provider::DbProvider;
     use db_client::schema::{ColumnInfo, DatabaseInfo, QueryResult, TableInfo, TableKind};
     use editor::MultiBufferOffset;
-    use gpui::{AppContext as _, Focusable as _, TestAppContext, VisualTestContext};
+    use gpui::{Focusable as _, TestAppContext, VisualTestContext};
     use language::LanguageRegistry;
     use settings::SettingsStore;
     use workspace::{MultiWorkspace, OpenOptions};
@@ -795,6 +1163,11 @@ mod tests {
                         })
                         .collect(),
                 );
+                let views = match database {
+                    "shop" => vec!["active_users".to_string()],
+                    _ => Vec::new(),
+                };
+                conn.db_views.insert(database.to_string(), views);
                 for (table, columns) in tables {
                     let columns: Vec<ColumnInfo> = columns
                         .iter()
@@ -947,6 +1320,14 @@ mod tests {
         text: &str,
         cx: &mut TestAppContext,
     ) -> (gpui::WindowHandle<Editor>, Entity<Buffer>, Entity<Project>) {
+        an_editor_of("go", text, cx).await
+    }
+
+    async fn an_editor_of(
+        language: &str,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> (gpui::WindowHandle<Editor>, Entity<Buffer>, Entity<Project>) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -957,12 +1338,222 @@ mod tests {
         let (store, _) = two_schemas(cx);
         cx.update(|cx| cx.set_global(GlobalDatabaseStore(store)));
         let project = Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
-        let buffer = code("go", text, cx);
+        let buffer = code(language, text, cx);
         let window = cx.add_window({
             let (buffer, project) = (buffer.clone(), project.clone());
             |window, cx| Editor::for_buffer(buffer, Some(project), window, cx)
         });
         (window, buffer, project)
+    }
+
+    /// What is marked in a file, once nothing is typed any more.
+    fn marked(buffer: &Entity<Buffer>, cx: &mut TestAppContext) -> Vec<(String, String)> {
+        for _ in 0..2 {
+            cx.executor().advance_clock(SQL_VALIDATION_DEBOUNCE * 2);
+            cx.run_until_parked();
+        }
+        buffer.read_with(cx, |buffer, _| {
+            let snapshot = buffer.snapshot();
+            snapshot
+                .diagnostics_in_range::<_, usize>(0..snapshot.len(), false)
+                .map(|entry| {
+                    let text = snapshot.text_for_range(entry.range).collect();
+                    (text, entry.diagnostic.message.to_string())
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn unknown_names_are_marked_in_the_sql_of_a_program(cx: &mut TestAppContext) {
+        let column = |name: &str, table: &str| {
+            (
+                name.to_string(),
+                format!("Unknown column `{name}` in `{table}`"),
+            )
+        };
+        let go = |sql: &str| format!("package a\n\nvar q = `{sql}`\n");
+        for (language, text, found) in [
+            // Beside a table that is known, one that is not is named. Its columns may be any.
+            (
+                "go",
+                go("SELECT nme FROM users JOIN elsewhere ON true"),
+                vec![(
+                    "elsewhere".to_string(),
+                    "Unknown table `shop.elsewhere`".to_string(),
+                )],
+            ),
+            (
+                "go",
+                go("SELECT id FROM orders WHERE id IN (SELECT seen_id FROM elsewhere)"),
+                vec![(
+                    "elsewhere".to_string(),
+                    "Unknown table `shop.elsewhere`".to_string(),
+                )],
+            ),
+            // Both schemas have `users`, and one of them has `seen`.
+            (
+                "go",
+                go("SELECT nme, name, seen FROM users"),
+                vec![column("nme", "users")],
+            ),
+            (
+                "go",
+                go("SELECT o.totl, o.id FROM orders o JOIN users u ON u.id = o.id"),
+                vec![("totl".to_string(), "Unknown column `o.totl`".to_string())],
+            ),
+            (
+                "go",
+                go("SELECT total FROM ordrs JOIN users u ON u.id = 1"),
+                vec![(
+                    "ordrs".to_string(),
+                    "Unknown table `shop.ordrs`".to_string(),
+                )],
+            ),
+            (
+                "go",
+                go("INSERT INTO orders (id, totl) VALUES (?, ?)"),
+                vec![column("totl", "orders")],
+            ),
+            (
+                "go",
+                go("UPDATE orders SET totl = 1 WHERE idd = 2 AND id = 3"),
+                vec![column("totl", "orders"), column("idd", "orders")],
+            ),
+            (
+                "go",
+                go("DELETE FROM orders WHERE idd = 2"),
+                vec![column("idd", "orders")],
+            ),
+            (
+                "python",
+                "q = \"SELECT total FROM orders WHERE id = %s AND idd = %(value)s\"\n".to_string(),
+                vec![column("idd", "orders")],
+            ),
+            (
+                "python",
+                "q = f\"SELECT id, totl FROM orders WHERE id = {value} AND id > {other}\"\n"
+                    .to_string(),
+                vec![column("totl", "orders")],
+            ),
+        ] {
+            let (_window, buffer, _project) = an_editor_of(language, &text, cx).await;
+            assert_eq!(marked(&buffer, cx), found, "{text}");
+        }
+    }
+
+    #[gpui::test]
+    async fn what_may_be_right_is_not_marked(cx: &mut TestAppContext) {
+        for (language, text) in [
+            ("go", "SELECT a, b FROM nowhere"),
+            (
+                "go",
+                "SELECT total AS sum_of FROM orders GROUP BY sum_of ORDER BY sum_of",
+            ),
+            (
+                "go",
+                "SELECT TIMESTAMPDIFF(MINUTE, id, total), total + INTERVAL 1 DAY FROM orders",
+            ),
+            (
+                "go",
+                "WITH late AS (SELECT id AS x FROM orders) SELECT x FROM late",
+            ),
+            ("go", "SELECT nme FROM users WHERE"),
+            (
+                "go",
+                "CREATE TEMPORARY TABLE ids (x int); SELECT x FROM ids JOIN users ON users.id = x",
+            ),
+            ("go", "SELECT id FROM users JOIN active_users ON true"),
+            ("go", "SELECT renamed FROM users AS u(renamed)"),
+            ("go", "SELECT u, users FROM users u"),
+            ("python", "SELECT extra FROM users {join}"),
+            ("python", "SELECT {columns} FROM orders ORDER BY late"),
+            ("python", "SELECT %s FROM orders ORDER BY late"),
+            ("python", "SELECT id FROM {table} WHERE nme = 1"),
+            ("python", "SELECT id FROM orders_{year} JOIN users ON true"),
+        ] {
+            let text = match language {
+                "go" => format!("package a\n\nvar q = `{text}`\n"),
+                _ => format!("q = f\"{text}\"\n"),
+            };
+            let (_window, buffer, _project) = an_editor_of(language, &text, cx).await;
+            assert_eq!(marked(&buffer, cx), [], "{text}");
+        }
+        for (language, text) in [
+            (
+                "go",
+                "package a\n\nvar q = \"SELECT extra FROM users \" + join\n",
+            ),
+            (
+                "go",
+                "package a\n\nfunc f() {\n\tq := `SELECT extra FROM users`\n\tq = q + join\n}\n",
+            ),
+            (
+                "python",
+                "q = \"SELECT extra FROM users\"\nif more:\n    q += \" JOIN extras USING (id)\"\n",
+            ),
+            (
+                "python",
+                "q = (\"SELECT extra FROM users \"\n     f\"JOIN extras USING (id)\")\n",
+            ),
+            (
+                "python",
+                "q = \"SELECT extra FROM users u\"\nq += \" JOIN extras USING (id)\"\n",
+            ),
+            (
+                "python",
+                "q = (\"SELECT extra FROM users \") + \"JOIN extras USING (id)\"\n",
+            ),
+        ] {
+            let (_window, buffer, _project) = an_editor_of(language, text, cx).await;
+            assert_eq!(marked(&buffer, cx), [], "{text}");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_mark_goes_when_the_name_or_the_schema_is_right(cx: &mut TestAppContext) {
+        let text = "package a\n\nvar q = `SELECT nme FROM orders`\n";
+        let (_window, buffer, _project) = an_editor(text, cx).await;
+        assert_eq!(marked(&buffer, cx).len(), 1);
+
+        let at = text.find("nme").expect("it is written");
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(at..at + 3, "total")], None, cx);
+        });
+        assert_eq!(marked(&buffer, cx), []);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(at..at + 5, "price")], None, cx);
+        });
+        assert_eq!(marked(&buffer, cx).len(), 1);
+
+        // A table that the program makes hides the one of the schema.
+        let made = "var made = `CREATE TEMPORARY TABLE orders (price int)`\n";
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(buffer.len()..buffer.len(), made)], None, cx);
+        });
+        assert_eq!(marked(&buffer, cx), []);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(buffer.len() - made.len()..buffer.len(), "")], None, cx);
+        });
+        assert_eq!(marked(&buffer, cx).len(), 1);
+
+        let store = cx
+            .update(|cx| DatabaseStore::global(cx))
+            .expect("the store is there");
+        store.update(cx, |store, cx| {
+            for conn in store.connections.iter_mut() {
+                let orders = ("shop".to_string(), "orders".to_string());
+                if let Some(columns) = conn.expanded_tables.remove(&orders) {
+                    let mut columns = columns.to_vec();
+                    let mut price = columns[0].clone();
+                    price.name = "price".to_string();
+                    columns.push(price);
+                    conn.expanded_tables.insert(orders, columns.into());
+                }
+            }
+            cx.notify();
+        });
+        assert_eq!(marked(&buffer, cx), []);
     }
 
     #[gpui::test]

@@ -3,7 +3,8 @@ use std::ops::Range;
 use collections::HashSet;
 use db_client::DatabaseDriver;
 use sqlparser::ast::{
-    Expr, ObjectName, Query, SetExpr, Spanned, Statement, TableFactor, visit_expressions,
+    AssignmentTarget, Expr, FromTable, Ident, ObjectName, Query, SelectItem, SetExpr, Spanned,
+    Statement, TableFactor, TableObject, TableWithJoins, Visit as _, Visitor, visit_expressions,
     visit_relations,
 };
 use sqlparser::parser::{Parser, ParserError};
@@ -104,6 +105,69 @@ pub(crate) fn validate(
         }
     }
     diagnostics
+}
+
+/// The tables and the columns that SQL in a program names and that its schema does not
+/// have, where `created` are the tables that the program makes itself.
+///
+/// What does not parse says nothing: a program puts its statements together from parts.
+pub(crate) fn unknown_names(
+    text: &str,
+    driver: DatabaseDriver,
+    default_database: Option<&str>,
+    schema: &dyn SchemaLookup,
+    created: &HashSet<String>,
+) -> Vec<SqlDiagnostic> {
+    let schema = WithCreated { schema, created };
+    let mut found = Vec::new();
+    for (span, statements) in statements_in(text, driver) {
+        let statement_text = text.get(span.clone()).unwrap_or_default();
+        for statement in &statements {
+            check_semantics(
+                statement,
+                statement_text,
+                span.start,
+                default_database,
+                &schema,
+                &mut found,
+            );
+            check_bare_columns(
+                statement,
+                statement_text,
+                span.start,
+                default_database,
+                &schema,
+                &mut found,
+            );
+        }
+    }
+    found
+}
+
+/// The tables and the views that some SQL makes, in lower case.
+pub(crate) fn tables_created_in(text: &str, driver: DatabaseDriver) -> HashSet<String> {
+    statements_in(text, driver)
+        .iter()
+        .flat_map(|(_, statements)| statements)
+        .filter_map(created_table)
+        .collect()
+}
+
+fn statements_in(text: &str, driver: DatabaseDriver) -> Vec<(Range<usize>, Vec<Statement>)> {
+    let Some(dialect) = dialect_for_driver(driver) else {
+        return Vec::new();
+    };
+    statement_spans(text, Some(dialect.as_ref()))
+        .into_iter()
+        .filter_map(|span| {
+            let statement = text.get(span.clone())?;
+            if statement.trim().is_empty() || is_a_block(statement, dialect.as_ref()) {
+                return None;
+            }
+            let statements = Parser::parse_sql(dialect.as_ref(), statement).ok()?;
+            Some((span, statements))
+        })
+        .collect()
 }
 
 /// Validates each mongo shell statement in `text` with the same tiny parser
@@ -374,6 +438,10 @@ fn created_table(statement: &Statement) -> Option<String> {
     let name = match statement {
         Statement::CreateTable(create) => &create.name,
         Statement::CreateView(create) => &create.name,
+        Statement::Query(query) => match query.body.as_ref() {
+            SetExpr::Select(select) => &select.into.as_ref()?.name,
+            _ => return None,
+        },
         _ => return None,
     };
     Some(database_and_table(name).1.to_ascii_lowercase())
@@ -500,6 +568,230 @@ fn check_qualified_column(
         level: DiagnosticLevel::Warning,
         message: format!("Unknown column `{}.{}`", qualifier.value, column),
     });
+}
+
+/// Words that stand where a column can and are none: the units of time that functions
+/// take as arguments, and what a database knows without a table.
+const NO_COLUMNS: &[&str] = &[
+    "century",
+    "ctid",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "day",
+    "decade",
+    "default",
+    "dow",
+    "doy",
+    "epoch",
+    "excluded",
+    "hour",
+    "isodow",
+    "isoyear",
+    "level",
+    "localtime",
+    "localtimestamp",
+    "microsecond",
+    "millennium",
+    "millisecond",
+    "minute",
+    "month",
+    "nanosecond",
+    "oid",
+    "quarter",
+    "rowid",
+    "rownum",
+    "second",
+    "session_user",
+    "sysdate",
+    "systimestamp",
+    "tableoid",
+    "user",
+    "value",
+    "values",
+    "week",
+    "weekday",
+    "xmax",
+    "xmin",
+    "year",
+];
+
+#[derive(Default)]
+struct Shape {
+    queries: usize,
+    has_lambdas: bool,
+}
+
+impl Visitor for Shape {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> std::ops::ControlFlow<()> {
+        self.queries += 1;
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<()> {
+        self.has_lambdas |= matches!(expr, Expr::Lambda(_));
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+/// Whether a name stands for what a program puts in when it runs.
+fn is_put_in(ident: &Ident) -> bool {
+    ident.quote_style == Some('\'')
+        || ident.value.len() > 1 && ident.value.chars().all(|letter| letter == '_')
+}
+
+/// Checks the columns that are written without a table, where nothing but tables whose
+/// columns are known can give them: a name is one of theirs, or one the statement gives.
+fn check_bare_columns(
+    statement: &Statement,
+    statement_text: &str,
+    statement_offset: usize,
+    default_database: Option<&str>,
+    schema: &dyn SchemaLookup,
+    out: &mut Vec<SqlDiagnostic>,
+) {
+    let mut shape = Shape::default();
+    if statement.visit(&mut shape).is_break() || shape.has_lambdas {
+        return;
+    }
+    let mut tables: Vec<(String, String)> = Vec::new();
+    // The aliases, and the tables themselves: `SELECT u FROM users u` gives whole rows.
+    let mut given: HashSet<String> = HashSet::default();
+    let mut filled: Vec<&ObjectName> = Vec::new();
+    let mut knows = |name: &ObjectName| {
+        let (database, table) = database_and_table(name);
+        let Some(database) = database.or_else(|| default_database.map(str::to_string)) else {
+            return false;
+        };
+        let is_known = schema.has_columns_for_table(&database, &table);
+        tables.push((database, table));
+        is_known
+    };
+    let mut knows_all = |sources: &[TableWithJoins]| {
+        sources
+            .iter()
+            .flat_map(|source| {
+                std::iter::once(&source.relation)
+                    .chain(source.joins.iter().map(|join| &join.relation))
+            })
+            .all(|relation| match relation {
+                TableFactor::Table {
+                    name,
+                    alias,
+                    args: None,
+                    ..
+                } => {
+                    if let Some(alias) = alias {
+                        // `users AS u(renamed)`, or a join that the program puts in.
+                        if !alias.columns.is_empty() || is_put_in(&alias.name) {
+                            return false;
+                        }
+                        given.insert(alias.name.value.to_ascii_lowercase());
+                    }
+                    given.insert(database_and_table(name).1.to_ascii_lowercase());
+                    knows(name)
+                }
+                _ => false,
+            })
+    };
+    let reads_expressions = match statement {
+        Statement::Query(query) if shape.queries == 1 && query.with.is_none() => {
+            let SetExpr::Select(select) = query.body.as_ref() else {
+                return;
+            };
+            let gives_more = select.projection.iter().any(|item| match item {
+                SelectItem::UnnamedExpr(Expr::Identifier(ident)) => is_put_in(ident),
+                SelectItem::UnnamedExpr(Expr::Value(_)) => true,
+                SelectItem::ExprWithAliases { .. } => true,
+                _ => false,
+            });
+            if gives_more
+                || select.from.is_empty()
+                || !select.lateral_views.is_empty()
+                || !knows_all(&select.from)
+            {
+                return;
+            }
+            given.extend(select.projection.iter().filter_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.to_ascii_lowercase()),
+                _ => None,
+            }));
+            true
+        }
+        Statement::Insert(insert) => {
+            let TableObject::TableName(name) = &insert.table else {
+                return;
+            };
+            if !knows(name) {
+                return;
+            }
+            filled.extend(&insert.columns);
+            false
+        }
+        Statement::Update(update) if shape.queries == 0 && update.from.is_none() => {
+            if !knows_all(std::slice::from_ref(&update.table)) {
+                return;
+            }
+            for assignment in &update.assignments {
+                match &assignment.target {
+                    AssignmentTarget::ColumnName(name) => filled.push(name),
+                    AssignmentTarget::Tuple(names) => filled.extend(names),
+                }
+            }
+            true
+        }
+        Statement::Delete(delete) if shape.queries == 0 && delete.using.is_none() => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
+            if !knows_all(from) {
+                return;
+            }
+            true
+        }
+        _ => return,
+    };
+
+    let of_them = match tables.as_slice() {
+        [(_, only)] => format!(" in `{only}`"),
+        _ => String::new(),
+    };
+    let mut check = |ident: &Ident| {
+        let name = ident.value.to_ascii_lowercase();
+        let is_no_column = ident.quote_style == Some('"')
+            || !name.starts_with(|first: char| first.is_alphabetic())
+            || ident.quote_style.is_none() && NO_COLUMNS.contains(&name.as_str());
+        let is_known = given.contains(&name)
+            || tables
+                .iter()
+                .any(|(database, table)| schema.table_has_column(database, table, &ident.value));
+        if is_no_column || is_known {
+            return;
+        }
+        if let Some(range) = span_to_range(statement_text, ident.span) {
+            out.push(SqlDiagnostic {
+                range: range.start + statement_offset..range.end + statement_offset,
+                level: DiagnosticLevel::Warning,
+                message: format!("Unknown column `{}`{of_them}", ident.value),
+            });
+        }
+    };
+    for name in filled {
+        if let [part] = name.0.as_slice()
+            && let Some(ident) = part.as_ident()
+        {
+            check(ident);
+        }
+    }
+    if reads_expressions {
+        let _ = visit_expressions(statement, |expr: &Expr| -> std::ops::ControlFlow<()> {
+            if let Expr::Identifier(ident) = expr {
+                check(ident);
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+    }
 }
 
 fn span_to_range(statement_text: &str, span: Span) -> Option<Range<usize>> {
