@@ -2,7 +2,7 @@ use std::path::Path;
 
 use editor::MultiBufferOffset;
 use editor::code_context_menus::CodeContextMenu;
-use gpui::{Focusable as _, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{BorrowAppContext as _, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 use project::Project;
 use settings::SettingsStore;
 use workspace::{MultiWorkspace, OpenOptions};
@@ -262,4 +262,72 @@ async fn the_code_actions_leave_a_long_function_alone(cx: &mut TestAppContext) {
     editor.read_with(cx, |editor, _| {
         assert!(editor.context_menu().borrow().is_none());
     });
+}
+
+#[gpui::test]
+async fn a_word_behind_a_dot_is_chosen_from_the_menu(cx: &mut TestAppContext) {
+    const BEFORE: &str = "package a\n\nfunc f() error {\n\terr := open()\n\tˇ\n}\n";
+    let (editor, mut cx) = opened("main.go", "go", BEFORE, cx).await;
+    let cx = &mut cx;
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.all_languages.defaults.hard_tabs = Some(true);
+            });
+        });
+    });
+    cx.simulate_input("err.i");
+    cx.run_until_parked();
+    cx.simulate_input("f");
+    cx.run_until_parked();
+    let listed = editor.read_with(cx, |editor, _| {
+        let Some(CodeContextMenu::Completions(menu)) = &*editor.context_menu().borrow() else {
+            return Vec::new();
+        };
+        let completions = menu.completions.borrow();
+        menu.entries
+            .borrow()
+            .iter()
+            .filter_map(|entry| completions.get(entry.as_match()?.candidate_id))
+            .map(|completion| completion.label.text.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(listed, ["if  if err != nil {…"]);
+    // Whoever reads the menu before choosing ends the step of typing by that.
+    editor.update(cx, |editor, cx| {
+        editor
+            .buffer()
+            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+    });
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        shown(&editor, cx),
+        "package a\n\nfunc f() error {\n\terr := open()\n\tif err != nil {\n\t\treturn ˇ\n\t}\n}\n"
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(
+        shown(&editor, cx),
+        "package a\n\nfunc f() error {\n\terr := open()\n\terr.ifˇ\n}\n"
+    );
+}
+
+#[gpui::test]
+async fn a_place_of_a_template_is_filled_in(cx: &mut TestAppContext) {
+    let before = "def f(items):\n    ˇ\n    return 1\n";
+    let (editor, mut cx) = opened("main.py", "python", before, cx).await;
+    let cx = &mut cx;
+    cx.simulate_input("items.for");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        shown(&editor, cx),
+        "def f(items):\n    for «item» in items:\n        \n    return 1\n"
+    );
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("print(one)");
+    assert_eq!(
+        shown(&editor, cx),
+        "def f(items):\n    for one in items:\n        print(one)ˇ\n    return 1\n"
+    );
 }

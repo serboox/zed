@@ -239,6 +239,9 @@ pub mod editor {
             RevealInFileManager,
             /// Imports every name that the file uses and neither declares nor imports.
             AddMissingImports,
+            /// Goes to the tests of what the cursor is on, and from a test to what it tests.
+            /// Where there is no test, offers to write one.
+            GoToTest,
         ]
     );
 }

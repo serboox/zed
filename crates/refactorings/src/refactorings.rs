@@ -31,6 +31,7 @@ mod extract_variable;
 mod inline_variable;
 mod names;
 mod naming;
+mod postfix;
 mod rewrite;
 mod syntax;
 mod types;
@@ -96,6 +97,7 @@ impl Refactoring {
 }
 
 pub fn init(cx: &mut App) {
+    postfix::init(cx);
     cx.observe_new(|editor: &mut Editor, _window, cx: &mut Context<Editor>| {
         if !editor.mode().is_full() {
             return;

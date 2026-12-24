@@ -23,6 +23,7 @@ use semantic_index::receivers::{MeansTheMember, ParsedText, WhoseMember};
 use semantic_index::resolution::{WhatItMeans, WhyNot};
 use semantic_index::scopes::{InScope, LocalNames};
 
+use crate::the_argument::{Argument, left_open_by, parameters_in};
 use crate::{LookingForImplementations, TellingMembersApart, WhatTheQualifierSays};
 use text::ToOffset as _;
 use util::ResultExt as _;
@@ -993,18 +994,28 @@ fn callee_before(chars: impl Iterator<Item = char>) -> Option<(usize, String)> {
     let mut chars = chars
         .inspect(|character| bytes += character.len_utf8())
         .peekable();
-    loop {
+    let mut backwards: Vec<char> = Vec::new();
+    while backwards.is_empty() {
         walked += 1;
         if walked > AS_FAR_BACK_AS_A_CALL_IS_WORTH_LOOKING {
             return None;
         }
         match chars.next()? {
             ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            // A bracket with no name in front of it holds a value, as `(1, 2)`,
+            // and the call that takes the value is further out.
             '(' => {
-                if depth == 0 {
-                    break;
+                // Whitespace between the name and its `(` is allowed in most languages.
+                while chars
+                    .next_if(|character| character.is_whitespace())
+                    .is_some()
+                {}
+                while let Some(character) =
+                    chars.next_if(|character| character.is_alphanumeric() || *character == '_')
+                {
+                    backwards.push(character);
                 }
-                depth -= 1;
             }
             // A statement cannot be half of a call: a `;` or a `}` before any
             // unclosed `(` means the cursor is not inside one at all.
@@ -1013,23 +1024,6 @@ fn callee_before(chars: impl Iterator<Item = char>) -> Option<(usize, String)> {
         }
     }
 
-    // Whitespace between the name and its `(` is allowed in most languages.
-    while chars
-        .peek()
-        .is_some_and(|character| character.is_whitespace())
-    {
-        chars.next();
-    }
-    let mut backwards: Vec<char> = Vec::new();
-    while chars
-        .peek()
-        .is_some_and(|character| character.is_alphanumeric() || *character == '_')
-    {
-        backwards.push(chars.next()?);
-    }
-    if backwards.is_empty() {
-        return None;
-    }
     // The character peeked at past the name was counted and is no part of it.
     let past_the_name = chars.peek().map_or(0, |character| character.len_utf8());
     drop(chars);
@@ -1047,7 +1041,42 @@ fn signature_of(contents: &str, declared: &Definition) -> Option<(String, Option
     }
     let documentation = config_of(&declared.language)
         .and_then(|config| comment_above(&lines, at, &config.line_comments));
-    Some((declaration.to_string(), documentation))
+    Some((
+        on_one_line(declaration, lines.get(at + 1..)?, &declared.language),
+        documentation,
+    ))
+}
+
+/// How many lines the parameters of a declaration may take.
+const MOST_LINES_OF_PARAMETERS: usize = 40;
+
+/// A declaration with the parameters that are written one below another behind it.
+fn on_one_line(declaration: &str, below: &[&str], language: &str) -> String {
+    let (mut left_open, first) = left_open_by(declaration, language);
+    if left_open <= 0 {
+        return declaration.to_string();
+    }
+    let mut whole = first.to_string();
+    for line in below.iter().take(MOST_LINES_OF_PARAMETERS) {
+        if left_open <= 0 {
+            return whole;
+        }
+        let (more_open, line) = left_open_by(line.trim(), language);
+        left_open += more_open;
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(')') {
+            whole.truncate(whole.trim_end_matches(',').len());
+        } else if !whole.ends_with('(') {
+            whole.push(' ');
+        }
+        whole.push_str(line);
+    }
+    match left_open > 0 {
+        true => declaration.to_string(),
+        false => whole,
+    }
 }
 
 /// A language's own config, or nothing for a name this binary has no directory
@@ -1763,12 +1792,20 @@ impl SemanticsProvider for IndexFirst {
         let snapshot = buffer.read(cx).snapshot();
         let offset = position.to_offset(&snapshot);
         let (back, name) = callee_before(snapshot.reversed_chars_at(offset))?;
+        let start = offset.checked_sub(back)?;
+        let language = language_of(index.read(cx), buffer, cx)?;
+        let argument = {
+            let before = snapshot.clip_offset(start.saturating_sub(2), text::Bias::Left);
+            let before: String = snapshot.text_for_range(before..start).collect();
+            let written: String = snapshot
+                .text_for_range(start + name.len()..offset)
+                .collect();
+            Argument::at_the_end_of(&before, &written, &language)
+        };
 
         let dependencies = crate::dependencies_for(&index, cx);
         let (here, abroad) = {
             let index = index.read(cx);
-            let language = language_of(index, buffer, cx)?;
-            let start = offset.checked_sub(back)?;
             let names = self.names_bound_in(&language, &snapshot);
             let word = AskedWord {
                 range: start..start + name.len(),
@@ -1810,11 +1847,31 @@ impl SemanticsProvider for IndexFirst {
                         .filter_map(|(path, declared): &(PathBuf, Definition)| {
                             let contents = std::fs::read_to_string(path).ok()?;
                             let (label, documentation) = signature_of(&contents, declared)?;
+                            let parameters =
+                                parameters_in(&label, &declared.name, &declared.language);
+                            let active_parameter = argument
+                                .as_ref()
+                                .map(|argument| argument.among(&label, &parameters) as u32);
+                            let utf16 = |at: usize| {
+                                let before = label.get(..at).unwrap_or_default();
+                                before.encode_utf16().count() as u32
+                            };
+                            let parameters = parameters
+                                .ranges
+                                .iter()
+                                .map(|range| lsp::ParameterInformation {
+                                    label: lsp::ParameterLabel::LabelOffsets([
+                                        utf16(range.start),
+                                        utf16(range.end),
+                                    ]),
+                                    documentation: None,
+                                })
+                                .collect();
                             Some(lsp::SignatureInformation {
-                                label,
                                 documentation: documentation.map(lsp::Documentation::String),
-                                parameters: None,
-                                active_parameter: None,
+                                parameters: Some(parameters),
+                                active_parameter,
+                                label,
                             })
                         })
                         .collect()
@@ -2281,6 +2338,8 @@ pub fn work(times: u32) -> io::Result<()> {
         );
         // The innermost unclosed call wins.
         assert_eq!(callee_in("let x = work(other(").as_deref(), Some("other"));
+        assert_eq!(callee_in("let x = work(1, (2, ").as_deref(), Some("work"));
+        assert_eq!(callee_in("let x = work(\"(\", ").as_deref(), Some("work"));
     }
 
     #[test]

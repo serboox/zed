@@ -24,6 +24,7 @@ pub mod scopes;
 pub mod structural;
 pub mod symbols;
 mod targets;
+pub mod tests_of;
 pub mod unknown_names;
 pub mod walk;
 pub mod written_types;

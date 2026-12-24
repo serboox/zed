@@ -271,13 +271,13 @@ fn listed(names: &[impl AsRef<str>]) -> String {
 
 /// A text that lines are put into one after another, each by what the text is by then, and
 /// what that comes to for the text it was at first.
-struct Growing {
-    text: String,
-    put_in: Vec<Change>,
+pub(crate) struct Growing {
+    pub(crate) text: String,
+    pub(crate) put_in: Vec<Change>,
 }
 
 impl Growing {
-    fn put(&mut self, at: usize, line: &str) {
+    pub(crate) fn put(&mut self, at: usize, line: &str) {
         self.text.insert_str(at, line);
         let mut grown = 0;
         let mut place = self.put_in.len();
@@ -358,6 +358,19 @@ pub(crate) struct Written {
 }
 
 impl Written {
+    /// `first_body` is the number of the change that holds it, and where it is in that.
+    pub(crate) fn new(
+        snapshot: BufferSnapshot,
+        changes: Vec<Change>,
+        first_body: (usize, Range<usize>),
+    ) -> Self {
+        Self {
+            snapshot,
+            changes,
+            first_body,
+        }
+    }
+
     /// Puts everything into the file as one step to undo, with the first body selected.
     pub(crate) fn put_into(
         &self,

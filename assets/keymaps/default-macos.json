@@ -2042,7 +2042,8 @@
       // Give an expression a name, put the value back in its place, make a function.
       "cmd-alt-v": "refactorings::ExtractVariable",
       "cmd-alt-shift-v": "refactorings::InlineVariable",
-      "cmd-alt-m": "refactorings::ExtractFunction"
+      "cmd-alt-m": "refactorings::ExtractFunction",
+      "cmd-alt-shift-t": "editor::GoToTest"
     }
   },
   {

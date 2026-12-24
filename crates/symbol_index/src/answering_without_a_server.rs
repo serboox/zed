@@ -840,6 +840,53 @@ impl Far {
     }
 
     #[gpui::test]
+    async fn the_parameter_of_the_argument_that_is_written_is_marked(cx: &mut TestAppContext) {
+        let (_project_at, _index_at, _project, using, over) = a_project_open_at(
+            &[
+                (
+                    "shelf.rs",
+                    "pub fn hand_over(\n    book: \u{26}str, // a title (or more\n\n    \
+                     to: (u8, u8),\n) {\n}\n",
+                ),
+                (
+                    "uses.rs",
+                    "pub fn open_up() {\n    hand_over(\"a, b\", (1, 2));\n}\n",
+                ),
+            ],
+            "uses.rs",
+            cx,
+        )
+        .await;
+        for (behind, marked) in [
+            ("hand_over(", "book: &str"),
+            ("\"a, b\"", "book: &str"),
+            ("\"a, b\", (1, ", "to: (u8, u8)"),
+        ] {
+            let inside_the_call = using.read_with(cx, |buffer, _| {
+                let snapshot = buffer.snapshot();
+                let at = snapshot.text().find(behind).expect("the call");
+                snapshot.anchor_before(at + behind.len())
+            });
+            let help = cx
+                .update(|cx| over.signature_help(&using, inside_the_call, cx))
+                .expect("the index takes the question")
+                .await
+                .expect("and it answers");
+            let signature = &help[0].signatures[0];
+            assert_eq!(
+                signature.label.as_ref(),
+                "pub fn hand_over(book: &str, to: (u8, u8)) {"
+            );
+            let found: Vec<&str> = signature
+                .highlights
+                .iter()
+                .map(|(range, _)| &signature.label[range.clone()])
+                .collect();
+            assert_eq!(found, [marked], "behind {behind}");
+        }
+    }
+
+    #[gpui::test]
     async fn the_references_of_a_member_leave_out_those_on_another_type(cx: &mut TestAppContext) {
         for (last_line, expected) in [
             (

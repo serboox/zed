@@ -31,13 +31,16 @@ use util::ResultExt as _;
 use workspace::Workspace;
 
 pub mod call_hierarchy;
+pub mod go_to_test;
 mod implement_interface;
 pub mod index_semantics;
 mod interface_picker;
 pub mod missing_imports;
 pub mod symbol_completions;
 pub mod symbols_of_the_project;
+mod the_argument;
 mod the_import_line;
+mod writing_a_test;
 
 #[cfg(test)]
 mod against_a_real_server;
