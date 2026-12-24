@@ -875,7 +875,6 @@ impl OpenApiPreviewView {
             .bg(palette.elevated_surface_background);
         for (index, (value, label, pick)) in entries.into_iter().enumerate() {
             let key = key.clone();
-            let pick = pick.clone();
             list = list.child(palette_dropdown_entry(
                 SharedString::from(format!("openapi-dropdown-entry-{index}")),
                 label,
