@@ -17,6 +17,12 @@
   `tab` leads through the places to fill in.
 - The signature that is shown while a call is written marks the parameter of the argument
   under the cursor, and is whole where its parameters stand on several lines.
+- Imports and local variables that nothing uses are faded while you write, in Go, Java,
+  Python, Rust, TypeScript, JavaScript, C and C++ (variables only). The lightbulb takes out
+  one of them or all unused imports, and keeps the call where the value came from one. What
+  a compiler or a linter has already reported is left to it.
+- `Organize Imports` works without a language server: it adds what is missing, where there
+  is one place it can come from, and takes out what is not used.
 - `Go to Test or Tested Code` (`ctrl-alt-shift-t`) leads from a function, a method or a
   type to its tests, and from a test back to what it tests. Several tests are listed, those
   named after it first. Where there is none, it writes one in the file where the project
@@ -40,6 +46,12 @@
   beside the log: the message, the place, the names of the last actions and the functions
   that were running (for a hang, on Linux only). What was typed is not among it, and nothing
   is sent anywhere. The next start tells of it once and opens the report.
+
+**What the editor is busy with**
+- The status bar names the work that takes more than a moment, and a click lists all of it
+  with the time and how far it has got: `cargo check`, `go`, `ruff` and `oxlint` after a
+  save, the first reading of a project, the reading of the tables of a database, exports,
+  dumps and copies of tables. A check, an export, a dump and a copy can be stopped there.
 
 **Start screen**
 - Recent projects show their folder, the branch that is checked out and when they were
