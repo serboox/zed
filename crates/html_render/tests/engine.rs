@@ -146,19 +146,28 @@ fn pump_for(page: &mut HtmlPage, how_long: Duration) {
     }
 }
 
-/// Runs a script in the page and waits for the answer.
+/// Runs a script in the page and waits for the answer. A page that is still white may be
+/// the empty one that the document is about to replace, which answers with nothing, so an
+/// empty answer is asked for again.
 fn ask_selection_probe(page: &mut HtmlPage, script: &str) -> String {
-    let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
-    page.evaluate(script, {
-        let answer = answer.clone();
-        move |text| *answer.borrow_mut() = Some(text)
-    });
     let deadline = Instant::now() + DEADLINE;
-    while Instant::now() < deadline && answer.borrow().is_none() {
-        page.pump();
-        std::thread::sleep(Duration::from_millis(8));
+    while Instant::now() < deadline {
+        let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
+        page.evaluate(script, {
+            let answer = answer.clone();
+            move |text| *answer.borrow_mut() = Some(text)
+        });
+        while Instant::now() < deadline && answer.borrow().is_none() {
+            page.pump();
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let answer = answer.borrow_mut().take().unwrap_or_default();
+        if !answer.is_empty() {
+            return answer;
+        }
+        pump_for(page, Duration::from_millis(50));
     }
-    answer.borrow_mut().take().unwrap_or_default()
+    String::new()
 }
 
 /// What the page says is selected, waited for: the answer comes back through the

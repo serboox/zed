@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
-use gpui::{App, AppContext as _, BackgroundExecutor, Context, Entity, Global, Task, WeakEntity};
+use gpui::{App, AppContext as _, BackgroundExecutor, Context, Global, Task, WeakEntity};
 use language::BufferEvent;
 use parking_lot::Mutex;
 use project::buffer_store::BufferStoreEvent;
@@ -500,7 +500,7 @@ pub(crate) fn written_at(at: i64) -> String {
 mod tests {
     use super::*;
     use fs::{FakeFs, Fs as _};
-    use gpui::TestAppContext;
+    use gpui::{Entity, TestAppContext};
     use serde_json::json;
     use settings::SettingsStore;
     use util::path;
