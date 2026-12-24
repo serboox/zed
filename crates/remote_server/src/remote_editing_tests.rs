@@ -4811,6 +4811,7 @@ async fn test_remote_search_commits_streams_proto_chunks(
             }),
             query: "needle".to_string(),
             case_sensitive: true,
+            in_changed_text: false,
         })
         .await
         .expect("search commits stream should start");

@@ -755,12 +755,20 @@ message GetCommitDataResponse {
 
 message GitLogSourceAll {}
 
+message GitLogSourceLines {
+  string path = 1;
+  uint32 first = 2;
+  uint32 last = 3;
+  string sha = 4;
+}
+
 message GitLogSource {
   oneof source {
     GitLogSourceAll all = 1;
     string branch = 2;
     string sha = 3;
     string path = 4;
+    GitLogSourceLines lines = 5;
   }
 }
 
@@ -794,6 +802,7 @@ message SearchCommits {
   GitLogSource log_source = 3;
   string query = 4;
   bool case_sensitive = 5;
+  bool in_changed_text = 6;
 }
 
 message SearchCommitsResponse {

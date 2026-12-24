@@ -15,8 +15,8 @@ use git::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
         CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
         GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
-        original_repo_path_from_common_dir,
+        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, SearchCommitsIn, Worktree,
+        commit_hash_search_query, original_repo_path_from_common_dir,
     },
     stash::GitStash,
     status::{
@@ -86,6 +86,8 @@ pub struct FakeGitRepositoryState {
     pub refs: HashMap<String, String>,
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
+    /// What each commit adds or removes, for a search in changed text.
+    pub changed_text: HashMap<Oid, String>,
     pub stash_entries: GitStash,
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
@@ -119,6 +121,7 @@ impl FakeGitRepositoryState {
             remotes: HashMap::default(),
             graph_commits: Vec::new(),
             commit_data: Default::default(),
+            changed_text: Default::default(),
             commit_history: Vec::new(),
             stash_entries: Default::default(),
             fetches: Arc::default(),
@@ -1718,6 +1721,14 @@ impl GitRepository for FakeGitRepository {
                         let FakeCommitDataEntry::Success(commit_data) = entry else {
                             return None;
                         };
+                        if search_args.within == SearchCommitsIn::ChangedText {
+                            let changed = state.changed_text.get(sha)?;
+                            return match search_args.case_sensitive {
+                                true => changed.contains(&message_query),
+                                false => changed.to_lowercase().contains(&message_query),
+                            }
+                            .then_some(*sha);
+                        }
                         if let Some(hash_query) = hash_query.as_ref() {
                             return sha
                                 .to_string()

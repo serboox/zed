@@ -18,7 +18,8 @@ use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
     repository::{
-        InitialGraphCommitData, LogOrder, LogSource, RepoPath, ResetMode, SearchCommitArgs,
+        InitialGraphCommitData, LinesOfFile, LogOrder, LogSource, RepoPath, ResetMode,
+        SearchCommitArgs, SearchCommitsIn,
     },
     status::{FileStatus, StatusCode, TrackedStatus},
 };
@@ -30,7 +31,7 @@ use gpui::{
     TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred,
     hsla, point, prelude::*, px, uniform_list,
 };
-use language::line_diff;
+use language::{ToPoint as _, line_diff};
 use markdown::{Markdown, MarkdownElement};
 use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use picker::{Picker, PickerDelegate};
@@ -64,8 +65,9 @@ use ui::{
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
-    ItemNavHistory, ModalView, Workspace,
+    ItemNavHistory, ModalView, Toast, Workspace,
     item::{Item, ItemEvent, TabTooltipContent},
+    notifications::{DetachAndPromptErr as _, NotificationId},
 };
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(3.5);
@@ -261,10 +263,12 @@ struct ChangedFileEntry {
     file_name: SharedString,
     dir_path: SharedString,
     repo_path: RepoPath,
+    /// The text that was searched for is what changed in it.
+    is_found: bool,
 }
 
 impl ChangedFileEntry {
-    fn from_commit_file(file: &CommitFile, _cx: &App) -> Self {
+    fn from_commit_file(file: &CommitFile, is_found: bool, _cx: &App) -> Self {
         let file_name: SharedString = file
             .path
             .file_name()
@@ -294,6 +298,7 @@ impl ChangedFileEntry {
             file_name,
             dir_path,
             repo_path: file.path.clone(),
+            is_found,
         }
     }
 
@@ -347,6 +352,17 @@ impl ChangedFileEntry {
                         .size(LabelSize::Small)
                         .color(Color::Muted)
                         .truncate_start(),
+                )
+            })
+            .when(self.is_found, |this| {
+                this.end_slot(
+                    div()
+                        .debug_selector(move || format!("FOUND-IN-CHANGED-FILE-{ix}"))
+                        .child(
+                            Icon::new(IconName::MagnifyingGlass)
+                                .size(IconSize::XSmall)
+                                .color(Color::Accent),
+                        ),
                 )
             })
             .tooltip({
@@ -576,10 +592,40 @@ impl QueryState {
 
 struct SearchState {
     case_sensitive: bool,
+    within: SearchCommitsIn,
     editor: Entity<Editor>,
     state: QueryState,
     matches: IndexSet<Oid>,
     selected_index: Option<usize>,
+}
+
+fn what_a_search_asks_for(within: SearchCommitsIn) -> &'static str {
+    match within {
+        SearchCommitsIn::Messages => "Search commits…",
+        SearchCommitsIn::ChangedText => "Search text that commits added or removed…",
+    }
+}
+
+/// The files where a text is written more or less often after a commit than before it.
+fn files_where_a_text_changed(
+    diff: &CommitDiff,
+    query: &str,
+    case_sensitive: bool,
+) -> HashSet<RepoPath> {
+    let query = match case_sensitive {
+        true => query.to_string(),
+        false => query.to_lowercase(),
+    };
+    let times = |text: &Option<String>| match text.as_deref() {
+        Some(text) if case_sensitive => text.matches(&query).count(),
+        Some(text) => text.to_lowercase().matches(&query).count(),
+        None => 0,
+    };
+    diff.files
+        .iter()
+        .filter(|file| times(&file.old_text) != times(&file.new_text))
+        .map(|file| file.path.clone())
+        .collect()
 }
 
 /// Which side of the window the card about the selected commit is shown on.
@@ -736,6 +782,8 @@ actions!(
         ZoomOut,
         /// Returns the history to the size it is drawn at by default.
         ZoomReset,
+        /// Searches the text that commits added and removed, or their messages again.
+        ToggleSearchInChangedText,
     ]
 );
 
@@ -1740,6 +1788,7 @@ pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<GitGraph>(cx);
 
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
+        workspace.register_action(open_history_of_selected_lines);
         workspace.register_action_renderer(|div, workspace, window, cx| {
             div.when_some(
                 resolve_file_history_target(workspace, window, cx),
@@ -1874,6 +1923,143 @@ fn resolve_file_history_target(
         .read(cx)
         .repository_and_path_for_project_path(&project_path, cx)?;
     Some((repo.read(cx).id, LogSource::Path(repo_path)))
+}
+
+fn open_history_of_selected_lines(
+    workspace: &mut Workspace,
+    _: &git::SelectionHistory,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
+        return;
+    };
+    let selected = editor.update(cx, |editor, cx| {
+        let selection = editor.selections.newest_anchor().clone();
+        let multi_buffer = editor.buffer().read(cx);
+        let snapshot = multi_buffer.snapshot(cx);
+        let (first, last) = match selection.start.cmp(&selection.end, &snapshot).is_le() {
+            true => (selection.start, selection.end),
+            false => (selection.end, selection.start),
+        };
+        let (buffer, first) = multi_buffer.text_anchor_for_position(first, cx)?;
+        let (its_buffer, last) = multi_buffer.text_anchor_for_position(last, cx)?;
+        (buffer == its_buffer).then_some((buffer, first, last))
+    });
+    let git_store = workspace.project().read(cx).git_store().clone();
+    let known = selected.and_then(|(buffer, first, last)| {
+        let buffer_id = buffer.read(cx).remote_id();
+        let (repository, path) = git_store
+            .read(cx)
+            .repository_and_path_for_buffer_id(buffer_id, cx)?;
+        let repository = repository.read(cx);
+        let head = repository.head_commit.as_ref()?.sha.parse::<Oid>().ok()?;
+        Some((buffer, first, last, repository.id, path, head))
+    });
+    let Some((buffer, first, last, repo_id, path, head)) = known else {
+        return say(workspace, "This file has no history in git.", cx);
+    };
+    let comparing = git_store.update(cx, |git_store, cx| {
+        git_store.open_uncommitted_diff(buffer.clone(), cx)
+    });
+    cx.spawn_in(window, async move |workspace, cx| {
+        let diff = comparing.await?;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let buffer = buffer.read(cx).snapshot();
+            let (first, last) = (first.to_point(&buffer), last.to_point(&buffer));
+            // A selection that ends in front of a line does not hold that line.
+            let last_row = match last.column == 0 && last.row > first.row {
+                true => last.row - 1,
+                false => last.row,
+            };
+            let diff = diff.read(cx).snapshot(cx);
+            let base = diff.base_text();
+            let hunks = diff.hunks(&buffer).map(|hunk| {
+                let old = hunk.diff_base_byte_range;
+                let old = base.offset_to_point(old.start)..base.offset_to_point(old.end);
+                (rows_of(hunk.range), rows_of(old))
+            });
+            // What comes behind the last line break is no line for git.
+            let lines_of_the_base = rows_of(language::Point::zero()..base.max_point()).end;
+            let committed = rows_in_the_base(hunks, first.row..last_row + 1)
+                .filter(|_| diff.base_text_exists())
+                .map(|rows| rows.start..rows.end.min(lines_of_the_base))
+                .filter(|rows| !rows.is_empty());
+            let Some(committed) = committed else {
+                return say(workspace, "These lines are not in the last commit.", cx);
+            };
+            let lines = LinesOfFile {
+                path,
+                first: committed.start + 1,
+                last: committed.end,
+                at: head,
+            };
+            open_or_reuse_graph(
+                workspace,
+                repo_id,
+                git_store,
+                LogSource::Lines(lines),
+                None,
+                window,
+                cx,
+            );
+        })
+    })
+    .detach_and_prompt_err("Failed to open the history", window, cx, |_, _, _| None);
+}
+
+fn say(workspace: &mut Workspace, message: &'static str, cx: &mut Context<Workspace>) {
+    workspace.show_toast(
+        Toast::new(NotificationId::unique::<git::SelectionHistory>(), message).autohide(),
+        cx,
+    );
+}
+
+/// The rows that a range covers, a last one without a line break among them.
+fn rows_of(range: Range<language::Point>) -> Range<u32> {
+    let end = match range.end.column {
+        0 => range.end.row,
+        _ => range.end.row + 1,
+    };
+    range.start.row..end
+}
+
+/// Where rows of a text were in the one it is compared to, by the rows of each change in
+/// both, in order. `None` where all of them are new.
+fn rows_in_the_base(
+    changes: impl Iterator<Item = (Range<u32>, Range<u32>)>,
+    rows: Range<u32>,
+) -> Option<Range<u32>> {
+    let mut found: Option<Range<u32>> = None;
+    let mut add = |more: Range<u32>| {
+        if !more.is_empty() {
+            found = Some(match found.take() {
+                Some(found) => found.start.min(more.start)..found.end.max(more.end),
+                None => more,
+            });
+        }
+    };
+    // Between two changes the rows of both texts go side by side.
+    let (mut new_at, mut old_at) = (0, 0);
+    let unchanged = |upto: u32, new_at: u32, old_at: u32| {
+        let start = rows.start.max(new_at);
+        let end = rows.end.min(upto).max(start);
+        old_at + (start - new_at)..old_at + (end - new_at)
+    };
+    for (new, old) in changes {
+        if rows.end <= new.start {
+            break;
+        }
+        add(unchanged(new.start, new_at, old_at));
+        if rows.start < new.end {
+            add(old.clone());
+        }
+        (new_at, old_at) = (new.end, old.end);
+    }
+    if new_at < rows.end {
+        add(unchanged(rows.end, new_at, old_at));
+    }
+    found
 }
 
 pub fn open_or_reuse_graph(
@@ -3158,7 +3344,12 @@ pub struct GitGraph {
     hovered_entry_idx: Option<usize>,
     log_source: LogSource,
     log_order: LogOrder,
-    selected_commit_diff: Option<CommitDiff>,
+    selected_commit_diff: Option<Arc<CommitDiff>>,
+    /// The files of the selected commit that a search in changed text is about.
+    found_files: HashSet<RepoPath>,
+    /// The list of files has yet to be moved to the first of those.
+    shows_found_files: Cell<bool>,
+    _found_files_task: Option<Task<()>>,
     selected_commit_diff_stats: Option<(usize, usize)>,
     _commit_diff_task: Option<Task<()>>,
     selected_commit_message: Option<DetailPanelCommitMessage>,
@@ -3244,6 +3435,7 @@ impl GitGraph {
         self.selected_commit_sha = None;
         self.selected_against_sha = None;
         self.selected_commit_diff = None;
+        self.forget_found_files();
         self.selected_commit_diff_stats = None;
         self._commit_diff_task = None;
         self.selected_commit_message = None;
@@ -4941,6 +5133,7 @@ impl GitGraph {
             git_store,
             search_state: SearchState {
                 case_sensitive: false,
+                within: SearchCommitsIn::default(),
                 editor: search_editor,
                 matches: IndexSet::default(),
                 selected_index: None,
@@ -4979,6 +5172,9 @@ impl GitGraph {
             selected_against_sha: None,
             hovered_entry_idx: None,
             selected_commit_diff: None,
+            found_files: HashSet::default(),
+            shows_found_files: Cell::new(false),
+            _found_files_task: None,
             selected_commit_diff_stats: None,
             selected_commit_message: None,
             _selected_commit_message_task: None,
@@ -6141,6 +6337,7 @@ impl GitGraph {
 
         if query.as_str().is_empty() {
             self.search_state.state = QueryState::Empty;
+            self.look_for_found_files(cx);
             cx.notify();
             return;
         }
@@ -6153,6 +6350,7 @@ impl GitGraph {
                 SearchCommitArgs {
                     query: query.clone(),
                     case_sensitive: self.search_state.case_sensitive,
+                    within: self.search_state.within,
                 },
                 request_tx,
                 cx,
@@ -6201,7 +6399,70 @@ impl GitGraph {
         });
 
         self.search_state.state = QueryState::Confirmed((query, search_task));
+        self.look_for_found_files(cx);
         cx.emit(ItemEvent::Edit);
+    }
+
+    fn forget_found_files(&mut self) {
+        self.found_files.clear();
+        self.shows_found_files.set(false);
+        self._found_files_task = None;
+    }
+
+    fn look_for_found_files(&mut self, cx: &mut Context<Self>) {
+        self.forget_found_files();
+        let QueryState::Confirmed((query, _)) = &self.search_state.state else {
+            return;
+        };
+        let Some(diff) = self
+            .selected_commit_diff
+            .clone()
+            .filter(|_| self.search_state.within == SearchCommitsIn::ChangedText)
+        else {
+            return;
+        };
+        let query = query.clone();
+        let case_sensitive = self.search_state.case_sensitive;
+        let looking = cx.background_spawn(async move {
+            files_where_a_text_changed(&diff, &query, case_sensitive)
+        });
+        self._found_files_task = Some(cx.spawn(async move |this, cx| {
+            let found_files = looking.await;
+            this.update(cx, |this, cx| {
+                this.shows_found_files.set(!found_files.is_empty());
+                this.found_files = found_files;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn toggle_search_in_changed_text(
+        &mut self,
+        _: &ToggleSearchInChangedText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let within = match self.search_state.within {
+            SearchCommitsIn::Messages => SearchCommitsIn::ChangedText,
+            SearchCommitsIn::ChangedText => SearchCommitsIn::Messages,
+        };
+        self.search_within(within, window, cx);
+        self.search_state.state.next_state();
+        cx.emit(ItemEvent::Edit);
+        cx.notify();
+    }
+
+    fn search_within(
+        &mut self,
+        within: SearchCommitsIn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_state.within = within;
+        self.search_state.editor.update(cx, |editor, cx| {
+            editor.set_placeholder_text(what_a_search_asks_for(within), window, cx);
+        });
     }
 
     fn confirm_search(&mut self, _: &menu::Confirm, _window: &mut Window, cx: &mut Context<Self>) {
@@ -6295,6 +6556,7 @@ impl GitGraph {
         self.selected_commit_sha = Some(sha);
         self.selected_against_sha = against;
         self.selected_commit_diff = None;
+        self.forget_found_files();
         self.selected_commit_diff_stats = None;
         self.changed_files_expanded_dirs.clear();
         self.changed_files_scroll_handle
@@ -6319,8 +6581,9 @@ impl GitGraph {
             if let Ok(diff) = diff_task.await {
                 this.update(cx, |this, cx| {
                     let stats = compute_diff_stats(&diff);
-                    this.selected_commit_diff = Some(diff);
+                    this.selected_commit_diff = Some(Arc::new(diff));
                     this.selected_commit_diff_stats = Some(stats);
+                    this.look_for_found_files(cx);
                     cx.notify();
                 })
                 .ok();
@@ -6546,6 +6809,7 @@ impl GitGraph {
         let commit_view_options = CommitViewOptions {
             reveal_file: match &self.log_source {
                 LogSource::Path(path) => Some(path.clone()),
+                LogSource::Lines(lines) => Some(lines.path.clone()),
                 _ => None,
             },
             ..Default::default()
@@ -6782,6 +7046,37 @@ impl GitGraph {
                     .child(self.search_state.editor.clone())
                     .child({
                         let focus_handle = query_focus_handle.clone();
+                        let is_in_changed_text =
+                            self.search_state.within == SearchCommitsIn::ChangedText;
+                        IconButton::new("git-graph-search-changed-text", IconName::Diff)
+                            .shape(ui::IconButtonShape::Square)
+                            .toggle_state(is_in_changed_text)
+                            .on_click({
+                                let focus_handle = query_focus_handle.clone();
+                                move |_, window, cx| {
+                                    if !focus_handle.is_focused(window) {
+                                        window.focus(&focus_handle, cx);
+                                    }
+                                    window.dispatch_action(
+                                        ToggleSearchInChangedText.boxed_clone(),
+                                        cx,
+                                    );
+                                }
+                            })
+                            .tooltip(move |_window, cx| {
+                                Tooltip::for_action_in(
+                                    match is_in_changed_text {
+                                        true => "Search Commit Messages",
+                                        false => "Search Added and Removed Text",
+                                    },
+                                    &ToggleSearchInChangedText,
+                                    &focus_handle,
+                                    cx,
+                                )
+                            })
+                    })
+                    .child({
+                        let focus_handle = query_focus_handle.clone();
                         IconButton::new("git-graph-search-case-sensitive", IconName::CaseSensitive)
                             .shape(ui::IconButtonShape::Square)
                             .toggle_state(self.search_state.case_sensitive)
@@ -6997,7 +7292,10 @@ impl GitGraph {
                 }
                 files
                     .into_iter()
-                    .map(|file| ChangedFileEntry::from_commit_file(file, cx))
+                    .map(|file| {
+                        let is_found = self.found_files.contains(&file.path);
+                        ChangedFileEntry::from_commit_file(file, is_found, cx)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -7013,6 +7311,19 @@ impl GitGraph {
         };
 
         let is_tree_view = self.changed_files_view_mode.is_tree();
+        if self.shows_found_files.take() {
+            let first_found = match is_tree_view {
+                true => tree_entries.iter().position(|entry| match entry {
+                    ChangedFileTreeEntry::File(file) => file.entry.is_found,
+                    ChangedFileTreeEntry::Directory(_) => false,
+                }),
+                false => changed_file_entries.iter().position(|file| file.is_found),
+            };
+            if let Some(first_found) = first_found {
+                self.changed_files_scroll_handle
+                    .scroll_to_item(first_found, ScrollStrategy::Center);
+            }
+        }
         let view_toggle = IconButton::new("toggle-changed-files-view", IconName::ListTree)
             .icon_size(IconSize::Small)
             .toggle_state(self.changed_files_view_mode.is_tree())
@@ -8073,6 +8384,7 @@ impl Render for GitGraph {
             .on_action(cx.listener(|this, _: &SelectPreviousMatch, _window, cx| {
                 this.select_previous_match(cx);
             }))
+            .on_action(cx.listener(Self::toggle_search_in_changed_text))
             .on_action(cx.listener(|this, _: &ToggleCaseSensitive, _window, cx| {
                 this.search_state.case_sensitive = !this.search_state.case_sensitive;
                 this.search_state.state.next_state();
@@ -8131,19 +8443,24 @@ impl Item for GitGraph {
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
         });
-        let path_history_path = match &self.log_source {
-            LogSource::Path(path) => Some(path.as_unix_str().to_string()),
-            _ => None,
+        let (title, path_history_path) = match &self.log_source {
+            LogSource::Path(path) => ("Path History", Some(path.as_unix_str().to_string())),
+            LogSource::Lines(lines) => (
+                "History of Lines",
+                Some(format!(
+                    "{}:{}-{}",
+                    lines.path.as_unix_str(),
+                    lines.first,
+                    lines.last
+                )),
+            ),
+            _ => ("Git Graph", None),
         };
 
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             move |_, _| {
                 v_flex()
-                    .child(Label::new(if path_history_path.is_some() {
-                        "Path History"
-                    } else {
-                        "Git Graph"
-                    }))
+                    .child(Label::new(title))
                     .when_some(path_history_path.clone(), |this, path| {
                         this.child(Label::new(path).color(Color::Muted).size(LabelSize::Small))
                     })
@@ -8162,6 +8479,14 @@ impl Item for GitGraph {
                 .file_name()
                 .map(|name| SharedString::from(name.to_string()))
                 .unwrap_or_else(|| SharedString::from(path.as_unix_str().to_string()));
+        }
+        if let LogSource::Lines(lines) = &self.log_source {
+            let file = lines.path.as_ref().file_name().unwrap_or_default();
+            return match lines.first == lines.last {
+                true => format!("{file}:{}", lines.first),
+                false => format!("{file}:{}-{}", lines.first, lines.last),
+            }
+            .into();
         }
 
         self.get_repository(cx)
@@ -8235,6 +8560,7 @@ impl workspace::SerializableItem for GitGraph {
             selected_sha,
             search_query,
             search_case_sensitive,
+            search_in_changed_text,
             hidden_columns,
         )) = db.get_git_graph(item_id, workspace_id).ok().flatten()
         else {
@@ -8248,6 +8574,7 @@ impl workspace::SerializableItem for GitGraph {
             selected_sha,
             search_query,
             search_case_sensitive,
+            search_in_changed_text,
             hidden_columns,
         };
 
@@ -8296,6 +8623,9 @@ impl workspace::SerializableItem for GitGraph {
                     }
                     graph.search_state.case_sensitive =
                         state.search_case_sensitive.unwrap_or(false);
+                    if state.search_in_changed_text == Some(true) {
+                        graph.search_within(SearchCommitsIn::ChangedText, window, cx);
+                    }
 
                     if let Some(query) = &state.search_query
                         && !query.is_empty()
@@ -8347,6 +8677,7 @@ impl workspace::SerializableItem for GitGraph {
         let log_source_value = persistence::serialize_log_source_value(&self.log_source);
         let log_order = Some(persistence::serialize_log_order(&self.log_order));
         let search_case_sensitive = Some(self.search_state.case_sensitive);
+        let search_in_changed_text = Some(self.search_state.within == SearchCommitsIn::ChangedText);
         let hidden_columns = Some(self.hidden_columns.bits());
 
         let db = persistence::GitGraphsDb::global(cx);
@@ -8361,6 +8692,7 @@ impl workspace::SerializableItem for GitGraph {
                 selected_sha,
                 search_query,
                 search_case_sensitive,
+                search_in_changed_text,
                 hidden_columns,
             )
             .await
@@ -8385,7 +8717,7 @@ mod persistence {
     };
     use git::{
         Oid,
-        repository::{LogOrder, LogSource, RepoPath},
+        repository::{LinesOfFile, LogOrder, LogSource, RepoPath},
     };
     use workspace::WorkspaceDb;
 
@@ -8420,6 +8752,9 @@ mod persistence {
             sql!(
                 ALTER TABLE git_graphs ADD COLUMN hidden_columns INTEGER;
             ),
+            sql!(
+                ALTER TABLE git_graphs ADD COLUMN search_in_changed_text INTEGER;
+            ),
         ];
     }
 
@@ -8429,6 +8764,7 @@ mod persistence {
     pub const LOG_SOURCE_BRANCH: i32 = 1;
     pub const LOG_SOURCE_SHA: i32 = 2;
     pub const LOG_SOURCE_PATH: i32 = 3;
+    pub const LOG_SOURCE_LINES: i32 = 4;
 
     pub const LOG_ORDER_DATE: i32 = 0;
     pub const LOG_ORDER_TOPO: i32 = 1;
@@ -8441,6 +8777,7 @@ mod persistence {
             LogSource::Branch(_) => LOG_SOURCE_BRANCH,
             LogSource::Sha(_) => LOG_SOURCE_SHA,
             LogSource::Path(_) => LOG_SOURCE_PATH,
+            LogSource::Lines(_) => LOG_SOURCE_LINES,
         }
     }
 
@@ -8450,7 +8787,24 @@ mod persistence {
             LogSource::Branch(branch) => Some(branch.to_string()),
             LogSource::Sha(oid) => Some(oid.to_string()),
             LogSource::Path(path) => Some(path.as_unix_str().to_string()),
+            LogSource::Lines(lines) => Some(format!(
+                "{},{},{},{}",
+                lines.first,
+                lines.last,
+                lines.at,
+                lines.path.as_unix_str()
+            )),
         }
+    }
+
+    fn deserialize_lines(value: &str) -> Option<LinesOfFile> {
+        let mut parts = value.splitn(4, ',');
+        Some(LinesOfFile {
+            first: parts.next()?.parse().ok()?,
+            last: parts.next()?.parse().ok()?,
+            at: Oid::from_str(parts.next()?).ok()?,
+            path: RepoPath::new(parts.next()?).ok()?,
+        })
     }
 
     pub fn serialize_log_order(log_order: &LogOrder) -> i32 {
@@ -8482,6 +8836,12 @@ mod persistence {
                 .and_then(|v| RepoPath::new(v).ok())
                 .map(LogSource::Path)
                 .unwrap_or_default(),
+            Some(LOG_SOURCE_LINES) => state
+                .log_source_value
+                .as_ref()
+                .and_then(|v| deserialize_lines(v))
+                .map(LogSource::Lines)
+                .unwrap_or_default(),
             None | Some(_) => LogSource::default(),
         }
     }
@@ -8504,6 +8864,7 @@ mod persistence {
         pub selected_sha: Option<String>,
         pub search_query: Option<String>,
         pub search_case_sensitive: Option<bool>,
+        pub search_in_changed_text: Option<bool>,
         pub hidden_columns: Option<i32>,
     }
 
@@ -8519,15 +8880,16 @@ mod persistence {
                 selected_sha: Option<String>,
                 search_query: Option<String>,
                 search_case_sensitive: Option<bool>,
+                search_in_changed_text: Option<bool>,
                 hidden_columns: Option<i32>
             ) -> Result<()> {
                 INSERT OR REPLACE INTO git_graphs(
                     item_id, workspace_id, repo_working_path,
                     log_source_type, log_source_value, log_order,
                     selected_sha, search_query, search_case_sensitive,
-                    hidden_columns
+                    search_in_changed_text, hidden_columns
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             }
         }
 
@@ -8543,6 +8905,7 @@ mod persistence {
                 Option<String>,
                 Option<String>,
                 Option<bool>,
+                Option<bool>,
                 Option<i32>
             )>> {
                 SELECT
@@ -8553,6 +8916,7 @@ mod persistence {
                     selected_sha,
                     search_query,
                     search_case_sensitive,
+                    search_in_changed_text,
                     hidden_columns
                 FROM git_graphs
                 WHERE item_id = ? AND workspace_id = ?
@@ -10929,6 +11293,7 @@ mod tests {
             selected_sha: Some(sha.to_string()),
             search_query: Some("fix bug".to_string()),
             search_case_sensitive: Some(true),
+            search_in_changed_text: None,
             hidden_columns: None,
         };
 
@@ -10954,6 +11319,7 @@ mod tests {
             selected_sha: None,
             search_query: None,
             search_case_sensitive: None,
+            search_in_changed_text: None,
             hidden_columns: None,
         };
         assert_eq!(
@@ -11080,6 +11446,7 @@ mod tests {
             Some(persistence::LOG_ORDER_DATE),
             selected_sha.clone(),
             Some("some query".to_string()),
+            Some(true),
             Some(true),
             Some(
                 HiddenColumns::default()
@@ -11282,6 +11649,269 @@ mod tests {
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.search_matches_for_test(), vec![third_sha]);
         });
+    }
+
+    #[gpui::test]
+    async fn test_the_button_searches_the_text_that_commits_changed(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new("enter", menu::Confirm, None)]);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "till.txt": "content" }),
+        )
+        .await;
+        let dot_git = Path::new("/project/.git");
+        let shas: Vec<Oid> = (1..=3)
+            .map(|byte| Oid::from_bytes(&[byte; 20]).unwrap())
+            .collect();
+        let commit = |at: usize| {
+            Arc::new(InitialGraphCommitData {
+                sha: shas[at],
+                parents: shas.get(at + 1).copied().into_iter().collect(),
+                ref_names: match at {
+                    0 => vec!["HEAD".into(), "refs/heads/main".into()],
+                    _ => vec![],
+                },
+            })
+        };
+        fs.set_graph_commits(dot_git, vec![commit(0), commit(1), commit(2)]);
+        let messages = ["Take it away", "Name the Price", "Begin"];
+        fs.set_commit_data(
+            dot_git,
+            (0..3).map(|at| {
+                let data = CommitData {
+                    sha: shas[at],
+                    parents: commit(at).parents.clone(),
+                    author_name: "Author".into(),
+                    author_email: "author@example.com".into(),
+                    commit_timestamp: 3 - at as i64,
+                    subject: messages[at].into(),
+                    message: messages[at].into(),
+                };
+                (data, false)
+            }),
+        );
+        fs.set_changed_text(
+            dot_git,
+            [
+                (shas[0], "let price = 1;".into()),
+                (shas[2], "let price = 1;".into()),
+            ],
+        );
+
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("a repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        cx.run_until_parked();
+        git_graph.update_in(cx, |graph, window, cx| {
+            let editor = graph.search_state.editor.focus_handle(cx);
+            window.focus(&editor, cx);
+        });
+        cx.simulate_input("price");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let found = |cx: &mut gpui::VisualTestContext| {
+            git_graph.read_with(&*cx, |graph, _| graph.search_matches_for_test())
+        };
+        assert_eq!(found(cx), [shas[1]]);
+
+        let button = cx.debug_bounds("ICON-Diff").expect("the button is painted");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let mut in_changed_text = found(cx);
+        in_changed_text.sort_by_key(|sha| sha.to_string());
+        assert_eq!(in_changed_text, [shas[0], shas[2]]);
+
+        let file = |path: &str, old: Option<&str>, new: Option<&str>| CommitFile {
+            path: RepoPath::new(&path).unwrap(),
+            old_text: old.map(str::to_string),
+            new_text: new.map(str::to_string),
+            is_binary: false,
+        };
+        git_graph.update(cx, |graph, cx| {
+            graph.changed_files_view_mode = ChangedFilesViewMode::Flat;
+            graph.selected_commit_diff = Some(Arc::new(CommitDiff {
+                files: vec![
+                    file(
+                        "moved.txt",
+                        Some("let PRICE = 1;"),
+                        Some("\nlet price = 1;"),
+                    ),
+                    file("more.txt", Some("let price = 1;"), Some("price = price;")),
+                    file("new.txt", None, Some("price")),
+                ],
+                is_shallow_boundary: false,
+            }));
+            graph.look_for_found_files(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // The new one is listed first.
+        for (at, is_marked) in [(0, true), (1, false), (2, true)] {
+            let selector: &'static str =
+                Box::leak(format!("FOUND-IN-CHANGED-FILE-{at}").into_boxed_str());
+            assert_eq!(cx.debug_bounds(selector).is_some(), is_marked, "file {at}");
+        }
+
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(found(cx), [shas[1]]);
+        git_graph.read_with(&*cx, |graph, _| assert!(graph.found_files.is_empty()));
+    }
+
+    #[test]
+    fn test_rows_are_found_in_the_text_they_are_compared_to() {
+        // Two rows are added in front, two rows give way to one, one row is taken away.
+        let changes = [(0..2, 0..0), (4..5, 2..4), (7..7, 6..7)];
+        for (rows, found) in [
+            (0..1, None),
+            (0..2, None),
+            (0..3, Some(0..1)),
+            (2..4, Some(0..2)),
+            (3..4, Some(1..2)),
+            (4..5, Some(2..4)),
+            (5..6, Some(4..5)),
+            (6..7, Some(5..6)),
+            (6..8, Some(5..8)),
+            (7..8, Some(7..8)),
+            (20..21, Some(20..21)),
+        ] {
+            let told = rows_in_the_base(changes.iter().cloned(), rows.clone());
+            assert_eq!(told, found, "{rows:?}");
+        }
+        assert_eq!(rows_in_the_base(std::iter::empty(), 3..5), Some(3..5));
+    }
+
+    #[gpui::test]
+    async fn test_the_history_of_selected_lines_is_opened(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-h",
+                git::SelectionHistory,
+                Some("Editor"),
+            )]);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new(util::path!("/project")),
+            json!({
+                ".git": {},
+                "till.txt": "zero\none\nTWO\nthree\nfour\n",
+                "new.txt": "one\n",
+            }),
+        )
+        .await;
+        let head = Oid::from_bytes(&[7; 20]).unwrap();
+        fs.set_head_for_repo(
+            Path::new(util::path!("/project/.git")),
+            &[("till.txt", "one\ntwo\nthree\nfour\n".to_string())],
+            head.to_string(),
+        );
+        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let lines = |first: u32, last: u32| {
+            Some(LogSource::Lines(LinesOfFile {
+                path: RepoPath::new("till.txt").unwrap(),
+                first,
+                last,
+                at: head,
+            }))
+        };
+        for (file, selected, opened) in [
+            // The second end is in front of `four`, so that is not selected.
+            ("till.txt", (2, 1)..(4, 0), lines(2, 3)),
+            ("till.txt", (4, 2)..(4, 2), lines(4, 4)),
+            ("till.txt", (0, 0)..(0, 4), None),
+            ("till.txt", (5, 0)..(5, 0), None),
+            ("new.txt", (0, 0)..(0, 0), None),
+        ] {
+            let editor = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(
+                        Path::new(util::path!("/project")).join(file),
+                        workspace::OpenOptions::default(),
+                        window,
+                        cx,
+                    )
+                })
+                .await
+                .expect("the file opens")
+                .downcast::<Editor>()
+                .expect("in an editor");
+            editor.update_in(cx, |editor, window, cx| {
+                window.focus(&editor.focus_handle(cx), cx);
+                let point = |(row, column): (u32, u32)| language::Point::new(row, column);
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([point(selected.start)..point(selected.end)]);
+                });
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("ctrl-h");
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let graph = workspace.active_item_as::<GitGraph>(cx);
+                let source = graph
+                    .as_ref()
+                    .map(|graph| graph.read(cx).log_source.clone());
+                assert_eq!(source, opened, "{file} {selected:?}");
+                let said = workspace
+                    .notification_ids()
+                    .contains(&NotificationId::unique::<git::SelectionHistory>());
+                assert_eq!(said, opened.is_none(), "{file} {selected:?}");
+                workspace.clear_all_notifications(cx);
+                if let Some(graph) = graph {
+                    let id = graph.entity_id();
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.remove_item(id, false, false, window, cx);
+                    });
+                }
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn test_the_lines_of_a_history_are_kept(_cx: &mut TestAppContext) {
+        let source = LogSource::Lines(LinesOfFile {
+            path: RepoPath::new("a directory/one, two.txt").unwrap(),
+            first: 3,
+            last: 12,
+            at: Oid::from_bytes(&[0xab; 20]).unwrap(),
+        });
+        let state = persistence::SerializedGitGraphState {
+            log_source_type: Some(persistence::serialize_log_source_type(&source)),
+            log_source_value: persistence::serialize_log_source_value(&source),
+            ..Default::default()
+        };
+        assert_eq!(persistence::deserialize_log_source(&state), source);
     }
 
     #[gpui::test]
@@ -12611,7 +13241,7 @@ mod tests {
         cx.run_until_parked();
 
         git_graph.update(cx, |graph, cx| {
-            graph.selected_commit_diff = Some(CommitDiff {
+            graph.selected_commit_diff = Some(Arc::new(CommitDiff {
                 files: vec![CommitFile {
                     path: RepoPath::new("file.txt").expect("repository path should be valid"),
                     old_text: Some("content".into()),
@@ -12619,7 +13249,7 @@ mod tests {
                     is_binary: false,
                 }],
                 is_shallow_boundary: false,
-            });
+            }));
             graph.selected_commit_diff_stats = Some((1, 1));
             cx.notify();
         });

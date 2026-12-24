@@ -744,6 +744,16 @@ pub enum LogSource {
     Branch(SharedString),
     Sha(Oid),
     Path(RepoPath),
+    Lines(LinesOfFile),
+}
+
+/// Lines of a file, counted from one as they stand in a commit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LinesOfFile {
+    pub path: RepoPath,
+    pub first: u32,
+    pub last: u32,
+    pub at: Oid,
 }
 
 impl LogSource {
@@ -766,6 +776,19 @@ impl LogSource {
                 Cow::Borrowed("--"),
                 Cow::Borrowed(path.as_unix_str()),
             ],
+            LogSource::Lines(lines) => vec![
+                Cow::Owned(format!(
+                    "-L{},{}:{}",
+                    lines.first,
+                    lines.last,
+                    lines.path.as_unix_str()
+                )),
+                Cow::Borrowed("--no-patch"),
+                // Each commit comes from the one listed before it, not from one that is left
+                // out.
+                Cow::Borrowed("--parents"),
+                Cow::Owned(lines.at.to_string()),
+            ],
         };
         // Without a terminator git cannot tell a branch named `docs/rewrite` from a
         // `docs/rewrite` directory in the working tree, and refuses the argument as
@@ -777,9 +800,19 @@ impl LogSource {
     }
 }
 
+/// What of a commit is searched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchCommitsIn {
+    #[default]
+    Messages,
+    /// The text it adds or removes: it is found where a commit leaves more or less of it.
+    ChangedText,
+}
+
 pub struct SearchCommitArgs {
     pub query: SharedString,
     pub case_sensitive: bool,
+    pub within: SearchCommitsIn,
 }
 
 pub fn commit_hash_search_query(query: &str) -> Option<&str> {
@@ -3617,10 +3650,15 @@ impl GitRepository for RealGitRepository {
             let log_source_args = log_source.get_args()?;
             // Git parses a few `log` options before `--grep`, so it would read a separate
             // query like `-q` as one of them.
-            let grep_argument = format!("--grep={}", search_args.query);
+            let (query_argument, hash_query) = match search_args.within {
+                SearchCommitsIn::Messages => (
+                    format!("--grep={}", search_args.query),
+                    commit_hash_search_query(search_args.query.as_str())
+                        .map(|query| query.to_ascii_lowercase()),
+                ),
+                SearchCommitsIn::ChangedText => (format!("-S{}", search_args.query), None),
+            };
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
-            let hash_query = commit_hash_search_query(search_args.query.as_str())
-                .map(|query| query.to_ascii_lowercase());
 
             if hash_query.is_none() {
                 args.push("--fixed-strings");
@@ -3629,7 +3667,7 @@ impl GitRepository for RealGitRepository {
                     args.push("--regexp-ignore-case");
                 }
 
-                args.push(&grep_argument);
+                args.push(&query_argument);
             }
 
             args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
@@ -3645,7 +3683,18 @@ impl GitRepository for RealGitRepository {
 
             loop {
                 line_buffer.clear();
-                let bytes_read = reader.read_line(&mut line_buffer).await?;
+                let bytes_read = {
+                    let mut read = reader.read_line(&mut line_buffer).fuse();
+                    let mut nobody_waits = std::pin::pin!(request_tx.closed().fuse());
+                    select_biased! {
+                        _ = nobody_waits => {
+                            // Git may have minutes of history still to read.
+                            child.kill().log_err();
+                            0
+                        }
+                        bytes_read = read => bytes_read?,
+                    }
+                };
 
                 if bytes_read == 0 {
                     break;
@@ -3658,10 +3707,9 @@ impl GitRepository for RealGitRepository {
                     continue;
                 }
 
-                if let Ok(oid) = Oid::from_str(sha)
-                    && request_tx.send(oid).await.is_err()
-                {
-                    break;
+                if let Ok(oid) = Oid::from_str(sha) {
+                    // The next turn sees it where nobody waits any more.
+                    request_tx.send(oid).await.ok();
                 }
             }
 
@@ -5164,6 +5212,7 @@ mod tests {
                     SearchCommitArgs {
                         query: "initial".into(),
                         case_sensitive: false,
+                        within: SearchCommitsIn::Messages,
                     },
                     search_tx,
                 )
@@ -5212,6 +5261,7 @@ mod tests {
                     SearchCommitArgs {
                         query: query.into(),
                         case_sensitive: false,
+                        within: SearchCommitsIn::Messages,
                     },
                     search_tx,
                 )
@@ -5224,6 +5274,198 @@ mod tests {
             }
             assert_eq!(found, vec![commit_sha], "query {query:?}");
         }
+    }
+
+    /// A repository where each commit leaves `text` in `till.txt`, and those commits.
+    fn repository_of_texts(
+        texts: &[&str],
+        cx: &TestAppContext,
+    ) -> (tempfile::TempDir, RealGitRepository, Vec<Oid>) {
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        let commits = texts
+            .iter()
+            .enumerate()
+            .map(|(at, text)| {
+                fs::write(repo_dir.path().join("till.txt"), text).expect("failed to write file");
+                git_command(repo_dir.path(), ["add", "till.txt"]);
+                git_command(repo_dir.path(), ["commit", "-m", &format!("change {at}")]);
+                git_command_output(repo_dir.path(), ["rev-parse", "HEAD"])
+                    .parse()
+                    .expect("failed to parse commit sha")
+            })
+            .collect();
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+        (repo_dir, repository, commits)
+    }
+
+    #[gpui::test]
+    async fn test_search_finds_the_commits_that_add_and_remove_a_text(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let (_repo_dir, repository, commits) = repository_of_texts(
+            &[
+                "one\n",
+                "one\nThe Till -q\n",
+                "zero\none\nThe Till -q\n",
+                "zero\none\n",
+            ],
+            cx,
+        );
+
+        let path = RepoPath::new("till.txt").expect("a path");
+        for (query, case_sensitive, within, log_source, found) in [
+            (
+                "Till",
+                true,
+                SearchCommitsIn::ChangedText,
+                LogSource::All,
+                &[3, 1][..],
+            ),
+            (
+                "till",
+                true,
+                SearchCommitsIn::ChangedText,
+                LogSource::All,
+                &[],
+            ),
+            (
+                "till",
+                false,
+                SearchCommitsIn::ChangedText,
+                LogSource::All,
+                &[3, 1],
+            ),
+            (
+                "-q",
+                true,
+                SearchCommitsIn::ChangedText,
+                LogSource::Path(path),
+                &[3, 1],
+            ),
+            ("Till", true, SearchCommitsIn::Messages, LogSource::All, &[]),
+            (
+                "change 2",
+                true,
+                SearchCommitsIn::Messages,
+                LogSource::All,
+                &[2],
+            ),
+        ] {
+            let (search_tx, search_rx) = async_channel::unbounded();
+            let search_args = SearchCommitArgs {
+                query: query.into(),
+                case_sensitive,
+                within,
+            };
+            repository
+                .search_commits(log_source, search_args, search_tx)
+                .await
+                .expect("failed to search commits");
+            let told: Vec<Oid> = std::iter::from_fn(|| search_rx.try_recv().ok()).collect();
+            let found: Vec<Oid> = found.iter().map(|at| commits[*at]).collect();
+            assert_eq!(told, found, "{query} in {within:?}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_the_history_of_some_lines_of_a_file(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let (_repo_dir, repository, commits) = repository_of_texts(
+            &[
+                "one\ntwo\nthree\n",
+                "one\ntwo\nTHREE\n",
+                "zero\none\ntwo\nTHREE\n",
+                "zero\none\nTWO\nTHREE\n",
+                "nothing\n",
+            ],
+            cx,
+        );
+
+        for (first, last, changed) in [(4, 4, &[1, 0][..]), (3, 3, &[3, 0]), (3, 4, &[3, 1, 0])] {
+            let log_source = LogSource::Lines(LinesOfFile {
+                path: RepoPath::new("till.txt").expect("a path"),
+                first,
+                last,
+                at: commits[3],
+            });
+            let (graph_tx, graph_rx) = async_channel::unbounded();
+            repository
+                .initial_graph_data(log_source, LogOrder::DateOrder, graph_tx)
+                .await
+                .expect("failed to read the history");
+            let told: Vec<(Oid, Vec<Oid>)> = std::iter::from_fn(|| graph_rx.try_recv().ok())
+                .flatten()
+                .map(|commit| (commit.sha, commit.parents.to_vec()))
+                .collect();
+            let changed: Vec<(Oid, Vec<Oid>)> = changed
+                .iter()
+                .enumerate()
+                .map(|(at, commit)| {
+                    let before = changed.get(at + 1).map(|before| commits[*before]);
+                    (commits[*commit], before.into_iter().collect())
+                })
+                .collect();
+            assert_eq!(told, changed, "lines {first} to {last}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    async fn test_a_search_nobody_waits_for_stops_git(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let (repo_dir, _, _) = repository_of_texts(&["one\n"], cx);
+        let started = repo_dir.path().join("started");
+        let slow_git = repo_dir.path().join("slow_git");
+        let script = format!(
+            "#!/bin/sh\necho $$ > {}\nexec sleep 100\n",
+            started.display()
+        );
+        fs::write(&slow_git, script).expect("failed to write a program");
+        fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755))
+            .expect("failed to let it be run");
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some(slow_git),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let (search_tx, search_rx) = async_channel::unbounded();
+        let search_args = SearchCommitArgs {
+            query: "one".into(),
+            case_sensitive: true,
+            within: SearchCommitsIn::ChangedText,
+        };
+        let asked_at = std::time::Instant::now();
+        let searching = repository.search_commits(LogSource::All, search_args, search_tx);
+        let giving_up = {
+            let started = started.clone();
+            smol::unblock(move || {
+                while !fs::read_to_string(&started).is_ok_and(|id| id.ends_with('\n')) {
+                    std::thread::yield_now();
+                }
+                drop(search_rx);
+            })
+        };
+        let (searched, ()) = futures::join!(searching, giving_up);
+        searched.expect("a search that is given up is no failure");
+        assert!(asked_at.elapsed() < std::time::Duration::from_secs(60));
+
+        let id = fs::read_to_string(&started).expect("it was started");
+        let is_running = Path::new("/proc").join(id.trim()).exists();
+        assert!(!is_running, "the program still runs");
     }
 
     #[gpui::test]

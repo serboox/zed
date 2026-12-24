@@ -2942,6 +2942,17 @@ impl FakeFs {
         .unwrap();
     }
 
+    pub fn set_changed_text(
+        &self,
+        dot_git: &Path,
+        changed_text: impl IntoIterator<Item = (git::Oid, String)>,
+    ) {
+        self.with_git_state(dot_git, true, |state| {
+            state.changed_text = changed_text.into_iter().collect();
+        })
+        .unwrap();
+    }
+
     pub fn set_commit_data(
         &self,
         dot_git: &Path,

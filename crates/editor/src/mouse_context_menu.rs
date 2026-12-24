@@ -342,6 +342,12 @@ pub fn deploy_context_menu(
                     "Go to Implementation",
                     Box::new(GoToImplementation::default()),
                 )
+                .when(has_imports, |builder| {
+                    builder.action(
+                        "Go to Test or Tested Code",
+                        Box::new(zed_actions::editor::GoToTest),
+                    )
+                })
                 .action(
                     "Find All References",
                     Box::new(FindAllReferences::default()),
@@ -433,6 +439,15 @@ pub fn deploy_context_menu(
                     !has_git_repo,
                     "View File History",
                     Box::new(git::FileHistory),
+                )
+                .action_disabled_when(
+                    !has_git_repo,
+                    if has_selections {
+                        "View History of Selected Lines"
+                    } else {
+                        "View History of This Line"
+                    },
+                    Box::new(git::SelectionHistory),
                 );
             let builder = editor.addons.values().fold(builder, |menu, addon| {
                 addon.extend_context_menu(menu, window, cx)

@@ -41,9 +41,10 @@ use git::{
     repository::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
-        GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
-        PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LinesOfFile, LogOrder,
+        LogSource, PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
+        SearchCommitsIn, UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag,
+        is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -4326,6 +4327,10 @@ impl GitStore {
         let search_args = SearchCommitArgs {
             query: SharedString::from(envelope.payload.query),
             case_sensitive: envelope.payload.case_sensitive,
+            within: match envelope.payload.in_changed_text {
+                true => SearchCommitsIn::ChangedText,
+                false => SearchCommitsIn::Messages,
+            },
         };
 
         let (request_tx, request_rx) = async_channel::unbounded();
@@ -7580,6 +7585,7 @@ impl Repository {
                             log_source: Some(log_source_to_proto(&log_source)),
                             query: search_args.query.to_string(),
                             case_sensitive: search_args.case_sensitive,
+                            in_changed_text: search_args.within == SearchCommitsIn::ChangedText,
                         })
                         .await;
 
@@ -11767,6 +11773,14 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
             LogSource::Path(path) => {
                 proto::git_log_source::Source::Path(path.as_unix_str().to_owned())
             }
+            LogSource::Lines(lines) => {
+                proto::git_log_source::Source::Lines(proto::GitLogSourceLines {
+                    path: lines.path.as_unix_str().to_owned(),
+                    first: lines.first,
+                    last: lines.last,
+                    sha: lines.at.to_string(),
+                })
+            }
         }),
     }
 }
@@ -11782,6 +11796,12 @@ fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
         proto::git_log_source::Source::Path(path) => {
             Ok(LogSource::Path(RepoPath::from_proto(&path)?))
         }
+        proto::git_log_source::Source::Lines(lines) => Ok(LogSource::Lines(LinesOfFile {
+            path: RepoPath::from_proto(&lines.path)?,
+            first: lines.first,
+            last: lines.last,
+            at: Oid::from_str(&lines.sha)?,
+        })),
     }
 }
 
