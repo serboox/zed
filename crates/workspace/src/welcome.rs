@@ -5,6 +5,8 @@ use crate::{
     persistence::WorkspaceDb,
 };
 use agent_settings::AgentSettings;
+use collections::HashMap;
+use fs::Fs;
 use git::Clone as GitClone;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -16,12 +18,17 @@ use menu::{SelectNext, SelectPrevious};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use time::{OffsetDateTime, UtcOffset};
+use time_format::TimestampFormat;
 use ui::{ButtonLike, Divider, DividerColor, KeyBinding, Vector, VectorName, prelude::*};
 use util::ResultExt;
+use util::paths::PathExt as _;
 use zed_actions::{
     Extensions, OpenKeymap, OpenOnboarding, OpenSettings, assistant::ToggleFocus, command_palette,
 };
+
+const MOST_RECENT_PROJECTS: usize = 5;
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
 #[action(namespace = welcome)]
@@ -67,9 +74,18 @@ impl RenderOnce for SectionHeader {
     }
 }
 
+/// What tells a project from the others in the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectDetails {
+    path: SharedString,
+    branch: Option<SharedString>,
+    opened: Option<SharedString>,
+}
+
 #[derive(IntoElement)]
 struct SectionButton {
     label: SharedString,
+    details: Option<ProjectDetails>,
     icon: IconName,
     action: Box<dyn Action>,
     tab_index: usize,
@@ -86,11 +102,17 @@ impl SectionButton {
     ) -> Self {
         Self {
             label: label.into(),
+            details: None,
             icon,
             action: action.boxed_clone(),
             tab_index,
             focus_handle,
         }
+    }
+
+    fn details(mut self, details: ProjectDetails) -> Self {
+        self.details = Some(details);
+        self
     }
 }
 
@@ -98,6 +120,41 @@ impl RenderOnce for SectionButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = format!("onb-button-{}-{}", self.label, self.tab_index);
         let action_ref: &dyn Action = &*self.action;
+        let muted =
+            |text: SharedString| Label::new(text).size(LabelSize::Small).color(Color::Muted);
+        let named = |part: &'static str| {
+            let tab_index = self.tab_index;
+            move || format!("WELCOME-{tab_index}-{part}")
+        };
+        let details = self.details.map(|details| {
+            let path = h_flex().flex_1().min_w_0().justify_start().child(
+                div()
+                    .min_w_0()
+                    .debug_selector(named("PATH"))
+                    .child(muted(details.path).truncate_start()),
+            );
+            let branch = details.branch.map(|branch| {
+                h_flex()
+                    .min_w_0()
+                    .max_w(relative(0.3))
+                    .flex_shrink_1()
+                    .gap_1()
+                    .debug_selector(named("BRANCH"))
+                    .child(
+                        Icon::new(IconName::GitBranch)
+                            .color(Color::Muted)
+                            .size(IconSize::XSmall),
+                    )
+                    .child(muted(branch).truncate())
+            });
+            let opened = details.opened.map(|opened| {
+                div()
+                    .flex_none()
+                    .debug_selector(named("OPENED"))
+                    .child(muted(opened))
+            });
+            (path, branch, opened)
+        });
 
         ButtonLike::new(id)
             .tab_index(self.tab_index as isize)
@@ -109,10 +166,15 @@ impl RenderOnce for SectionButton {
                     .min_w_0()
                     .gap_2()
                     .justify_between()
+                    .debug_selector(named("ROW"))
                     .child(
                         h_flex()
                             .min_w_0()
+                            .when(details.is_some(), |name| {
+                                name.flex_none().max_w(relative(0.45))
+                            })
                             .gap_2()
+                            .debug_selector(named("NAME"))
                             .child(
                                 Icon::new(self.icon)
                                     .color(Color::Muted)
@@ -120,9 +182,14 @@ impl RenderOnce for SectionButton {
                             )
                             .child(Label::new(self.label).truncate()),
                     )
+                    .when_some(details, |row, (path, branch, opened)| {
+                        row.child(path).children(branch).children(opened)
+                    })
                     .child(
-                        KeyBinding::for_action_in(action_ref, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
+                        div().flex_none().debug_selector(named("KEYS")).child(
+                            KeyBinding::for_action_in(action_ref, &self.focus_handle, cx)
+                                .size(rems_from_px(12_f32)),
+                        ),
                     ),
             )
             .on_click(move |_, window, cx| {
@@ -246,6 +313,8 @@ pub struct WelcomePage {
     focus_handle: FocusHandle,
     fallback_to_recent_projects: bool,
     recent_workspaces: Option<Vec<RecentWorkspace>>,
+    /// What is checked out in the projects of the list, by their directory.
+    branches: HashMap<PathBuf, SharedString>,
 }
 
 impl WelcomePage {
@@ -272,8 +341,28 @@ impl WelcomePage {
                     .log_err()
                     .unwrap_or_default();
 
-                this.update(cx, |this, cx| {
+                let directories: Vec<PathBuf> = workspaces
+                    .iter()
+                    .take(MOST_RECENT_PROJECTS)
+                    .filter(|one| matches!(one.location, SerializedWorkspaceLocation::Local))
+                    .filter_map(|one| one.paths.paths().first().cloned())
+                    .collect();
+                let is_open = this.update(cx, |this, cx| {
                     this.recent_workspaces = Some(workspaces);
+                    cx.notify();
+                });
+                if is_open.is_err() {
+                    return;
+                }
+
+                let mut branches = HashMap::default();
+                for directory in directories {
+                    if let Some(branch) = branch_checked_out_in(fs.as_ref(), &directory).await {
+                        branches.insert(directory, SharedString::from(branch));
+                    }
+                }
+                this.update(cx, |this, cx| {
+                    this.branches = branches;
                     cx.notify();
                 })
                 .ok();
@@ -286,6 +375,31 @@ impl WelcomePage {
             focus_handle,
             fallback_to_recent_projects,
             recent_workspaces: None,
+            branches: HashMap::default(),
+        }
+    }
+
+    fn details_of(&self, workspace: &RecentWorkspace) -> ProjectDetails {
+        let directory = workspace.paths.paths().first();
+        let is_local = matches!(workspace.location, SerializedWorkspaceLocation::Local);
+        let path = directory.map(|directory| match is_local {
+            true => directory.compact().to_string_lossy().into_owned(),
+            false => directory.to_string_lossy().into_owned(),
+        });
+        let opened = OffsetDateTime::from_unix_timestamp(workspace.timestamp.timestamp())
+            .log_err()
+            .map(|opened| {
+                time_format::format_localized_timestamp(
+                    opened,
+                    OffsetDateTime::now_utc(),
+                    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+                    TimestampFormat::Relative,
+                )
+            });
+        ProjectDetails {
+            path: path.unwrap_or_default().into(),
+            branch: directory.and_then(|directory| self.branches.get(directory).cloned()),
+            opened: opened.map(SharedString::from),
         }
     }
 
@@ -427,12 +541,11 @@ impl WelcomePage {
         &self,
         project_index: usize,
         tab_index: usize,
-        location: &SerializedWorkspaceLocation,
-        paths: &PathList,
-    ) -> impl IntoElement {
-        let name = project_name(paths);
+        workspace: &RecentWorkspace,
+    ) -> impl IntoElement + use<> {
+        let name = project_name(&workspace.identity_paths);
 
-        let (icon, title) = match location {
+        let (icon, title) = match &workspace.location {
             SerializedWorkspaceLocation::Local => (IconName::Folder, name),
             SerializedWorkspaceLocation::Remote(_) => (IconName::Server, name),
         };
@@ -446,6 +559,7 @@ impl WelcomePage {
             tab_index,
             self.focus_handle.clone(),
         )
+        .details(self.details_of(workspace))
     }
 }
 
@@ -462,15 +576,10 @@ impl Render for WelcomePage {
             .as_ref()
             .into_iter()
             .flatten()
-            .take(5)
+            .take(MOST_RECENT_PROJECTS)
             .enumerate()
             .map(|(index, workspace)| {
-                self.render_recent_project(
-                    index,
-                    first_section_entries + index,
-                    &workspace.location,
-                    &workspace.identity_paths,
-                )
+                self.render_recent_project(index, first_section_entries + index, workspace)
             })
             .collect::<Vec<_>>();
 
@@ -505,6 +614,7 @@ impl Render for WelcomePage {
                     .id("welcome-content")
                     .p_8()
                     .max_w_128()
+                    .when(showing_recent_projects, |page| page.max_w(rems(48.)))
                     .size_full()
                     .gap_6()
                     .justify_center()
@@ -690,6 +800,34 @@ mod persistence {
     }
 }
 
+/// The branch of the repository a directory is in, or the commit where there is none.
+async fn branch_checked_out_in(fs: &dyn Fs, directory: &Path) -> Option<String> {
+    for above in directory.ancestors() {
+        let dot_git = above.join(".git");
+        let Some(metadata) = fs.metadata(&dot_git).await.ok().flatten() else {
+            continue;
+        };
+        let git_directory = match metadata.is_dir {
+            true => dot_git,
+            // A linked worktree and a submodule only say where theirs is.
+            false => {
+                let written = fs.load(&dot_git).await.ok()?;
+                above.join(written.strip_prefix("gitdir:")?.trim())
+            }
+        };
+        let head = fs.load(&git_directory.join("HEAD")).await.ok()?;
+        let head = head.trim();
+        return match head.strip_prefix("ref: refs/heads/") {
+            Some(branch) => Some(branch.to_string()),
+            None => head
+                .get(..7)
+                .filter(|commit| commit.chars().all(|letter| letter.is_ascii_hexdigit()))
+                .map(str::to_string),
+        };
+    }
+    None
+}
+
 fn project_name(paths: &PathList) -> String {
     let joined = paths
         .paths()
@@ -707,6 +845,168 @@ fn project_name(paths: &PathList) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persistence::model::{SerializedPaneGroup, SerializedWorkspace};
+    use fs::FakeFs;
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::Project;
+
+    async fn project_opened_at(
+        db: &WorkspaceDb,
+        id: i64,
+        path: &str,
+        timestamp: chrono::DateTime<chrono::Utc>,
+    ) {
+        db.save_workspace(SerializedWorkspace {
+            id: crate::WorkspaceId::from_i64(id),
+            location: SerializedWorkspaceLocation::Local,
+            paths: PathList::new(&[path]),
+            identity_paths: None,
+            center_group: SerializedPaneGroup::Pane(Default::default()),
+            window_bounds: None,
+            centered_layout: false,
+            display: None,
+            docks: Default::default(),
+            session_id: None,
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Vec::new(),
+            window_id: None,
+            path_style: util::paths::PathStyle::local(),
+        })
+        .await;
+        db.set_timestamp_for_tests(
+            crate::WorkspaceId::from_i64(id),
+            timestamp.format("%Y-%m-%d %H:%M:%S").to_string(),
+        )
+        .await
+        .expect("the time is kept");
+    }
+
+    #[gpui::test]
+    async fn test_recent_projects_tell_their_branch_and_their_time(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/work",
+            serde_json::json!({
+                "shop": {
+                    ".git": { "HEAD": "ref: refs/heads/a_branch_with_a_name_that_is_much_too_long\n" },
+                    "till.go": "",
+                },
+                "library": {
+                    ".git": { "HEAD": "0123456789abcdef0123456789abcdef01234567\n" },
+                    "inside": { "a.go": "" },
+                },
+                "notes": { "a.md": "" },
+                "linked": {
+                    ".git": "gitdir: ../repositories/linked\n",
+                    "a.go": "",
+                },
+                "repositories": { "linked": { "HEAD": "ref: refs/heads/feature/till\n" } },
+            }),
+        )
+        .await;
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let now = chrono::Utc::now();
+        for (id, path, ago) in [
+            (1, "/work/shop", chrono::Duration::minutes(5)),
+            (2, "/work/library/inside", chrono::Duration::hours(3)),
+            (3, "/work/notes", chrono::Duration::days(3)),
+            (4, "/work/linked", chrono::Duration::days(4)),
+        ] {
+            project_opened_at(&db, id, path, now - ago).await;
+        }
+
+        let project = Project::test(fs, [], cx).await;
+        let window =
+            cx.add_window(|window, cx| crate::MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |window, _| window.workspace().clone())
+            .expect("the window is open");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let handle = workspace.downgrade();
+        let page = cx.update(|window, cx| cx.new(|cx| WelcomePage::new(handle, true, window, cx)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(page.clone()), None, true, window, cx);
+        });
+        cx.run_until_parked();
+
+        let told: Vec<_> = page.read_with(cx, |page, _| {
+            let workspaces = page.recent_workspaces.iter().flatten();
+            workspaces
+                .map(|one| {
+                    let details = page.details_of(one);
+                    let text = |text: Option<SharedString>| text.unwrap_or_default().to_string();
+                    (
+                        details.path.to_string(),
+                        text(details.branch),
+                        text(details.opened),
+                    )
+                })
+                .collect()
+        });
+        let row = |path: &str, branch: &str, opened: &str| {
+            (path.to_string(), branch.to_string(), opened.to_string())
+        };
+        assert_eq!(
+            told,
+            [
+                row(
+                    "/work/shop",
+                    "a_branch_with_a_name_that_is_much_too_long",
+                    "5 minutes ago"
+                ),
+                row("/work/library/inside", "0123456", "3 hours ago"),
+                row("/work/notes", "", "3 days ago"),
+                row("/work/linked", "feature/till", "4 days ago"),
+            ]
+        );
+
+        // Behind the entries of the first section.
+        let first = CONTENT.0.entries.len();
+        for width in [1400., 700., 420.] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+            cx.run_until_parked();
+            for (at, parts) in [
+                (first, &["NAME", "PATH", "BRANCH", "OPENED", "KEYS"][..]),
+                (first + 2, &["NAME", "PATH", "OPENED", "KEYS"]),
+            ] {
+                let bounds_of = |part: &str, cx: &mut VisualTestContext| {
+                    let selector: &'static str =
+                        Box::leak(format!("WELCOME-{at}-{part}").into_boxed_str());
+                    cx.debug_bounds(selector)
+                        .unwrap_or_else(|| panic!("{selector} is painted at {width}"))
+                };
+                let row = bounds_of("ROW", cx);
+                assert!(row.right() <= gpui::px(width), "row {at} at {width}");
+                let mut behind = row.left();
+                for part in parts {
+                    let bounds = bounds_of(part, cx);
+                    assert!(
+                        behind <= bounds.left() && bounds.right() <= row.right() + gpui::px(0.5),
+                        "{part} of row {at} at {width}: {bounds:?} in {row:?}"
+                    );
+                    behind = bounds.right();
+                }
+                let name = bounds_of("NAME", cx);
+                assert!(
+                    name.size.width >= gpui::px(40.),
+                    "the name of row {at} at {width}"
+                );
+                let path = bounds_of("PATH", cx);
+                assert!(
+                    path.left() - name.right() <= gpui::px(9.),
+                    "the path of row {at} at {width} is not beside {name:?}: {path:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_project_name_empty() {

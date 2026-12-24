@@ -469,6 +469,7 @@ fn main() {
         )
     } else {
         crashes::force_backtrace();
+        reliability::keep_reports_of_panics(app_version.to_string());
         None
     };
 
@@ -803,6 +804,7 @@ fn main() {
         symbol_index::index_semantics::init(cx);
         symbol_index::symbol_completions::init(cx);
         symbol_index::missing_imports::init(cx);
+        symbol_index::go_to_test::init(cx);
         symbol_index::symbols_of_the_project::init(cx);
         // Python types, answered by `ty` in this process rather than by a
         // language server, where the servers said nothing.

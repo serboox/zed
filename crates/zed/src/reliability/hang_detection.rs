@@ -7,6 +7,7 @@ use gpui::{AppContext, TasksIncluded, profiler};
 use hang_telemetry::HangTelemetry;
 use ui::App;
 
+use super::what_happened::{self, Pulse};
 use crate::STARTUP_TIME;
 
 mod logging;
@@ -21,6 +22,10 @@ gpui::actions!(
         HangBackground,
         /// Causes a performance hang to test performance monitoring
         HangForeground,
+        /// Stops a debug build with a panic, to test what is kept of it
+        PanicInAction,
+        /// Makes a debug build stop answering, to test what is kept of it
+        HangForGood,
     ]
 );
 
@@ -33,6 +38,14 @@ pub(crate) fn start(client: Arc<Client>, cx: &mut App) {
 
     start_hang_detection(hang_time, client, cx);
 
+    if cfg!(debug_assertions) {
+        cx.on_action(|_: &PanicInAction, _| panic!("a panic that was asked for"));
+        cx.on_action(|_: &HangForGood, _| {
+            loop {
+                thread::park();
+            }
+        });
+    }
     cx.on_action(move |_: &HangAction, _| {
         log::warn!(
             "Hanging the foreground for {hang_time:?} by blocking in an action. \
@@ -82,6 +95,7 @@ fn start_hang_detection(report_longer_then: Duration, client: Arc<Client>, cx: &
     }
 
     let mut log = logging::Reporter::new(monitor_interval, report_longer_then, foreground_thread);
+    let mut pulse = Pulse::new(cx);
     // An OS thread keeps the legacy hang logs and task traces working while
     // the foreground or background executors are hung.
     thread::Builder::new()
@@ -95,6 +109,13 @@ fn start_hang_detection(report_longer_then: Duration, client: Arc<Client>, cx: &
                 let task_stats = profiler::take_all_stats(TasksIncluded::CompletedAndRunning);
                 let action_stats = profiler::take_action_stats();
 
+                what_happened::remember(&action_stats);
+                what_happened::look_for_a_hang(
+                    &mut pulse,
+                    &task_stats,
+                    &action_stats,
+                    foreground_thread,
+                );
                 let should_write_trace = log.check_and_report(&task_stats, &action_stats);
                 if should_write_trace {
                     if let Some(path) = task_traces::save_any(foreground_thread) {

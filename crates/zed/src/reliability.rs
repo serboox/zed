@@ -26,11 +26,17 @@ use util::ResultExt;
 use workspace::WorkspaceStore;
 
 mod hang_detection;
+#[cfg(target_os = "linux")]
+mod stack_of_a_thread;
+mod what_happened;
+
+pub(crate) use what_happened::install as keep_reports_of_panics;
 
 type ProjectRegistry = Rc<RefCell<Vec<WeakEntity<Project>>>>;
 
 pub fn init(client: Arc<Client>, workspace_store: Entity<WorkspaceStore>, cx: &mut App) {
     hang_detection::start(client.clone(), cx);
+    what_happened::show_what_was_left(cx);
     let projects = ProjectRegistry::default();
     start_memory_usage_logging(workspace_store, projects.clone(), cx);
 
