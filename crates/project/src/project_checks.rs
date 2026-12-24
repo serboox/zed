@@ -1,13 +1,18 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Output;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result};
 use collections::HashMap;
+use futures::channel::oneshot;
+use futures::future;
 use gpui::{App, Context, Global, Task};
 use util::process::{GroupStop, output_of_group};
+
+use crate::running_work::{RunningWorkRegistry, StopWork};
 
 /// What a check of a project has to cover.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +85,30 @@ impl ProjectChecks {
         }
     }
 
-    pub fn started(&mut self, run: GroupStop, task: Task<()>) {
+    pub fn started(&mut self, run: GroupStop, task: Task<()>, cx: &mut App) {
+        let project = self.root.as_ref().and_then(|root| root.file_name());
+        let project = project.unwrap_or_default().to_string_lossy();
+        let name = format!("Checking {project} with {}", self.tool);
+        // The task is dropped, and what the tool has started with it. The first half of an
+        // answer must not be taken for the whole of it.
+        let (stop, stopped) = oneshot::channel::<()>();
+        let stop = Mutex::new(Some(stop));
+        let stop: StopWork = Arc::new(move |_| {
+            let stop = stop.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(stop) = stop {
+                stop.send(()).ok();
+            }
+        });
+        let listed = RunningWorkRegistry::add(cx, name, Some(stop));
+        let task = cx.spawn(async move |_| {
+            let stopped = async {
+                if stopped.await.is_err() {
+                    future::pending::<()>().await;
+                }
+            };
+            future::select(task, pin!(stopped)).await;
+            drop(listed);
+        });
         self.running = Some(RunningCheck {
             stop: run,
             _task: task,
@@ -186,6 +214,7 @@ mod tests {
     use super::*;
     use gpui::{AppContext as _, TestAppContext};
     use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn files(names: &[&str]) -> CheckScope {
         CheckScope::ChangedFiles(names.iter().map(PathBuf::from).collect())
@@ -263,6 +292,61 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn a_check_is_listed_and_stopped_from_there(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let root = directory.path().join("shop");
+        std::fs::create_dir(&root).expect("the directory of the project");
+        let mut checks = ProjectChecks::new("tool");
+        let run = cx.update(|cx| checks.replace(root.clone(), CheckScope::Whole, cx));
+        let stop = run.stop_handle();
+        let answered = Arc::new(AtomicBool::new(false));
+        let task = cx.background_executor.spawn({
+            let answered = answered.clone();
+            async move {
+                let turn = run.wait_for_turn().await;
+                let script = "trap 'touch stopped; exit 1' INT; touch started; sleep 30 & wait";
+                turn.output(Path::new("/bin/sh"), ["-c", script]).await.ok();
+                answered.store(true, Ordering::Relaxed);
+            }
+        });
+        cx.update(|cx| checks.started(stop, task, cx));
+        wait_until("the check is up", cx, || root.join("started").exists());
+        cx.executor()
+            .advance_clock(crate::running_work::WORTH_TELLING_AFTER);
+        cx.run_until_parked();
+
+        let listed = |cx: &mut TestAppContext| -> Vec<(usize, String)> {
+            cx.update(|cx| {
+                RunningWorkRegistry::all(cx)
+                    .into_iter()
+                    .map(|(id, work)| (id, work.name.to_string()))
+                    .collect()
+            })
+        };
+        let all = listed(cx);
+        let [(id, name)] = all.as_slice() else {
+            panic!("one check runs: {all:?}");
+        };
+        assert_eq!(name, "Checking shop with tool");
+        cx.update(|cx| RunningWorkRegistry::stop(cx, *id));
+        wait_until("the check is stopped", cx, || root.join("stopped").exists());
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if listed(cx).is_empty() {
+                assert!(
+                    !answered.load(Ordering::Relaxed),
+                    "nobody reads what a stopped check has said"
+                );
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("a check that has ended is still listed");
+    }
+
     /// Two windows on one project, and two saves in one of them: at no moment
     /// do two processes of the tool run in that directory.
     #[cfg(unix)]
@@ -292,7 +376,7 @@ mod tests {
                 let turn = run.wait_for_turn().await;
                 turn.output(Path::new("/bin/sh"), ["-c", script]).await.ok();
             });
-            window.borrow_mut().started(stop, task);
+            cx.update(|cx| window.borrow_mut().started(stop, task, cx));
         };
         let started = || {
             std::fs::read_to_string(root.join("started"))

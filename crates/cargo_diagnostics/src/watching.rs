@@ -237,7 +237,7 @@ fn ask_the_compiler(
             log::warn!("showing what the compiler said: {error:#}");
         }
     });
-    watching.borrow_mut().checks.started(stop, task);
+    watching.borrow_mut().checks.started(stop, task, cx);
 }
 
 /// The root of the cargo project this editor has open, or nothing where it has

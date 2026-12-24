@@ -62,6 +62,7 @@ use gpui::{
 };
 use language::{Anchor, Buffer, BufferId, BufferRow, BufferSnapshot};
 use multi_buffer::MultiBuffer;
+use project::running_work::RunningWorkRegistry;
 use project::{
     DocumentHighlight, InlayHint, InvalidationStrategy, Location, LocationLink, ProjectTransaction,
     lsp_store::{BufferSemanticTokens, CacheInlayHints},
@@ -7597,9 +7598,20 @@ impl DatabasePanel {
             label,
             status: DumpStatus::Running,
         });
+        let panel = cx.weak_entity();
+        let listed = RunningWorkRegistry::add(
+            cx,
+            format!("Dumping {}", request.data_source),
+            Some(std::sync::Arc::new(move |cx: &mut gpui::App| {
+                panel
+                    .update(cx, |panel, cx| panel.dismiss_dump_task(task_id, cx))
+                    .log_err();
+            })),
+        );
         let dump = spawn_dump(request, password, resolved_output, cx);
         let handle = cx.spawn(async move |panel, cx| {
             let result = dump.await;
+            drop(listed);
             panel
                 .update(cx, |panel, cx| {
                     if let Some(task) = panel.dump.tasks.iter_mut().find(|task| task.id == task_id)
@@ -7811,9 +7823,9 @@ impl DatabasePanel {
         // sets the flag the export already checks before every write. An
         // export of a large result is exactly the work a reader wants to find
         // and stop without hunting for the panel that started it.
-        let listed = workspace::running_work::RunningWorkRegistry::add(
+        let listed = RunningWorkRegistry::add(
             cx,
-            SharedString::from(format!("Exporting to {}", output_path.display())),
+            format!("Exporting to {}", output_path.display()),
             Some(std::sync::Arc::new({
                 let cancelled = cancelled.clone();
                 move |_: &mut gpui::App| {
@@ -7976,6 +7988,16 @@ impl DatabasePanel {
             status: DumpStatus::Running,
         });
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listed = RunningWorkRegistry::add(
+            cx,
+            format!("Copying {source_table} to {target_label}"),
+            Some(std::sync::Arc::new({
+                let cancelled = cancelled.clone();
+                move |_: &mut gpui::App| {
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })),
+        );
         let cancelled_for_task = cancelled.clone();
         let source_table_for_task = source_table;
         let handle = cx.spawn_in(window, async move |panel, cx| {
@@ -8007,6 +8029,7 @@ impl DatabasePanel {
             });
             let Ok(copy) = copy else { return };
             let result = copy.await;
+            drop(listed);
             panel
                 .update(cx, |panel, cx| {
                     if let Some(task) = panel

@@ -233,7 +233,7 @@ fn ask_ruff(
             log::warn!("showing what ruff said: {error:#}");
         }
     });
-    watching.borrow_mut().checks.started(stop, task);
+    watching.borrow_mut().checks.started(stop, task, cx);
 }
 
 /// The root of the Python project this editor has open, or nothing where it

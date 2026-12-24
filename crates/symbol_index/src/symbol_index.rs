@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Priority, Subscription, Task};
+use project::running_work::RunningWorkRegistry;
 use project::trusted_worktrees::TrustedWorktrees;
 use project::worktree_store::WorktreeStore;
 use project::{Event as ProjectEvent, PathChange, Project, WorktreeId};
@@ -891,7 +892,7 @@ impl SymbolIndex {
             self.waiting.add(pass);
             return;
         }
-        let Some(symbols) = self.writer.take() else {
+        let Some(mut symbols) = self.writer.take() else {
             // Should not happen: `writer` is `None` only while `_task` is
             // `Some`, and that was just ruled out above. Recorded rather than
             // silently dropped, and retried once something else changes.
@@ -902,6 +903,14 @@ impl SymbolIndex {
         if matches!(pass, Pass::InitialBuild) {
             self.state = State::Building;
         }
+
+        let project = self.root.file_name().unwrap_or_default();
+        let name = format!("Reading the names of {}", project.to_string_lossy());
+        let listed = RunningWorkRegistry::add(cx, name, None);
+        symbols.tell_how_far = Some(Arc::new({
+            let progress = listed.progress();
+            move |how_far| progress.set(how_far)
+        }));
 
         let root = self.root.clone();
         let cores = self.cores;
@@ -919,6 +928,7 @@ impl SymbolIndex {
                     (pass, symbols, result)
                 })
                 .await;
+            drop(listed);
 
             this.update(cx, |this, cx| {
                 this.writer = Some(symbols);

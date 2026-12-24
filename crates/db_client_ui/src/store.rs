@@ -48,6 +48,7 @@ use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, SharedString, Task,
     TaskExt as _, WeakEntity,
 };
+use project::running_work::RunningWorkRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1359,8 +1360,11 @@ impl DatabaseStore {
         // reaches the column-loading phase and recomputes its own total.
         self.schema_load_progress.remove(&id);
         let preferred_database = conn.config.starting_database().filter(|d| !d.is_empty());
+        let name = format!("Reading the tables of {}", conn.config.label);
+        let listed = RunningWorkRegistry::add(cx, name, None);
 
         cx.spawn(async move |this, cx| {
+            let progress = listed.progress();
             // Captured out here so the failure handling below can tell whether
             // the connection it is about to blame is still the same one.
             let mut prefetched_epoch = None;
@@ -1466,6 +1470,7 @@ impl DatabaseStore {
                         .collect();
                     tables_introspected += wanted.len();
                     if tables_planned > 0 {
+                        progress.set(tables_introspected as f32 / tables_planned as f32);
                         this.update(cx, |store, cx| {
                             store
                                 .schema_load_progress
@@ -1532,6 +1537,7 @@ impl DatabaseStore {
                 anyhow::Ok(())
             }
             .await;
+            drop(listed);
             this.update(cx, |store, cx| {
                 store.prefetching_schema.remove(&id);
                 store.schema_load_progress.remove(&id);

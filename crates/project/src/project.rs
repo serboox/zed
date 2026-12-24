@@ -18,6 +18,7 @@ pub mod project_search;
 pub mod project_settings;
 mod registry_archive;
 mod registry_npm;
+pub mod running_work;
 pub mod search;
 pub mod task_inventory;
 pub mod task_store;

@@ -249,7 +249,7 @@ fn ask_the_toolchain(
             log::warn!("showing what the toolchain said: {error:#}");
         }
     });
-    watching.borrow_mut().checks.started(stop, task);
+    watching.borrow_mut().checks.started(stop, task, cx);
 }
 
 /// The root of the Go module this editor has open, or nothing where it has not

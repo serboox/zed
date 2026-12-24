@@ -206,7 +206,7 @@ fn ask_oxlint(
             log::warn!("showing what oxlint said: {error:#}");
         }
     });
-    watching.borrow_mut().checks.started(stop, task);
+    watching.borrow_mut().checks.started(stop, task, cx);
 }
 
 /// The root of the project this editor has open, or nothing where it has not

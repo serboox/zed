@@ -43,6 +43,8 @@ pub struct Symbols {
     pub(crate) connection: Connection,
     /// How many times others had written the store when that was last asked.
     written_by_others: Cell<Option<i64>>,
+    /// Hears how far a build has got, between zero and one.
+    pub tell_how_far: Option<Arc<dyn Fn(f32) + Send + Sync>>,
 }
 
 /// How far the write-ahead log beside a store is let grow before the space is
@@ -381,6 +383,7 @@ impl Symbols {
         Ok(Self {
             connection,
             written_by_others: Cell::new(None),
+            tell_how_far: None,
         })
     }
 
@@ -393,6 +396,7 @@ impl Symbols {
         let store = Self {
             connection,
             written_by_others: Cell::new(None),
+            tell_how_far: None,
         };
         // Before the tables are made, not after: a migration that throws away
         // what an older version wrote has to run while those tables are still
@@ -2135,7 +2139,10 @@ pub(crate) fn build_from(
             let mut writing = Writing::on(&store.connection)?;
             let mut facts = FactWriting::on(&store.connection)?;
             let mut stock = StockWriting::on(store)?;
-            for round in files.chunks(A_ROUND) {
+            for (number, round) in files.chunks(A_ROUND).enumerate() {
+                if let Some(tell) = &into.tell_how_far {
+                    tell((number * A_ROUND) as f32 / files.len() as f32);
+                }
                 let reading_started = Instant::now();
                 let looked: Vec<Looked> = pool.install(|| {
                     round
