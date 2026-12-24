@@ -821,6 +821,15 @@ pub trait Addon: 'static {
         menu
     }
 
+    fn extend_context_menu(
+        &self,
+        menu: ui::ContextMenu,
+        _: &mut Window,
+        _: &mut App,
+    ) -> ui::ContextMenu {
+        menu
+    }
+
     fn override_status_for_buffer_id(&self, _: BufferId, _: &App) -> Option<FileStatus> {
         None
     }

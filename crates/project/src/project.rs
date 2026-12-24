@@ -941,6 +941,18 @@ pub fn register_in_process_code_actions(source: Arc<dyn InProcessCodeActions>, c
         .push(source);
 }
 
+/// Whether a source in this process offered the action, and no language server. The
+/// command of such an action is the name of an action of the editor.
+pub fn is_in_process_code_action(action: &CodeAction, cx: &App) -> bool {
+    cx.try_global::<InProcessCodeActionSources>()
+        .is_some_and(|sources| {
+            sources
+                .0
+                .iter()
+                .any(|source| source.server_id() == action.server_id)
+        })
+}
+
 /// Everything an in-process formatter is told about the buffer it is asked
 /// to format.
 pub struct InProcessFormattingRequest {
@@ -5563,15 +5575,7 @@ impl Project {
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
-        let from_a_source = cx
-            .try_global::<InProcessCodeActionSources>()
-            .is_some_and(|sources| {
-                sources
-                    .0
-                    .iter()
-                    .any(|source| source.server_id() == action.server_id)
-            });
-        if from_a_source {
+        if is_in_process_code_action(&action, cx) {
             return self.apply_code_action_without_a_server(action, push_to_history, cx);
         }
         self.lsp_store.update(cx, |lsp_store, cx| {

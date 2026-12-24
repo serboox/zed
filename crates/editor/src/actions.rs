@@ -139,6 +139,17 @@ pub struct ConfirmCodeAction {
     pub item_ix: Option<usize>,
 }
 
+/// Writes the methods that a type lacks to implement an interface: in Go one that is chosen
+/// from a list, in Java and Rust those the type or the `impl` under the cursor names.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = editor)]
+#[serde(deny_unknown_fields)]
+pub struct ImplementInterface {
+    /// The only one to implement of all that are named there.
+    #[serde(default)]
+    pub of: Option<String>,
+}
+
 /// Toggles comment markers for the selected lines.
 #[derive(PartialEq, Clone, Deserialize, JsonSchema, Action)]
 #[action(namespace = editor)]

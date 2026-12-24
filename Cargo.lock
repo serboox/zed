@@ -991,6 +991,7 @@ dependencies = [
  "paths",
  "picker",
  "project",
+ "search_everywhere",
  "serde",
  "serde_json",
  "settings",
@@ -6677,6 +6678,7 @@ dependencies = [
  "regex",
  "release_channel",
  "schemars 1.2.2",
+ "search_everywhere",
  "semver",
  "serde",
  "serde_json",
@@ -20617,6 +20619,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "refactorings"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clock",
+ "editor",
+ "fs",
+ "gpui",
+ "grammars",
+ "language",
+ "languages",
+ "lsp",
+ "project",
+ "regex",
+ "semantic_index",
+ "serde_json",
+ "settings",
+ "symbol_index",
+ "theme",
+ "theme_settings",
+ "tree-sitter",
+ "util",
+ "workspace",
+ "zed_actions",
+]
+
+[[package]]
 name = "referencing"
 version = "0.51.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -21615,6 +21644,7 @@ dependencies = [
  "platform_title_bar",
  "project",
  "release_channel",
+ "search_everywhere",
  "semver",
  "serde_json",
  "settings",
@@ -24324,6 +24354,7 @@ dependencies = [
  "rodio",
  "schemars 1.2.2",
  "search",
+ "search_everywhere",
  "serde",
  "serde_json",
  "settings",
@@ -25889,13 +25920,16 @@ dependencies = [
  "editor",
  "fs",
  "futures 0.3.34",
+ "fuzzy",
  "gpui",
  "grammars",
  "language",
  "languages",
  "log",
  "lsp",
+ "menu",
  "paths",
+ "picker",
  "project",
  "python_types",
  "semantic_index",
@@ -25903,9 +25937,13 @@ dependencies = [
  "settings",
  "tempfile",
  "text",
+ "theme",
+ "theme_settings",
  "tree-sitter",
+ "ui",
  "util",
  "workspace",
+ "zed_actions",
 ]
 
 [[package]]
@@ -32352,6 +32390,7 @@ dependencies = [
  "python_types",
  "rayon",
  "recent_projects",
+ "refactorings",
  "release_channel",
  "remote",
  "remote_server",

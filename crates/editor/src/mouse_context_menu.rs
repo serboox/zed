@@ -3,14 +3,15 @@ use crate::{
     EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
     GoToTypeDefinition, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
     SelectionEffects, SelectionExt, ToDisplayPoint, ToggleCodeActions,
-    actions::{Format, FormatSelections},
+    actions::{Format, FormatSelections, ImplementInterface},
     selections_collection::SelectionsCollection,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{Context, DismissEvent, Entity, Focusable as _, Pixels, Point, Subscription, Window};
+use language::BufferSnapshot;
 use project::DisableAiSettings;
 use std::ops::Range;
-use text::PointUtf16;
+use text::{PointUtf16, ToOffset as _};
 use workspace::OpenInTerminal;
 use zed_actions::agent::AddSelectionToThread;
 use zed_actions::preview::{
@@ -156,6 +157,41 @@ fn display_ranges<'a>(
         .map(move |s| s.start.to_display_point(display_map)..s.end.to_display_point(display_map))
 }
 
+/// Whether a place is the name of a Go type right where the type or a method of it is
+/// declared.
+fn names_a_go_type(snapshot: &BufferSnapshot, at: text::Anchor) -> bool {
+    let is_go = snapshot
+        .language_at(at)
+        .is_some_and(|language| language.name().as_ref() == "Go");
+    let at = at.to_offset(snapshot);
+    let Some(name) = snapshot
+        .syntax_ancestor(at..at)
+        .filter(|node| is_go && node.kind() == "type_identifier")
+    else {
+        return false;
+    };
+    let mut around = name.parent();
+    while let Some(node) = around {
+        match node.kind() {
+            "type_spec" => {
+                return node.child_by_field_name("name") == Some(name)
+                    && node
+                        .child_by_field_name("type")
+                        .is_some_and(|kind| kind.kind() != "interface_type");
+            }
+            "parameter_list" => {
+                return node.parent().is_some_and(|method| {
+                    method.kind() == "method_declaration"
+                        && method.child_by_field_name("receiver") == Some(node)
+                });
+            }
+            "pointer_type" | "generic_type" | "parameter_declaration" => around = node.parent(),
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn deploy_context_menu(
     editor: &mut Editor,
     position: Option<Point<Pixels>>,
@@ -218,6 +254,10 @@ pub fn deploy_context_menu(
                         .is_some()
                 });
 
+        let is_on_a_go_type = buffer.anchor_to_buffer_anchor(anchor).is_some_and(
+            |(buffer_anchor, buffer_snapshot)| names_a_go_type(buffer_snapshot, buffer_anchor),
+        );
+
         let evaluate_selection = window.is_action_available(&EvaluateSelectedText, cx);
         let run_to_cursor = window.is_action_available(&RunToCursor, cx);
         let format_selections = window.is_action_available(&FormatSelections, cx);
@@ -257,7 +297,29 @@ pub fn deploy_context_menu(
                     })
             });
 
-        ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
+        let has_refactorings =
+            window.is_action_available(&zed_actions::refactorings::ExtractVariable, cx);
+        let refactored = focus.clone();
+        let has_imports = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .and_then(|buffer| buffer.read(cx).language())
+            .is_some_and(|language| {
+                matches!(
+                    language.name().as_ref(),
+                    "C" | "C++"
+                        | "Go"
+                        | "Java"
+                        | "JavaScript"
+                        | "Python"
+                        | "Rust"
+                        | "TSX"
+                        | "TypeScript"
+                )
+            });
+
+        ui::ContextMenu::build(window, cx, |menu, window, cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
                 .when(run_to_cursor, |builder| {
@@ -294,6 +356,24 @@ pub fn deploy_context_menu(
                 )
                 .separator()
                 .action("Rename Symbol", Box::new(Rename))
+                .when(has_refactorings, |builder| {
+                    builder.submenu("Refactor", move |menu, _window, _cx| {
+                        use zed_actions::refactorings::{
+                            ExtractFunction, ExtractVariable, InlineVariable,
+                        };
+
+                        menu.when_some(refactored.clone(), |menu, focus| menu.context(focus))
+                            .action("Extract Variable", Box::new(ExtractVariable))
+                            .action("Inline Variable", Box::new(InlineVariable))
+                            .action("Extract Function", Box::new(ExtractFunction))
+                    })
+                })
+                .when(is_on_a_go_type, |builder| {
+                    builder.action(
+                        "Implement Interface…",
+                        Box::new(ImplementInterface::default()),
+                    )
+                })
                 .action("Format Buffer", Box::new(Format))
                 .when(format_selections, |cx| {
                     cx.action("Format Selections", Box::new(FormatSelections))
@@ -305,6 +385,12 @@ pub fn deploy_context_menu(
                         quick_launch: false,
                     }),
                 )
+                .when(has_imports, |builder| {
+                    builder.action(
+                        "Add Missing Imports",
+                        Box::new(zed_actions::editor::AddMissingImports),
+                    )
+                })
                 .when(!disable_ai && has_selections, |this| {
                     this.action("Add to Agent Thread", Box::new(AddSelectionToThread))
                 })
@@ -348,6 +434,9 @@ pub fn deploy_context_menu(
                     "View File History",
                     Box::new(git::FileHistory),
                 );
+            let builder = editor.addons.values().fold(builder, |menu, addon| {
+                addon.extend_context_menu(menu, window, cx)
+            });
             match focus {
                 Some(focus) => builder.context(focus),
                 None => builder,

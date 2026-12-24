@@ -191,7 +191,10 @@ pub fn parsed(
     language: &str,
     contents: &[u8],
 ) -> Option<tree_sitter::Tree> {
-    let left_out = macros_left_out(language, contents);
+    let left_out = match language {
+        "rust" => constness_left_out(contents),
+        _ => macros_left_out(language, contents),
+    };
     let mut text = Cow::Borrowed(contents);
     for range in left_out {
         if let Some(letters) = text.to_mut().get_mut(range) {
@@ -201,6 +204,31 @@ pub fn parsed(
         }
     }
     parser.parse(text, None)
+}
+
+/// What a Rust text says of traits that hold in constants, as `const trait`, `const impl`
+/// and `[const] Clone` do, and of who may implement one, in order.
+///
+/// The grammar knows none of that and takes such a trait for a constant called `trait`,
+/// and half of what the Rust library declares is written that way.
+fn constness_left_out(contents: &[u8]) -> Vec<Range<usize>> {
+    static WRITTEN: LazyLock<Option<regex::bytes::Regex>> = LazyLock::new(|| {
+        let before_an_item = r"\b(const)\s+(?:(?:unsafe|auto)\s+)*(?:trait|impl)\b";
+        let in_a_bound = r"(\[const\]|~const)\s+[A-Za-z_:]";
+        let who_may_implement = r"\bpub\s+(impl\([^()\n]*\))\s";
+        regex::bytes::Regex::new(&format!(
+            "(?-u){before_an_item}|{in_a_bound}|{who_may_implement}"
+        ))
+        .log_err()
+    });
+    let Some(pattern) = WRITTEN.as_ref() else {
+        return Vec::new();
+    };
+    pattern
+        .captures_iter(contents)
+        .filter_map(|captures| captures.iter().skip(1).flatten().next())
+        .map(|left_out| left_out.range())
+        .collect()
 }
 
 /// The macros of a C or C++ text that decorate a declaration, as in
@@ -476,6 +504,36 @@ mod tests {
                 written.trim().to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_trait_that_holds_in_constants_is_read_as_any_other() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&grammar_parsing("rust").expect("the grammar of Rust"))
+            .expect("the grammar loads");
+        for (text, kind) in [
+            (
+                "pub const trait Add<Rhs = Self> {\n    type Output;\n}\n",
+                "trait_item",
+            ),
+            (
+                "pub const unsafe trait Shelf: [const] Named + ~const Sized {}\n",
+                "trait_item",
+            ),
+            ("pub impl(self) const trait Near {}\n", "trait_item"),
+            (
+                "const impl<T: [const] Add> Add for Bin<T> {}\n",
+                "impl_item",
+            ),
+            ("const TRAITS: [u8; 1] = [1];\n", "const_item"),
+        ] {
+            let tree = parsed(&mut parser, "rust", text.as_bytes()).expect("a tree");
+            let root = tree.root_node();
+            assert!(!root.has_error(), "{text}{}", root.to_sexp());
+            let item = root.named_child(0).map(|item| item.kind());
+            assert_eq!(item, Some(kind), "{text}");
+        }
     }
 
     #[test]

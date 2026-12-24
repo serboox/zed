@@ -21,7 +21,7 @@ use crate::refresh;
 use crate::said::{Said, What};
 use crate::targets;
 use crate::walk;
-use crate::written_types::{Base, last_of};
+use crate::written_types::{Base, GO_INTERFACE, last_of};
 use util::ResultExt as _;
 
 /// How many files one round of the build pass parses before its symbols are
@@ -1264,6 +1264,19 @@ impl Symbols {
         statement.map(|row| Ok(row.column_text(0)?.to_string()))
     }
 
+    /// The files that go by this name, whatever directory they are in.
+    pub fn files_called(&self, name: &str) -> Result<Vec<String>> {
+        let ending = format!("/{name}");
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT path FROM files WHERE path = ? OR substr(path, ?) = ? ORDER BY path",
+        )?;
+        statement.bind_text(1, name)?;
+        statement.bind_int64(2, -(ending.chars().count() as i64))?;
+        statement.bind_text(3, &ending)?;
+        statement.map(|row| Ok(row.column_text(0)?.to_string()))
+    }
+
     /// Whether a file right in this directory declares this name, and not as a member of
     /// some type.
     pub fn is_declared_in_directory(&self, directory: &str, name: &str) -> Result<bool> {
@@ -1302,6 +1315,21 @@ impl Symbols {
         statement.bind_int64(3, from.chars().count() as i64 + 1)?;
         statement.bind_int64(4, DEFINES)?;
         statement.map(read_definition)
+    }
+
+    /// The files of Go that declare a type which is an interface.
+    pub(crate) fn files_declaring_go_interfaces(&self) -> Result<Vec<String>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT DISTINCT files.path
+             FROM symbols
+             JOIN files ON files.id = symbols.file
+             WHERE symbols.gives = (SELECT id FROM type_names WHERE name = ?)
+               AND symbols.kind = (SELECT id FROM kinds WHERE name = 'type_spec')
+             ORDER BY files.path",
+        )?;
+        statement.bind_text(1, GO_INTERFACE)?;
+        statement.map(|row| Ok(row.column_text(0)?.to_string()))
     }
 
     /// Every file of `language` and of those that share its names.
@@ -1349,7 +1377,7 @@ impl Symbols {
 
     /// Every declaration of a name, bodies and announcements alike, at most
     /// `most` of them.
-    pub(crate) fn declared_or_announced(
+    pub fn declared_or_announced(
         &self,
         language: &str,
         name: &str,

@@ -190,6 +190,7 @@ members = [
     "crates/proxy_handshake",
     "crates/python_types",
     "crates/recent_projects",
+    "crates/refactorings",
     "crates/release_channel",
     "crates/remote",
     "crates/remote_connection",
@@ -500,6 +501,7 @@ proto_diagnostics = { path = "crates/proto_diagnostics" }
 proxy_handshake = { path = "crates/proxy_handshake" }
 python_types = { path = "crates/python_types" }
 recent_projects = { path = "crates/recent_projects" }
+refactorings = { path = "crates/refactorings" }
 rename_preview = { path = "crates/rename_preview" }
 release_channel = { path = "crates/release_channel" }
 remote = { path = "crates/remote" }

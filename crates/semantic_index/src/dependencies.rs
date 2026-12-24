@@ -64,6 +64,9 @@ const REFUSED_FOR: Duration = Duration::from_secs(60);
 
 const MOST_ARCHIVES: usize = 200;
 
+/// How many packages of Go outside of a project are gone through to list what they have.
+const MOST_GO_PACKAGES: usize = 3000;
+
 const A_TOOL_HAS: Duration = Duration::from_secs(10);
 
 /// Where cargo unpacks what is published, each version once.
@@ -589,6 +592,43 @@ impl Dependencies {
             .get(name)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Where the sources of a Go package from outside the project are.
+    pub(crate) fn go_directory_of(&self, asker: &Asker, import_path: &str) -> Option<PathBuf> {
+        self.go_package(asker, import_path)
+            .map(|package| package.root)
+    }
+
+    /// The Go packages a file of the project may import from outside of it, with the
+    /// directory of each: those of the library, and those of the modules its `go.mod` asks
+    /// for by itself and not on behalf of another.
+    pub(crate) fn go_packages_around(&self, asker: &Asker) -> Vec<(String, PathBuf)> {
+        let mut found = Vec::new();
+        if let Some(root) = &self.toolchains.go().root {
+            go_packages_below(&root.join("src"), "", &mut found);
+        }
+        let Some(module) = asker.nearest("go.mod") else {
+            return found;
+        };
+        let (Some(directory), Ok(written)) = (module.parent(), std::fs::read_to_string(&module))
+        else {
+            return found;
+        };
+        let its_own: String = written
+            .lines()
+            .filter(|line| !line.trim_end().ends_with("// indirect"))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        for (module, _) in GoRequirements::read(&its_own).required {
+            let sources = Some(directory.join("vendor").join(&module))
+                .filter(|vendored| vendored.is_dir())
+                .or_else(|| self.go_directory_of(asker, &module));
+            if let Some(sources) = sources {
+                go_packages_below(&sources, &module, &mut found);
+            }
+        }
+        found
     }
 
     /// Whether there is a library of Rust to look a method up in.
@@ -1456,11 +1496,14 @@ impl Package {
             Sources::WholeCrate => SourceFile::at(&self.root.join("Cargo.toml")),
             _ => None,
         };
+        // Read before `const trait` could be, half of the Rust library is missing.
+        let read_with = (self.language == "rust").then(|| "const traits".to_string());
         a_hash_of(
             files
                 .iter()
                 .chain(&manifest)
-                .flat_map(|file| [spelled(&file.path), file.fingerprint()]),
+                .flat_map(|file| [spelled(&file.path), file.fingerprint()])
+                .chain(read_with),
         )
     }
 
@@ -1653,6 +1696,47 @@ pub fn is_offered_by_its_go_package(one: &Definition) -> bool {
         && per_language::declares_at_package_level("go", &one.kind)
         && !per_language::out_of_the_servers_build("go", &one.path)
         && !one.path.ends_with("_test.go")
+}
+
+/// The packages in a directory and below it that others may import, with their import
+/// paths.
+fn go_packages_below(directory: &Path, import_path: &str, found: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut has_sources = false;
+    let mut below = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let is_left_out = matches!(name.as_str(), "internal" | "vendor" | "testdata" | "cmd")
+                || name.starts_with(['.', '_']);
+            if !is_left_out {
+                below.push(name);
+            }
+        } else {
+            has_sources |= name.ends_with(".go") && !name.ends_with("_test.go");
+        }
+    }
+    if has_sources && !import_path.is_empty() {
+        found.push((import_path.to_string(), directory.to_path_buf()));
+    }
+    below.sort();
+    for name in below {
+        let inside = directory.join(&name);
+        // Another module, which is asked for by itself.
+        if inside.join("go.mod").is_file() {
+            continue;
+        }
+        if found.len() >= MOST_GO_PACKAGES {
+            return;
+        }
+        let import_path = match import_path.is_empty() {
+            true => name,
+            false => format!("{import_path}/{name}"),
+        };
+        go_packages_below(&inside, &import_path, found);
+    }
 }
 
 fn packages_of_the_go_library(

@@ -237,6 +237,8 @@ pub mod editor {
             MoveDown,
             /// Reveals the current file in the system file manager.
             RevealInFileManager,
+            /// Imports every name that the file uses and neither declares nor imports.
+            AddMissingImports,
         ]
     );
 }
@@ -355,6 +357,22 @@ pub mod local_history {
             Show,
             /// Lists the files that are gone from the project and can be brought back.
             ShowDeleted,
+        ]
+    );
+}
+
+pub mod refactorings {
+    use gpui::actions;
+
+    actions!(
+        refactorings,
+        [
+            /// Gives the selected expression, or the one around the cursor, a name in front of its statement. Pressed again, takes a larger one.
+            ExtractVariable,
+            /// Writes the value of the variable under the cursor in the place of its name everywhere.
+            InlineVariable,
+            /// Makes a function of the selected statements or of the selected expression.
+            ExtractFunction,
         ]
     );
 }
@@ -892,6 +910,9 @@ pub mod database_panel {
             /// Toggles showing each statement's result inline, below the
             /// statement, instead of only in the bottom-dock results tab.
             ToggleInlineResults,
+            /// Keeps the selection of a console, or the statement at its cursor,
+            /// under a name in the connection's folder of saved queries.
+            SaveQuery,
             /// Collapses the selected folder in the Database Explorer tree.
             CollapseSelectedEntry,
             /// Expands the selected folder in the Database Explorer tree.

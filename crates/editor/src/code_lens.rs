@@ -70,6 +70,18 @@ pub(super) fn try_handle_client_command(
     };
 
     let arguments = command.arguments.as_deref().unwrap_or_default();
+    if project::is_in_process_code_action(action, cx) {
+        return match cx.build_action(&command.command, arguments.first().cloned()) {
+            Ok(action) => {
+                window.dispatch_action(action, cx);
+                true
+            }
+            Err(error) => {
+                log::error!("a code action names an action there is none of: {error}");
+                false
+            }
+        };
+    }
     let project = workspace.read(cx).project().clone();
     let path_style = workspace.read(cx).path_style(cx);
     let client_command = project

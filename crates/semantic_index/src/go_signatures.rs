@@ -6,7 +6,7 @@ use crate::go_packages::{self, GoModules};
 use crate::written_types::is_a_type_parameter;
 
 /// The types every Go file has without a word about them.
-const TYPES_OF_GO_ITSELF: &[&str] = &[
+pub(crate) const TYPES_OF_GO_ITSELF: &[&str] = &[
     "any",
     "bool",
     "byte",

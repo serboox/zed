@@ -70,6 +70,7 @@ impl InProcessCompletions for ProjectSymbols {
             let range = snapshot.anchor_before(start)..snapshot.anchor_after(offset);
             let writing = Writing {
                 buffer: buffer.downgrade(),
+                index: index.downgrade(),
                 root: index.read(cx).root().to_path_buf(),
                 // A member is reached through its type and is not imported.
                 written_in: None,
@@ -218,6 +219,7 @@ impl NamesOfTheProject {
         }
         let writing = Writing {
             buffer: self.buffer.downgrade(),
+            index: self.index.downgrade(),
             root: index.root().to_path_buf(),
             written_in: path_of(&self.buffer, cx),
         };
@@ -235,6 +237,7 @@ fn offered_by_go_packages(
     let range = names.range();
     let writing = Writing {
         buffer: names.buffer.downgrade(),
+        index: names.index.downgrade(),
         root: names.index.read(cx).root().to_path_buf(),
         // The name of the package is there already.
         written_in: None,
@@ -384,6 +387,7 @@ type OnConfirm = Arc<dyn Send + Sync + Fn(CompletionIntent, &mut Window, &mut Ap
 /// be derived and where the line would go.
 struct Writing {
     buffer: WeakEntity<Buffer>,
+    index: WeakEntity<crate::SymbolIndex>,
     /// The directory the index's relative paths are relative to.
     root: PathBuf,
     /// The file being typed into, relative to that root. `None` for a buffer
@@ -411,6 +415,7 @@ fn bringing_the_import_line(
     let written_in = writing.written_in.clone()?;
     let root = writing.root.clone();
     let buffer = writing.buffer.clone();
+    let index = writing.index.clone();
     let definition = definition.clone();
     Some(Arc::new(move |intent, _window, cx| {
         // A composing reader has not settled on this name yet, and an import
@@ -422,9 +427,16 @@ fn bringing_the_import_line(
         let Some(buffer) = buffer.upgrade() else {
             return false;
         };
+        let is_of_c = matches!(definition.language.as_str(), "c" | "cpp");
+        let include = index.upgrade().filter(|_| is_of_c).and_then(|index| {
+            let text = buffer.read(cx).text();
+            index.read(cx).include_of(&definition, &written_in, &text)
+        });
         buffer.update(cx, |buffer, cx| {
             let text = buffer.text();
-            let insertions = if written_in.ends_with(".go") {
+            let insertions = if is_of_c {
+                include.into_iter().collect()
+            } else if written_in.ends_with(".go") {
                 let name_at = written_at.to_offset(&buffer.snapshot());
                 the_import_line::for_a_go_name(&root, &definition, &written_in, &text, name_at)
             } else {
@@ -528,6 +540,7 @@ mod tests {
     fn nowhere() -> Writing {
         Writing {
             buffer: WeakEntity::new_invalid(),
+            index: WeakEntity::new_invalid(),
             root: PathBuf::new(),
             written_in: None,
         }

@@ -1411,7 +1411,7 @@ struct RustScopes {
     globs: Vec<String>,
 }
 
-const RUST_ITEMS: &[&str] = &[
+pub(crate) const RUST_ITEMS: &[&str] = &[
     "function_item",
     "function_signature_item",
     "struct_item",
@@ -1426,7 +1426,7 @@ const RUST_ITEMS: &[&str] = &[
 ];
 
 /// The inline modules a Rust word is written inside of, outermost first.
-fn inline_modules_around(word: Node, contents: &[u8]) -> Vec<String> {
+pub(crate) fn inline_modules_around(word: Node, contents: &[u8]) -> Vec<String> {
     let mut found = Vec::new();
     let mut current = word;
     while let Some(parent) = current.parent() {
@@ -1901,7 +1901,7 @@ fn a_whole_file(path: String, name: &str) -> Definition {
 
 /// Where the standard library keeps what `#[derive(..)]` can name without an
 /// import, the macro beside the trait.
-fn derived_from_the_rust_library(name: &str) -> Option<&'static str> {
+pub(crate) fn derived_from_the_rust_library(name: &str) -> Option<&'static str> {
     Some(match name {
         "Clone" => "std::clone",
         "Copy" => "std::marker",
@@ -1915,7 +1915,7 @@ fn derived_from_the_rust_library(name: &str) -> Option<&'static str> {
 
 /// Where the standard library declares what every Rust file has without
 /// importing it.
-fn in_the_rust_prelude(name: &str, is_a_macro: bool) -> Option<&'static str> {
+pub(crate) fn in_the_rust_prelude(name: &str, is_a_macro: bool) -> Option<&'static str> {
     if is_a_macro {
         return matches!(
             name,
@@ -2254,7 +2254,7 @@ fn is_at_the_java_path(package: &str, one: &Definition, path: &str) -> bool {
     }
 }
 
-const OF_JAVA_LANG: &[&str] = &[
+pub(crate) const OF_JAVA_LANG: &[&str] = &[
     "AbstractMethodError",
     "Appendable",
     "ArithmeticException",

@@ -38,6 +38,23 @@ pub struct IncludeGraph {
     roots: Vec<String>,
     /// The include directories the compiler is given outside the project.
     outside_roots: Vec<PathBuf>,
+    /// How often the project's own includes are written from each directory of it.
+    written_from: HashMap<String, WrittenFrom>,
+    /// How many are written from the directory of the including file itself.
+    written_from_beside: usize,
+}
+
+#[derive(Debug, Default)]
+struct WrittenFrom {
+    times: usize,
+    in_angles: usize,
+}
+
+/// A header as an include names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Spelled {
+    pub path: String,
+    pub in_angles: bool,
 }
 
 #[derive(Debug, Default)]
@@ -100,6 +117,9 @@ impl IncludeGraph {
                 continue;
             };
             let included = graph.where_it_is(&path, &said);
+            if let Some(included) = included {
+                graph.note_where_it_is_written_from(&path, &said, included);
+            }
             let Some(file) = graph.files.get_mut(including) else {
                 continue;
             };
@@ -222,6 +242,72 @@ impl IncludeGraph {
             (only, None) => only,
             _ => None,
         }
+    }
+
+    fn note_where_it_is_written_from(&mut self, path: &str, said: &Said, included: usize) {
+        let Some(header) = self.files.get(included).map(|file| file.path.as_str()) else {
+            return;
+        };
+        let Some(root) = header
+            .strip_suffix(said.means.as_str())
+            .filter(|root| root.is_empty() || root.ends_with('/'))
+        else {
+            return;
+        };
+        let root = root.trim_end_matches('/');
+        if said.what == What::IncludesFromHere && root == candidates::directory_of(path) {
+            self.written_from_beside += 1;
+            return;
+        }
+        let written_from = self.written_from.entry(root.to_string()).or_default();
+        written_from.times += 1;
+        written_from.in_angles += usize::from(said.what == What::Includes);
+    }
+
+    /// How the file at `path` includes the one at `header`: from the directory the
+    /// project's own includes are written from most, or from its own.
+    pub fn spelled_from(&self, path: &str, header: &str) -> Spelled {
+        let below = |root: &str| match root.is_empty() {
+            true => Some(header.to_string()),
+            false => Some(header.strip_prefix(root)?.strip_prefix('/')?.to_string()),
+        };
+        let in_quotes = |path: String| Spelled {
+            path,
+            in_angles: false,
+        };
+        let own_directory = candidates::directory_of(path);
+        let beside = below(own_directory);
+        let from_a_root = self
+            .written_from
+            .iter()
+            .filter_map(|(root, written_from)| Some((written_from, root, below(root)?)))
+            .max_by_key(|(written_from, root, _)| (written_from.times, root.len(), *root));
+        if let Some((written_from, _, spelled)) = from_a_root
+            && (beside.is_none() || written_from.times > self.written_from_beside)
+        {
+            return Spelled {
+                path: spelled,
+                in_angles: written_from.in_angles * 2 > written_from.times,
+            };
+        }
+        if let Some(beside) = beside {
+            return in_quotes(beside);
+        }
+        let from_the_compiler = self
+            .roots
+            .iter()
+            .filter_map(|root| Some((root.len(), below(root.trim_matches('/'))?)))
+            .max_by_key(|(length, _)| *length);
+        if let Some((_, spelled)) = from_the_compiler {
+            return in_quotes(spelled);
+        }
+        let own: Vec<&str> = own_directory.split('/').collect();
+        let its: Vec<&str> = header.split('/').collect();
+        let shared = own.iter().zip(&its).take_while(|(one, other)| one == other);
+        let shared = shared.count();
+        let climbs = own.len() - shared;
+        let below = its.get(shared..).unwrap_or_default();
+        in_quotes(format!("{}{}", "../".repeat(climbs), below.join("/")))
     }
 
     /// What the file at `path` sees. `said` is what its text says now, which may
@@ -451,6 +537,73 @@ mod tests {
         let mut files: Vec<String> = reached.files.iter().cloned().collect();
         files.sort();
         (files, reached.outside)
+    }
+
+    #[test]
+    fn a_header_is_spelled_the_way_the_project_spells_its_others() {
+        let from_a_root = [
+            (
+                "src/one/one.c",
+                "#include \"stock/shelf.h\"\n#include \"one.h\"\n",
+            ),
+            ("src/one/two.c", "#include \"stock/shelf.h\"\n"),
+            ("src/one/one.h", "\n"),
+            ("src/stock/shelf.h", "\n"),
+            ("src/stock/bin.h", "\n"),
+        ];
+        let in_angles = [
+            ("src/one.cpp", "#include <shop/shelf.hpp>\n"),
+            ("include/shop/shelf.hpp", "\n"),
+            ("include/shop/bin.hpp", "\n"),
+        ];
+        let beside = [
+            ("app/one.c", "#include \"one.h\"\n"),
+            ("app/one.h", "\n"),
+            ("app/two.h", "\n"),
+            ("lib/shelf.h", "\n"),
+        ];
+        for (files, path, header, expected) in [
+            (
+                from_a_root.as_slice(),
+                "src/till.c",
+                "src/stock/bin.h",
+                "stock/bin.h",
+            ),
+            (
+                from_a_root.as_slice(),
+                "src/one/three.c",
+                "src/stock/bin.h",
+                "stock/bin.h",
+            ),
+            (
+                from_a_root.as_slice(),
+                "src/stock/bin.c",
+                "src/stock/bin.h",
+                "stock/bin.h",
+            ),
+            (
+                in_angles.as_slice(),
+                "src/two.cpp",
+                "include/shop/bin.hpp",
+                "<shop/bin.hpp>",
+            ),
+            (beside.as_slice(), "app/three.c", "app/two.h", "two.h"),
+            (
+                beside.as_slice(),
+                "app/three.c",
+                "lib/shelf.h",
+                "../lib/shelf.h",
+            ),
+            (beside.as_slice(), "main.c", "lib/shelf.h", "lib/shelf.h"),
+        ] {
+            let (_project, graph) = a_graph_of(files);
+            let spelled = graph.spelled_from(path, header);
+            let told = match spelled.in_angles {
+                true => format!("<{}>", spelled.path),
+                false => spelled.path,
+            };
+            assert_eq!(told, expected, "{header} in {path}");
+        }
     }
 
     #[test]

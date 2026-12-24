@@ -31,7 +31,10 @@ use util::ResultExt as _;
 use workspace::Workspace;
 
 pub mod call_hierarchy;
+mod implement_interface;
 pub mod index_semantics;
+mod interface_picker;
+pub mod missing_imports;
 pub mod symbol_completions;
 pub mod symbols_of_the_project;
 mod the_import_line;
@@ -46,6 +49,8 @@ mod bringing_the_import_line;
 mod going_to_a_qualified_name;
 #[cfg(test)]
 mod how_long_the_index_takes;
+#[cfg(test)]
+mod importing_unknown_names;
 #[cfg(test)]
 mod names_from_outside_the_project;
 #[cfg(test)]
@@ -1042,10 +1047,28 @@ impl LookingForGoPackages {
 
     fn could_be_imported(&self, store: &Symbols) -> Result<Option<Vec<GoPackage>>> {
         const MOST_TO_CHOOSE_FROM: usize = 3;
-        let here = directory_of(&self.asker.path);
-        if self.qualifier == "main" || store.is_declared_in_directory(here, &self.qualifier)? {
+        if self.is_no_package(store)? {
             return Ok(None);
         }
+        let found = self.importable(store, MOST_TO_CHOOSE_FROM, |package| {
+            !package.offers.is_empty()
+        })?;
+        Ok((!found.is_empty()).then_some(found))
+    }
+
+    /// Whether the package of the file itself declares the name.
+    fn is_no_package(&self, store: &Symbols) -> Result<bool> {
+        let here = directory_of(&self.asker.path);
+        Ok(self.qualifier == "main" || store.is_declared_in_directory(here, &self.qualifier)?)
+    }
+
+    fn importable(
+        &self,
+        store: &Symbols,
+        most: usize,
+        is_wanted: impl Fn(&GoPackage) -> bool,
+    ) -> Result<Vec<GoPackage>> {
+        let here = directory_of(&self.asker.path);
         let import_path_of = |directory: &str| self.go_modules.as_ref()?.import_path_of(directory);
         let asking = import_path_of(here).unwrap_or_default();
         let called_so_here: Vec<String> = store
@@ -1098,14 +1121,14 @@ impl LookingForGoPackages {
                 Some(_) => continue,
             };
             let package = self.package(store, import_path, is_imported)?;
-            if !package.offers.is_empty() {
+            if is_wanted(&package) {
                 found.push(package);
             }
-            if found.len() == MOST_TO_CHOOSE_FROM {
+            if found.len() == most {
                 break;
             }
         }
-        Ok((!found.is_empty()).then_some(found))
+        Ok(found)
     }
 
     fn package(&self, store: &Symbols, import_path: &str, is_imported: bool) -> Result<GoPackage> {
@@ -1278,6 +1301,7 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+    implement_interface::init(cx);
 
     // After the projects of this session have opened theirs.
     let executor = cx.background_executor().clone();
