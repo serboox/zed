@@ -353,6 +353,24 @@ fn on_the_plaque(
     true
 }
 
+/// Points the plaque of `workspace` at a configuration, as a click on its row in the
+/// list does, and starts it when `run` is set, as Enter does there. Says whether the
+/// workspace has a plaque.
+pub(crate) fn choose_on_the_plaque(
+    workspace: &Workspace,
+    pointing: Pointing,
+    run: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    on_the_plaque(workspace, window, cx, move |plaque, window, cx| {
+        plaque.point_at(pointing, cx);
+        if run {
+            plaque.run(window, cx);
+        }
+    })
+}
+
 /// Makes the keys do what the plaque's buttons do. A key with no plaque to act
 /// on goes on to whatever else is bound to it.
 pub(crate) fn register_the_keys(workspace: &mut Workspace) {
@@ -978,29 +996,32 @@ impl ConfigurationsToolbar {
         .detach();
     }
 
-    /// What the dropdown lists: the ones the project keeps, then the ones run on
-    /// the spot, each with what pressing it would do.
     pub fn listed(&self, cx: &App) -> Vec<(SharedString, Pointing)> {
-        let store = self.store.read(cx);
-        let mut listed = Vec::new();
-        for kind in [Kind::Task, Kind::Debug] {
-            for (at, configuration) in store.of_kind(kind).configurations.iter().enumerate() {
-                listed.push((
-                    SharedString::from(configuration.shown_label()),
-                    Pointing::Kept { kind, at },
-                ));
-            }
-        }
-        for task in store.temporary() {
+        listed_in(self.store.read(cx))
+    }
+}
+
+/// What the dropdown lists: the ones the project keeps, then the ones run on
+/// the spot, each with what pressing it would do.
+pub(crate) fn listed_in(store: &ConfigurationsStore) -> Vec<(SharedString, Pointing)> {
+    let mut listed = Vec::new();
+    for kind in [Kind::Task, Kind::Debug] {
+        for (at, configuration) in store.of_kind(kind).configurations.iter().enumerate() {
             listed.push((
-                SharedString::from(task.label.clone()),
-                Pointing::Remembered {
-                    label: task.label.clone(),
-                },
+                SharedString::from(configuration.shown_label()),
+                Pointing::Kept { kind, at },
             ));
         }
-        listed
     }
+    for task in store.temporary() {
+        listed.push((
+            SharedString::from(task.label.clone()),
+            Pointing::Remembered {
+                label: task.label.clone(),
+            },
+        ));
+    }
+    listed
 }
 
 impl Render for ConfigurationsToolbar {
@@ -1524,7 +1545,7 @@ struct Row {
 }
 
 #[derive(PartialEq, Eq)]
-enum RowKind {
+pub(crate) enum RowKind {
     /// A task one of the project's files holds.
     Kept,
     /// A debug configuration one of the project's files holds.
@@ -1534,7 +1555,7 @@ enum RowKind {
 }
 
 impl RowKind {
-    fn of(pointing: &Pointing) -> Self {
+    pub(crate) fn of(pointing: &Pointing) -> Self {
         match pointing {
             Pointing::Kept {
                 kind: Kind::Debug, ..
@@ -1551,7 +1572,7 @@ impl RowKind {
         }
     }
 
-    fn icon(&self) -> IconName {
+    pub(crate) fn icon(&self) -> IconName {
         match self {
             RowKind::Kept => IconName::PlayFilled,
             RowKind::Debugged => IconName::Circle,

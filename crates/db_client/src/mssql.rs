@@ -28,8 +28,8 @@ use crate::interrupt::{
 use crate::provider::{DbProvider, RowSink};
 use crate::read_only::{Language, NotARead, check_sql};
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, IndexInfo, ProcedureInfo, ProcedureKind,
-    QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, ForeignKey, IndexInfo, ProcedureInfo,
+    ProcedureKind, QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
 };
 
 type SqlClient = Client<Compat<TcpStream>>;
@@ -1371,6 +1371,30 @@ struct IndexDefinition {
     included: Vec<String>,
 }
 
+/// The foreign keys from and to the tables of a schema, with a line for every column.
+const KEYS_BETWEEN_TABLES_QUERY: &str = "-- name: ListKeysBetweenTables :many
+             SELECT key_.name,
+                    from_schema.name,
+                    from_table.name,
+                    from_column.name,
+                    to_schema.name,
+                    to_table.name,
+                    to_column.name
+             FROM sys.foreign_keys key_
+             JOIN sys.foreign_key_columns part ON part.constraint_object_id = key_.object_id
+             JOIN sys.objects from_table ON from_table.object_id = part.parent_object_id
+             JOIN sys.schemas from_schema ON from_schema.schema_id = from_table.schema_id
+             JOIN sys.columns from_column
+               ON from_column.object_id = part.parent_object_id
+              AND from_column.column_id = part.parent_column_id
+             JOIN sys.objects to_table ON to_table.object_id = part.referenced_object_id
+             JOIN sys.schemas to_schema ON to_schema.schema_id = to_table.schema_id
+             JOIN sys.columns to_column
+               ON to_column.object_id = part.referenced_object_id
+              AND to_column.column_id = part.referenced_column_id
+             WHERE @P1 IN (from_schema.name, to_schema.name)
+             ORDER BY from_schema.name, from_table.name, key_.name, part.constraint_column_id";
+
 #[derive(Debug, Default)]
 struct ForeignKeyDefinition {
     id: i64,
@@ -2556,6 +2580,21 @@ impl DbProvider for MssqlProvider {
             .collect())
     }
 
+    async fn list_keys_between_tables(&self, schema: &str) -> Result<Vec<ForeignKey>> {
+        let rows = self
+            .read_catalogue(KEYS_BETWEEN_TABLES_QUERY, &[&schema])
+            .await
+            .context("Failed to list the foreign keys of the schema")?;
+        Ok(ForeignKey::from_lines(rows.iter().map(|row| ForeignKey {
+            name: name_at(row, 0),
+            from_database: name_at(row, 1),
+            from_table: name_at(row, 2),
+            to_database: name_at(row, 4),
+            to_table: name_at(row, 5),
+            columns: vec![(name_at(row, 3), name_at(row, 6))],
+        })))
+    }
+
     async fn list_check_constraints(
         &self,
         schema: &str,
@@ -2787,6 +2826,17 @@ mod tests {
     use crate::read_only::is_refusal;
     use tiberius::Uuid;
     use tiberius::time::{Date, Time};
+
+    #[test]
+    fn keys_are_read_for_a_whole_schema_with_their_columns_in_pairs() {
+        for part in [
+            "@P1 IN (from_schema.name, to_schema.name)",
+            "from_column.column_id = part.parent_column_id",
+            "to_column.column_id = part.referenced_column_id",
+        ] {
+            assert!(KEYS_BETWEEN_TABLES_QUERY.contains(part), "{part}");
+        }
+    }
 
     fn refuses(query: &str) -> bool {
         match check_reads_only(query, Comments::Keep) {

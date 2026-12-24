@@ -1,10 +1,11 @@
 use crate::db_migration::ConnectionSecrets;
 use crate::query_runs::{CancelReport, QueryCancelled, RunningQueries, RunningQuery};
+use crate::saved_queries::SavedQueries;
 use crate::tracked::Tracked;
 use anyhow::{Context as _, Result};
 use credentials_provider::CredentialsProvider;
 use db_client::{
-    ConnectionConfig, ConnectionId, DatabaseDriver, FkInfo, Folder, FolderId,
+    ConnectionConfig, ConnectionId, DatabaseDriver, FkInfo, Folder, FolderId, ForeignKey,
     KubernetesRelayCommand, KubernetesRelayCommandKind, KubernetesTarget, KubernetesTargetKind,
     KubernetesTunnel, KubernetesTunnelMode, KubernetesTunnelModeKind, MAX_FOLDER_DEPTH,
     ReadOnlyProvider, RuntimeProvider, SshAuth, SshAuthMethod, SshTunnel,
@@ -33,7 +34,7 @@ use db_client::{
     sap_hana::SapHanaProvider,
     schema::{
         CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, IndexInfo, ProcedureInfo,
-        SequenceInfo, TableInfo, TriggerInfo, UserInfo,
+        SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
     },
     snowflake::SnowflakeProvider,
     sqlite::SqliteProvider,
@@ -44,7 +45,8 @@ use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::{self, Either, Shared};
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, Task, TaskExt as _,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, SharedString, Task,
+    TaskExt as _, WeakEntity,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -159,6 +161,63 @@ impl SchemaObjectRef {
             (Some(table), None) => format!("{}.{table}", self.database),
             (None, _) => self.database.clone(),
         }
+    }
+}
+
+/// A table or a view of a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KnownTable {
+    pub connection_id: ConnectionId,
+    pub database: String,
+    pub name: String,
+    pub is_view: bool,
+}
+
+/// What the store knows of the tables of one connection. The long part is shared with
+/// the store and not copied, so that it can be gone through on another thread.
+pub(crate) struct KnownTables {
+    connection_id: ConnectionId,
+    /// The name of the connection after those of the folders it is in.
+    pub connection: String,
+    cached: Option<Arc<SchemaCache>>,
+    /// The databases opened in the tree that are not in the cache.
+    opened: Vec<(String, Vec<TableInfo>, Vec<String>)>,
+}
+
+impl KnownTables {
+    /// Each table and each view once.
+    pub(crate) fn tables(&self) -> Vec<KnownTable> {
+        let cached = self.cached.iter().flat_map(|cache| {
+            cache.databases.iter().map(move |database| {
+                let tables = cache.tables.get(&database.name);
+                let views = cache.views.get(&database.name);
+                (&database.name, tables, views)
+            })
+        });
+        let opened = self
+            .opened
+            .iter()
+            .map(|(database, tables, views)| (database, Some(tables), Some(views)));
+        let mut known = HashSet::new();
+        let mut found = Vec::new();
+        for (database, tables, views) in cached.chain(opened) {
+            let tables = tables
+                .into_iter()
+                .flatten()
+                .map(|table| (&table.name, matches!(table.kind, TableKind::View)));
+            let views = views.into_iter().flatten().map(|view| (view, true));
+            for (name, is_view) in tables.chain(views) {
+                if known.insert((database, name)) {
+                    found.push(KnownTable {
+                        connection_id: self.connection_id,
+                        database: database.clone(),
+                        name: name.clone(),
+                        is_view,
+                    });
+                }
+            }
+        }
+        found
     }
 }
 
@@ -469,6 +528,9 @@ pub struct ActiveConnection {
     pub table_indexes: HashMap<(String, String), Vec<IndexInfo>>,
     pub table_fks: HashMap<(String, String), Vec<FkInfo>>,
     pub table_triggers: HashMap<(String, String), Vec<TriggerInfo>>,
+    /// The foreign keys from and to the tables of a database, for those whose rows have
+    /// been followed from one table to another.
+    pub foreign_keys: HashMap<String, Arc<[ForeignKey]>>,
     pub expanded_database_set: HashSet<String>,
     pub expanded_table_set: HashSet<(String, String)>,
     /// When the transaction this connection is holding opened, or `None` when
@@ -514,6 +576,7 @@ impl ActiveConnection {
             table_indexes: HashMap::new(),
             table_fks: HashMap::new(),
             table_triggers: HashMap::new(),
+            foreign_keys: HashMap::new(),
             expanded_database_set: HashSet::new(),
             expanded_table_set: HashSet::new(),
             transaction_open_since: None,
@@ -530,7 +593,14 @@ pub enum DatabaseStoreEvent {
     ExecJobsChanged,
     /// A statement began or ended, or a stop was asked for.
     QueriesChanged,
+    SavedQueriesChanged,
+    /// Why they are not in step with the disk, for the reader.
+    SavedQueriesFailed(String),
 }
+
+/// The foreign keys of one database on their way, for everybody who waits for them.
+pub(crate) type ForeignKeysRead =
+    Shared<Task<std::result::Result<Arc<[ForeignKey]>, SharedString>>>;
 
 /// Whichever kind of tunnel keeps a connection's underlying driver reachable
 /// on `127.0.0.1`, held alive for as long as the connection is open. Neither
@@ -589,6 +659,11 @@ pub struct DatabaseStore {
     /// can answer after the stop has settled, and it still has to be able to
     /// tell the reader what happened.
     last_stops: HashMap<ConnectionId, CancelReport>,
+    /// Each with a number, which tells whether the read that ends is still the one asked
+    /// for: a schema that changes in between is read again.
+    foreign_key_reads: HashMap<(ConnectionId, String), (usize, ForeignKeysRead)>,
+    next_foreign_keys_read: usize,
+    pub(crate) saved_queries: SavedQueries,
     run_configurations: Vec<RunConfiguration>,
     pub exec_jobs: Vec<crate::sql_exec::ExecJob>,
     pub(crate) next_exec_job_id: usize,
@@ -1084,7 +1159,7 @@ impl DatabaseStore {
             .detach();
         }
 
-        Self {
+        let mut store = Self {
             connections_loaded: cfg!(test),
             connections: Tracked::default(),
             folders: Tracked::default(),
@@ -1104,10 +1179,17 @@ impl DatabaseStore {
             stop_requests: HashMap::new(),
             stops_in_progress: HashMap::new(),
             last_stops: HashMap::new(),
+            foreign_key_reads: HashMap::new(),
+            next_foreign_keys_read: 0,
+            saved_queries: SavedQueries::default(),
             run_configurations: Vec::new(),
             exec_jobs: Vec::new(),
             next_exec_job_id: 0,
+        };
+        if !cfg!(test) {
+            store.open_saved_queries(Self::saved_queries_path(), cx);
         }
+        store
     }
 
     fn persist_ddl_cache(&self, cx: &mut Context<Self>) {
@@ -1545,6 +1627,58 @@ impl DatabaseStore {
         objects
     }
 
+    /// The tables and views of every connection, as far as they were read before,
+    /// whether it is connected now or not. Asks no server.
+    pub(crate) fn known_tables(&self) -> Vec<KnownTables> {
+        self.connections
+            .iter()
+            .map(|connection| {
+                let id = connection.config.id;
+                let cached = self.schema_cache.get(&id).cloned();
+                let mut opened: Vec<_> = connection
+                    .expanded_databases
+                    .iter()
+                    .filter(|(database, _)| {
+                        cached
+                            .as_ref()
+                            .is_none_or(|cache| !cache.tables.contains_key(*database))
+                    })
+                    .map(|(database, tables)| {
+                        let views = connection.db_views.get(database).cloned();
+                        (database.clone(), tables.clone(), views.unwrap_or_default())
+                    })
+                    .collect();
+                opened.sort_by(|(one, ..), (other, ..)| one.cmp(other));
+                KnownTables {
+                    connection_id: id,
+                    connection: self.path_of(&connection.config),
+                    cached,
+                    opened,
+                }
+            })
+            .collect()
+    }
+
+    /// The name of a connection after those of the folders it is in.
+    fn path_of(&self, config: &ConnectionConfig) -> String {
+        let mut names = vec![config.label.as_str()];
+        let mut folder_id = config.folder_id;
+        // A folder that is its own ancestor in a file edited by hand must not hang this.
+        for _ in 0..self.folders.len() {
+            let Some(folder) = self
+                .folders
+                .iter()
+                .find(|folder| Some(folder.id) == folder_id)
+            else {
+                break;
+            };
+            names.push(&folder.name);
+            folder_id = folder.parent_id;
+        }
+        names.reverse();
+        names.join("/")
+    }
+
     /// Resolves `connection` (an id or its label) to a `ConnectionId`, the
     /// same lookup `run_query_for_cli` uses so a connection can be named
     /// either way.
@@ -1863,6 +1997,7 @@ impl DatabaseStore {
             return;
         }
         self.hydrate_schema_cache_of(config_id);
+        self.forget_foreign_keys(config_id);
         self.tunnels.remove(&config_id);
         cx.emit(DatabaseStoreEvent::ConnectionsChanged);
         cx.notify();
@@ -1890,6 +2025,8 @@ impl DatabaseStore {
         self.stop_requests.remove(&id);
         self.stops_in_progress.remove(&id);
         self.last_stops.remove(&id);
+        self.forget_foreign_keys(id);
+        self.delete_saved_queries_of(id, cx);
         cx.emit(DatabaseStoreEvent::ConnectionsChanged);
         cx.notify();
         cx.spawn(async move |_this, cx| {
@@ -2694,6 +2831,7 @@ impl DatabaseStore {
         // The server is gone, not what it holds: put back what was read from
         // it, the way a restart would.
         self.hydrate_schema_cache_of(id);
+        self.forget_foreign_keys(id);
         self.tunnels.remove(&id);
         self.prefetching_schema.remove(&id);
         if self.active_connection_id == Some(id) {
@@ -2951,6 +3089,10 @@ impl DatabaseStore {
         if !changes_the_schema(conn.config.driver, sql) {
             return;
         }
+        self.forget_foreign_keys(id);
+        let Some(conn) = self.connections.iter().find(|c| c.config.id == id) else {
+            return;
+        };
         let changed: Vec<String> = conn
             .expanded_databases
             .keys()
@@ -3162,6 +3304,7 @@ impl DatabaseStore {
             cx.emit(DatabaseStoreEvent::SchemaChanged);
             cx.notify();
         }
+        self.forget_foreign_keys(id);
         if self.ddl_cache.remove(&id).is_some() {
             self.persist_ddl_cache(cx);
         }
@@ -3670,6 +3813,102 @@ impl DatabaseStore {
                 .await?;
             provider.list_foreign_keys(&database, &table).await
         })
+    }
+
+    /// The foreign keys from and to the tables of `database`, where they have been read.
+    pub(crate) fn known_foreign_keys(
+        &self,
+        id: ConnectionId,
+        database: &str,
+    ) -> Option<Arc<[ForeignKey]>> {
+        self.connections
+            .iter()
+            .find(|c| c.config.id == id)?
+            .foreign_keys
+            .get(database)
+            .cloned()
+    }
+
+    /// Reads them with one request for the whole database. The answer is kept until the
+    /// schema changes or is read again.
+    pub(crate) fn read_foreign_keys(
+        &mut self,
+        id: ConnectionId,
+        database: String,
+        cx: &mut Context<Self>,
+    ) -> ForeignKeysRead {
+        if let Some(known) = self.known_foreign_keys(id, &database) {
+            return Task::ready(Ok(known)).shared();
+        }
+        let place = (id, database);
+        if let Some((_, read)) = self.foreign_key_reads.get(&place) {
+            return read.clone();
+        }
+        let number = self.next_foreign_keys_read;
+        self.next_foreign_keys_read += 1;
+        let read = cx
+            .spawn({
+                let place = place.clone();
+                async move |this, cx| {
+                    let answer = Self::ask_for_foreign_keys(&this, place, number, cx).await;
+                    answer.map_err(|error| SharedString::from(format!("{error:#}")))
+                }
+            })
+            .shared();
+        self.foreign_key_reads.insert(place, (number, read.clone()));
+        read
+    }
+
+    async fn ask_for_foreign_keys(
+        this: &WeakEntity<Self>,
+        place: (ConnectionId, String),
+        number: usize,
+        cx: &mut AsyncApp,
+    ) -> Result<Arc<[ForeignKey]>> {
+        let (id, database) = &place;
+        let asked = async {
+            let provider = this
+                .update(cx, |store, cx| store.ensure_connected(*id, cx))?
+                .await?;
+            let epoch = this
+                .read_with(cx, |store, _| store.connection_epoch(*id))?
+                .context("The connection is gone")?;
+            anyhow::Ok((epoch, provider.list_keys_between_tables(database).await))
+        }
+        .await;
+        this.update(cx, |store, cx| {
+            let is_wanted = store
+                .foreign_key_reads
+                .get(&place)
+                .is_some_and(|(wanted, _)| *wanted == number);
+            // Lets go of the very task that is running, so nothing may be awaited after it.
+            if is_wanted {
+                store.foreign_key_reads.remove(&place);
+            }
+            let (epoch, answer) = asked?;
+            match answer {
+                Ok(keys) => {
+                    let keys: Arc<[ForeignKey]> = keys.into();
+                    if is_wanted && let Some(conn) = store.connection_at_epoch(*id, epoch) {
+                        conn.foreign_keys.insert(database.clone(), keys.clone());
+                        cx.notify();
+                    }
+                    Ok(keys)
+                }
+                Err(error) => {
+                    store.note_operation_failure(*id, epoch, &error, cx);
+                    Err(error)
+                }
+            }
+        })?
+    }
+
+    fn forget_foreign_keys(&mut self, id: ConnectionId) {
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.config.id == id) {
+            conn.foreign_keys.clear();
+        }
+        self.foreign_key_reads
+            .retain(|(connection, _), _| *connection != id);
     }
 
     pub fn list_check_constraints(
@@ -7712,5 +7951,111 @@ mod tests {
                 .is_none()
         );
         assert_eq!(store.read_with(cx, |store, _| store.stop_requests(id)), 0);
+    }
+
+    /// Numbers its answers about the foreign keys, and gives the first when it is let to.
+    #[derive(Default)]
+    struct KeysProvider {
+        requests: AtomicUsize,
+        gate: Mutex<Option<smol::channel::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DbProvider for KeysProvider {
+        async fn ping(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> Result<Vec<DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(&self, _database: &str) -> Result<Vec<TableInfo>> {
+            Ok(Vec::new())
+        }
+        async fn describe_table(&self, _database: &str, _table: &str) -> Result<Vec<ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+            let number = self.requests.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().expect("the lock is not poisoned").take();
+            if let Some(gate) = gate {
+                gate.recv().await.ok();
+            }
+            Ok(vec![ForeignKey {
+                name: format!("answer {number}"),
+                from_database: database.to_string(),
+                from_table: "items".to_string(),
+                to_database: database.to_string(),
+                to_table: "orders".to_string(),
+                columns: Vec::new(),
+            }])
+        }
+        async fn execute_query(
+            &self,
+            _database: &str,
+            _sql: &str,
+        ) -> Result<db_client::schema::QueryResult> {
+            Ok(db_client::schema::QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                rows_affected: 0,
+                execution_time_ms: 0,
+                timing: None,
+                raw_documents: None,
+            })
+        }
+        async fn get_table_ddl(&self, _database: &str, _table: &str) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[gpui::test]
+    fn foreign_keys_read_before_a_change_of_the_schema_are_not_kept(cx: &mut gpui::TestAppContext) {
+        let provider = Arc::new(KeysProvider::default());
+        let (let_it_answer, gate) = smol::channel::bounded(1);
+        *provider.gate.lock().expect("the lock is not poisoned") = Some(gate);
+        let config = ConnectionConfig::default();
+        let id = config.id;
+        let store = cx.new(DatabaseStore::new);
+        store.update(cx, |store, cx| {
+            store.add_connected_for_test(config, provider.clone(), cx);
+        });
+        let read = |cx: &mut gpui::TestAppContext| {
+            let read = store.update(cx, |store, cx| {
+                store.read_foreign_keys(id, "shop".to_string(), cx)
+            });
+            cx.run_until_parked();
+            read
+        };
+        let requests = || provider.requests.load(Ordering::SeqCst);
+        let answer = |read: ForeignKeysRead| {
+            let keys = read.now_or_never().expect("it has ended");
+            keys.expect("it has an answer")[0].name.clone()
+        };
+
+        let [first, second] = [read(cx), read(cx)];
+        assert_eq!(requests(), 1, "both wait for one answer");
+        store.update(cx, |store, cx| {
+            store
+                .execute_query(
+                    id,
+                    "shop".to_string(),
+                    "ALTER TABLE items ADD a INT".to_string(),
+                    cx,
+                )
+                .detach();
+        });
+        cx.run_until_parked();
+        let third = read(cx);
+        assert_eq!(requests(), 2, "the schema is another one now");
+
+        let_it_answer.try_send(()).expect("the first request waits");
+        cx.run_until_parked();
+        assert_eq!(answer(first), "answer 0");
+        assert_eq!(answer(second), "answer 0");
+        assert_eq!(answer(third), "answer 1");
+        let known = store.read_with(cx, |store, _| store.known_foreign_keys(id, "shop"));
+        assert_eq!(known.expect("they are kept")[0].name, "answer 1");
+        assert_eq!(answer(read(cx)), "answer 1");
+        assert_eq!(requests(), 2);
     }
 }

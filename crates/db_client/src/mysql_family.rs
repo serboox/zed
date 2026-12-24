@@ -6,7 +6,7 @@ use sqlx::mysql::MySqlConnectOptions;
 use crate::connection::DatabaseDriver;
 use crate::interrupt::Interrupt;
 use crate::read_only::{Language, check_console_statement, with_spaced_dashes};
-use crate::schema::{ColumnInfo, IndexInfo, TableInfo, TableKind};
+use crate::schema::{ColumnInfo, ForeignKey, IndexInfo, TableInfo, TableKind};
 
 /// The server that answers on a connection speaking MySQL's protocol. It is asked of
 /// the server itself: a connection saved as MySQL may well lead to one of the others.
@@ -499,6 +499,41 @@ pub(crate) const TIDB_FOREIGN_KEYS_QUERY: &str = "-- name: ListForeignKeys :many
      WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
      ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION";
 
+/// The foreign keys of a database, with a line for every column.
+///
+/// The keys that other databases have to this one are looked for only where that costs
+/// nothing. MySQL before 8 and MariaDB open the files of every table on the server to
+/// answer it, while the connection is kept from the reader's own queries; they take the
+/// words after `!80000` for a comment.
+pub(crate) const KEYS_BETWEEN_TABLES_QUERY: &str = "-- name: ListKeysBetweenTables :many\n\
+     SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, \
+     REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+     FROM information_schema.KEY_COLUMN_USAGE \
+     WHERE ? IN (TABLE_SCHEMA /*!80000 , REFERENCED_TABLE_SCHEMA */) \
+     AND REFERENCED_TABLE_NAME IS NOT NULL \
+     ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION";
+
+pub(crate) const TIDB_KEYS_BETWEEN_TABLES_QUERY: &str = "-- name: ListKeysBetweenTables :many\n\
+     SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, \
+     REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+     FROM information_schema.key_column_usage \
+     WHERE ? IN (TABLE_SCHEMA, REFERENCED_TABLE_SCHEMA) AND REFERENCED_TABLE_NAME IS NOT NULL \
+     ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION";
+
+pub(crate) fn key_between_tables(row: &NamedRow) -> Option<ForeignKey> {
+    Some(ForeignKey {
+        name: row.text("constraintname"),
+        from_database: row.get("tableschema")?.to_string(),
+        from_table: row.get("tablename")?.to_string(),
+        to_database: row.get("referencedtableschema")?.to_string(),
+        to_table: row.get("referencedtablename")?.to_string(),
+        columns: vec![(
+            row.get("columnname")?.to_string(),
+            row.get("referencedcolumnname")?.to_string(),
+        )],
+    })
+}
+
 pub(crate) const TIDB_SEQUENCES_QUERY: &str = "-- name: ListSequences :many\n\
      SELECT SEQUENCE_NAME, INCREMENT FROM information_schema.sequences \
      WHERE SEQUENCE_SCHEMA = ? ORDER BY SEQUENCE_NAME";
@@ -738,6 +773,56 @@ mod tests {
             default_value: None,
             extra: String::new(),
         }
+    }
+
+    #[test]
+    fn keys_are_read_for_a_whole_database_with_their_columns_in_pairs() {
+        assert_eq!(
+            Server::TiDb.catalog_query(TIDB_KEYS_BETWEEN_TABLES_QUERY, &["it's"]),
+            "-- name: ListKeysBetweenTables :many\n\
+             SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, \
+             REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+             FROM information_schema.key_column_usage \
+             WHERE 'it''s' IN (TABLE_SCHEMA, REFERENCED_TABLE_SCHEMA) \
+             AND REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION"
+        );
+        assert_eq!(KEYS_BETWEEN_TABLES_QUERY.matches('?').count(), 1);
+        assert!(
+            KEYS_BETWEEN_TABLES_QUERY
+                .contains("? IN (TABLE_SCHEMA /*!80000 , REFERENCED_TABLE_SCHEMA */)")
+        );
+
+        let line = |column: &str, referenced: &str| {
+            row(&[
+                ("CONSTRAINT_NAME", Some("of_order")),
+                ("TABLE_SCHEMA", Some("shop")),
+                ("TABLE_NAME", Some("items")),
+                ("COLUMN_NAME", Some(column)),
+                ("REFERENCED_TABLE_SCHEMA", Some("sales")),
+                ("REFERENCED_TABLE_NAME", Some("orders")),
+                ("REFERENCED_COLUMN_NAME", Some(referenced)),
+            ])
+        };
+        let keys = ForeignKey::from_lines(
+            [line("order_id", "id"), line("region", "area")]
+                .iter()
+                .filter_map(key_between_tables),
+        );
+        assert_eq!(
+            keys,
+            [ForeignKey {
+                name: "of_order".to_string(),
+                from_database: "shop".to_string(),
+                from_table: "items".to_string(),
+                to_database: "sales".to_string(),
+                to_table: "orders".to_string(),
+                columns: vec![
+                    ("order_id".to_string(), "id".to_string()),
+                    ("region".to_string(), "area".to_string()),
+                ],
+            }]
+        );
     }
 
     #[test]

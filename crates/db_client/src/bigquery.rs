@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -25,11 +26,12 @@ use crate::provider::{DbProvider, RowSink};
 use crate::read_only::{self, Language, NotARead};
 use crate::rsa_token::TokenSigner;
 use crate::schema::{
-    ColumnInfo, DatabaseInfo, FkInfo, ProcedureInfo, ProcedureKind, QueryResult, TableInfo,
-    TableKind, UNENFORCED_KEY,
+    ColumnInfo, DatabaseInfo, FkInfo, ForeignKey, ProcedureInfo, ProcedureKind, QueryResult,
+    TableInfo, TableKind, UNENFORCED_KEY,
 };
 use crate::{DEFAULT_APPLICATION_NAME, MAX_RESULT_ROWS};
 
+const TABLES_AT_A_TIME: usize = 8;
 const TOKEN_ADDRESS: &str = "https://oauth2.googleapis.com/token";
 const SCOPE: &str = "https://www.googleapis.com/auth/bigquery";
 const TOKEN_LIFETIME: Duration = Duration::from_secs(60 * 60);
@@ -792,6 +794,44 @@ impl BigQueryProvider {
         ))
     }
 
+    /// The foreign keys that the description of a table has. The table that one leads to
+    /// may be in another dataset, or in another project.
+    fn keys_of(&self, database: &str, table: &str, description: &Value) -> Vec<ForeignKey> {
+        let keys = description
+            .get("tableConstraints")
+            .map(|constraints| list_field(constraints, "foreignKeys"))
+            .unwrap_or_default();
+        keys.iter()
+            .filter_map(|key| {
+                let referenced = key.get("referencedTable")?;
+                let project = text_field(referenced, "projectId");
+                let to_database = match text_field(referenced, "datasetId") {
+                    "" => database.to_string(),
+                    dataset if project.is_empty() || project == self.billing_project => {
+                        dataset.to_string()
+                    }
+                    dataset => format!("{project}.{dataset}"),
+                };
+                Some(ForeignKey {
+                    name: text_field(key, "name").to_string(),
+                    from_database: database.to_string(),
+                    from_table: table.to_string(),
+                    to_database,
+                    to_table: text_field(referenced, "tableId").to_string(),
+                    columns: list_field(key, "columnReferences")
+                        .iter()
+                        .map(|columns| {
+                            (
+                                text_field(columns, "referencingColumn").to_string(),
+                                text_field(columns, "referencedColumn").to_string(),
+                            )
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
     fn quoted_dataset(&self, database: &str) -> Result<String> {
         let (project, dataset) = self.need_dataset(database)?;
         let driver = DatabaseDriver::BigQuery;
@@ -1374,6 +1414,21 @@ impl DbProvider for BigQueryProvider {
                     })
             })
             .collect())
+    }
+
+    /// A query over all of them would be paid for, and the description of a table is not.
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        let tables = self.list_tables(database).await?;
+        let keys: Vec<Result<Vec<ForeignKey>>> = futures::stream::iter(tables)
+            .map(|table| async move {
+                let description = self.description_of(database, &table.name).await?;
+                Ok(self.keys_of(database, &table.name, &description))
+            })
+            .buffered(TABLES_AT_A_TIME)
+            .collect()
+            .await;
+        let keys: Result<Vec<Vec<ForeignKey>>> = keys.into_iter().collect();
+        Ok(keys?.into_iter().flatten().collect())
     }
 
     async fn list_procedures(&self, database: &str) -> Result<Vec<ProcedureInfo>> {
@@ -2026,6 +2081,22 @@ mod tests {
                                 "columnReferences": [
                                     { "referencingColumn": "id", "referencedColumn": "user_id" },
                                 ],
+                            }, {
+                                "name": "of_city",
+                                "referencedTable": { "datasetId": "geo", "tableId": "cities" },
+                                "columnReferences": [
+                                    { "referencingColumn": "city", "referencedColumn": "id" },
+                                ],
+                            }, {
+                                "name": "of_rate",
+                                "referencedTable": {
+                                    "projectId": "elsewhere",
+                                    "datasetId": "bank",
+                                    "tableId": "rates",
+                                },
+                                "columnReferences": [
+                                    { "referencingColumn": "rate", "referencedColumn": "id" },
+                                ],
                             }],
                         },
                     }),
@@ -2060,6 +2131,28 @@ mod tests {
             .expect("the keys");
         assert_eq!(keys[0].to_table, "users");
         assert_eq!(keys[0].to_column, "user_id");
+        let between = provider
+            .list_keys_between_tables("sales")
+            .await
+            .expect("the keys of the dataset");
+        assert_eq!(between[0].from_table, "orders");
+        let ends: Vec<(&str, &str)> = between
+            .iter()
+            .take(3)
+            .map(|key| (key.to_database.as_str(), key.to_table.as_str()))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                ("sales", "users"),
+                ("geo", "cities"),
+                ("elsewhere.bank", "rates")
+            ]
+        );
+        assert_eq!(
+            between[0].columns,
+            [("id".to_string(), "user_id".to_string())]
+        );
         assert!(lines(&log).iter().all(|line| line.starts_with("GET ")));
     }
 

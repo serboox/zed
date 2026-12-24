@@ -1124,7 +1124,7 @@ fn value_literal(value: NewValue<'_>, kind: &str) -> Result<String, String> {
 
 /// The record a cell of the column `id` names, as a value. The server prints an id
 /// the way the language writes it.
-fn record_literal(id: &str) -> String {
+pub fn record_literal(id: &str) -> String {
     format!("r{}", text_literal(id))
 }
 

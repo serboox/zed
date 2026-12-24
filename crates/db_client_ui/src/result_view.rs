@@ -1,11 +1,11 @@
 use crate::compare_data::{CompareDataView, Comparison, LoadedRows};
 use crate::panel::{ComparePickCallback, ComparePickerView};
-use crate::store::DatabaseStore;
+use crate::store::{ConnectionStatus, DatabaseStore, ForeignKeysRead};
 use db_client::{
-    ConnectionId, DatabaseDriver, RowSelection, TableName,
+    ConnectionId, DatabaseDriver, ForeignKey, RowSelection, TableName,
     couchbase::{self, NewDocument},
     etcd,
-    schema::{ColumnInfo, FkInfo, QueryResult, QueryTiming},
+    schema::{ColumnInfo, QueryResult, QueryTiming},
     surrealql,
 };
 use editor::{CompletionContext, CompletionProvider, Editor, EditorEvent, MinimapVisibility};
@@ -28,8 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use terminal_view::terminal_panel::TerminalPanel;
 use ui::{
     Button, ButtonCommon, ButtonStyle, Checkbox, Chip, Color, CommonAnimationExt, ContextMenu,
-    CopyButton, Divider, Icon, IconButton, IconName, IconSize, Label, LabelSize, PopoverMenu,
-    ScrollableHandle, Tooltip, WithScrollbar, cyberpunk, prelude::*, right_click_menu,
+    ContextMenuEntry, ContextMenuSubmenu, CopyButton, Divider, Icon, IconButton, IconName,
+    IconSize, Label, LabelSize, PopoverMenu, ScrollableHandle, Tooltip, WithScrollbar, cyberpunk,
+    prelude::*, right_click_menu,
 };
 use util::ResultExt as _;
 
@@ -39,9 +40,9 @@ use crate::widgets::popup_surface;
 use db_client::whole_table::{Operation, WholeTableChange};
 use workspace::{Item, Workspace};
 
-/// One in-flight `describe_table` + `list_foreign_keys` round-trip, shared so a
-/// caller that must have typed columns before it acts waits for the same load a
-/// background caller already started rather than issuing a second one.
+/// One in-flight `describe_table` round-trip, shared so a caller that must have
+/// typed columns before it acts waits for the same load a background caller
+/// already started rather than issuing a second one.
 type ColumnMetadataLoad = futures::future::Shared<Task<()>>;
 
 /// Rows fetched per network round-trip while the result grid fills (chunked
@@ -115,7 +116,7 @@ actions!(
         RecordViewNext,
         /// Shows or hides the Quick Documentation panel for the selected column.
         QuickDoc,
-        /// Navigates to the referenced row in the target table for the selected FK cell.
+        /// Opens the row that the selected cell of a foreign key refers to, in a tab of its table.
         NavigateToFkRow,
         /// Copies the selected cells or rows using the selected copy format.
         CopySelection,
@@ -1660,8 +1661,6 @@ pub struct ResultView {
     // Full column metadata for the backing table, populated together with
     // primary_key_columns from a single describe_table call.
     column_infos: Option<Vec<ColumnInfo>>,
-    // FK metadata keyed by result-column index; populated alongside column_infos.
-    fk_columns: std::collections::HashMap<usize, FkInfo>,
     /// The in-flight column-metadata load. Held so concurrent callers share one
     /// round-trip, and so the task is not dropped -- and therefore cancelled --
     /// before it lands.
@@ -1985,6 +1984,9 @@ struct ColumnSummary {
 struct GridCaches {
     display_rows: RefCell<Option<(DisplayRowsInputs, Rc<DisplayRows>)>>,
     column_summary: RefCell<Option<ColumnSummary>>,
+    /// Where the columns of the table are in the result of this generation. The statement
+    /// is parsed to tell.
+    table_columns: RefCell<(u64, std::collections::HashMap<String, Option<usize>>)>,
     #[cfg(test)]
     display_row_builds: std::cell::Cell<usize>,
     #[cfg(test)]
@@ -2142,7 +2144,6 @@ impl ResultView {
             status_message: None,
             primary_key_columns: None,
             column_infos: None,
-            fk_columns: std::collections::HashMap::new(),
             column_metadata_load: None,
             promoting_blank_row: false,
             statement_edge: None,
@@ -3302,6 +3303,19 @@ impl ResultView {
         Some((self.database.clone()?, self.table_name.clone()?))
     }
 
+    #[cfg(test)]
+    pub(crate) fn condition_for_test(&self, cx: &App) -> String {
+        self.filter_editor
+            .as_ref()
+            .map(|editor| editor.read(cx).text(cx))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_message_for_test(&self) -> Option<String> {
+        self.status_message.clone()
+    }
+
     pub fn with_table_context(
         mut self,
         store: WeakEntity<DatabaseStore>,
@@ -3336,7 +3350,6 @@ impl ResultView {
         self.filter_editor = Some(editor);
         self.primary_key_columns = None;
         self.column_infos = None;
-        self.fk_columns.clear();
         self.enum_popup = None;
         self.date_popup = None;
         self.sort_columns.clear();
@@ -3349,7 +3362,6 @@ impl ResultView {
         self.primary_key_columns = None;
         self.column_infos = None;
         self.column_metadata_load = None;
-        self.fk_columns.clear();
         self.enum_popup = None;
         self.date_popup = None;
     }
@@ -4407,12 +4419,12 @@ impl ResultView {
         cx.notify();
     }
 
-    // Loads the table's primary-key column names and FK metadata once and caches
-    // them. Falls back to an empty list (no usable key) on any failure, so a
-    // later edit degrades to "kept locally, not persisted" rather than running
-    // an unsafe UPDATE.
-    /// Loads the table's primary keys, column metadata and foreign keys once,
-    /// and hands back a handle that resolves when they have landed.
+    // Loads the table's primary-key column names once and caches them. Falls
+    // back to an empty list (no usable key) on any failure, so a later edit
+    // degrades to "kept locally, not persisted" rather than running an unsafe
+    // UPDATE.
+    /// Loads the table's primary keys and column metadata once, and hands back a
+    /// handle that resolves when they have landed.
     ///
     /// Shared rather than a plain `Task`, because two callers want the same
     /// round-trip for different reasons: a background caller that only wants
@@ -4439,15 +4451,11 @@ impl ResultView {
             return None;
         };
         let s = store.upgrade()?;
-        let col_task = s.update(cx, |store, cx| {
-            store.describe_table(conn_id, db.clone(), table.clone(), cx)
-        });
-        let fk_task = s.update(cx, |store, cx| {
-            store.list_foreign_keys(conn_id, db, table, cx)
-        });
+        let col_task = s.update(cx, |store, cx| store.describe_table(conn_id, db, table, cx));
+        self.read_foreign_keys_for_the_status_bar(cx);
         let load = cx
             .spawn(async move |this, cx| {
-                let (columns, fks) = futures::join!(col_task, fk_task);
+                let columns = col_task.await;
                 this.update(cx, |this, cx| {
                     let all_cols = columns.unwrap_or_default();
                     this.primary_key_columns = Some(row_address(
@@ -4460,25 +4468,6 @@ impl ResultView {
                             .map(|result| result.columns.as_slice())
                             .unwrap_or_default(),
                     ));
-                    // Keyed by RESULT column index and matched by name. The
-                    // table's column order is not the statement's, so keying
-                    // this by the position describe_table returned put the
-                    // arrow on a different column than the one it belongs to.
-                    let result_columns = this
-                        .result
-                        .as_ref()
-                        .map(|result| result.columns.clone())
-                        .unwrap_or_default();
-                    let fk_list = fks.unwrap_or_default();
-                    this.fk_columns = fk_list
-                        .iter()
-                        .filter_map(|fk| {
-                            let col_idx = result_columns
-                                .iter()
-                                .position(|name| *name == fk.from_column)?;
-                            Some((col_idx, fk.clone()))
-                        })
-                        .collect();
                     this.column_infos = Some(all_cols);
                     cx.notify();
                 })
@@ -7231,19 +7220,14 @@ impl ResultView {
         });
 
         // Show a FK navigation button when the selected cell belongs to a FK column
-        // and has a non-null value.
+        // and refers to a row.
         let fk_button = self.selected_cell.and_then(|(abs_idx, col_idx)| {
-            let fk = self.fk_columns.get(&col_idx)?;
-            let value = result
-                .rows
-                .get(abs_idx)
-                .and_then(|row| row.get(col_idx))
-                .and_then(|v| v.as_deref())?;
-            let label = SharedString::from(format!("→ {}", fk.to_table));
-            let tooltip = SharedString::from(format!(
-                "Navigate to {}.{} = {}",
-                fk.to_table, fk.to_column, value
-            ));
+            let keys = self.known_foreign_keys(cx)?;
+            let rows = self.referenced_rows(&keys, abs_idx, col_idx, cx);
+            let rows = rows.into_iter().next()?;
+            let condition = rows.condition.ok()?;
+            let label = SharedString::from(format!("→ {}", rows.label));
+            let tooltip = SharedString::from(format!("Go to {} where {condition}", rows.label));
             Some((label, tooltip))
         });
 
@@ -7566,7 +7550,15 @@ impl ResultView {
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
-                .child(div().flex_1().border_1().rounded_md().px_1().child(editor))
+                .child(
+                    div()
+                        .debug_selector(|| "RESULT_FILTER".to_string())
+                        .flex_1()
+                        .border_1()
+                        .rounded_md()
+                        .px_1()
+                        .child(editor),
+                )
                 .child(
                     IconButton::new("refresh-data", IconName::RefreshTitle)
                         .style(cyberpunk::Rank::Quiet.style())
@@ -8212,7 +8204,13 @@ impl ResultView {
                 .menu(move |window, cx| {
                     let wt = wt_for_cell.clone();
                     let cv = cell_value_copy.clone();
-                    ContextMenu::build(window, cx, move |menu, _, _| {
+                    let related = has_tc
+                        .then(|| RelatedRowsMenu::of_row(&wt, abs_idx, cx))
+                        .flatten();
+                    let related_rows = related.clone();
+                    let menu = ContextMenu::build_persistent(window, cx, move |menu, _, cx| {
+                        let menu = menu.keep_open_on_confirm(false);
+                        let cv = cv.clone();
                         let wt_edit = wt.clone();
                         let wt_record = wt.clone();
                         let wt_val = wt.clone();
@@ -8305,6 +8303,10 @@ impl ResultView {
                                     })
                                     .ok();
                             });
+                        let menu = match &related_rows {
+                            Some(related) => related.add_to(menu, Some(cell_idx), cx),
+                            None => menu,
+                        };
 
                         if has_tc {
                             let menu = menu.separator().header("Edit");
@@ -8388,7 +8390,11 @@ impl ResultView {
                         } else {
                             menu
                         }
-                    })
+                    });
+                    if let Some(related) = related {
+                        related.follow(&menu, window, cx);
+                    }
+                    menu
                 })
                 .into_any_element(),
             );
@@ -9864,11 +9870,15 @@ impl ResultView {
                                 right_click_menu(ElementId::from(SharedString::from(format!("gtr-ctx-{display_idx}"))))
                                     .trigger(move |_, _, _| gutter_row)
                                     .menu(move |window, cx| {
-                                        let wt_add = wt.clone();
-                                        let wt_del = wt.clone();
-                                        let wt_clone = wt.clone();
-                                        ContextMenu::build(window, cx, move |menu, _, _| {
-                                            menu
+                                        let related = RelatedRowsMenu::of_row(&wt, abs_idx, cx);
+                                        let related_rows = related.clone();
+                                        let wt = wt.clone();
+                                        let menu = ContextMenu::build_persistent(window, cx, move |menu, _, cx| {
+                                            let wt_add = wt.clone();
+                                            let wt_del = wt.clone();
+                                            let wt_clone = wt.clone();
+                                            let menu = menu
+                                                .keep_open_on_confirm(false)
                                                 .entry("Add Row", None, move |window, cx| {
                                                     wt_add
                                                         .update(cx, |this, cx| {
@@ -9900,8 +9910,16 @@ impl ResultView {
                                                             this.toggle_delete_selected_row(cx);
                                                         })
                                                         .ok();
-                                                })
-                                        })
+                                                });
+                                            match &related_rows {
+                                                Some(related) => related.add_to(menu, None, cx),
+                                                None => menu,
+                                            }
+                                        });
+                                        if let Some(related) = related {
+                                            related.follow(&menu, window, cx);
+                                        }
+                                        menu
                                     })
                                     .into_any_element()
                             } else {
@@ -11005,37 +11023,293 @@ impl ResultView {
         self.display_rows().display_idx_of(abs_idx)
     }
 
-    fn navigate_to_fk_row(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn navigate_to_fk_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((abs_idx, col_idx)) = self.selected_cell else {
             return;
         };
-        let Some(fk) = self.fk_columns.get(&col_idx).cloned() else {
+        let Some(read) = self.read_foreign_keys(cx) else {
             return;
         };
-        let cell_value = self
-            .result
-            .as_ref()
-            .and_then(|r| r.rows.get(abs_idx))
-            .and_then(|row| row.get(col_idx))
-            .and_then(|v| v.as_deref());
-        let Some(value) = cell_value else {
-            return;
-        };
-        let (Some(store), Some(conn_id), Some(db)) = (
-            self.store.clone(),
-            self.connection_id,
-            self.database.clone(),
-        ) else {
-            return;
-        };
-        let driver = self.driver(cx);
-        let sql = format!(
-            "SELECT * FROM {} WHERE {} = {}",
-            driver.quote_referenced_table(TableName::new(&db, &fk.to_table), &fk.to_table),
-            driver.quote_identifier(&fk.to_column),
-            driver.quote_string(value)
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = read.await;
+            this.update_in(cx, |this, window, cx| {
+                let rows = answer.map(|keys| {
+                    let rows = this.referenced_rows(&keys, abs_idx, col_idx, cx);
+                    rows.into_iter().next()
+                });
+                let problem = match rows {
+                    Ok(Some(rows)) => match rows.condition {
+                        Ok(condition) => {
+                            this.open_rows_of(rows.database, rows.table, condition, window, cx);
+                            return;
+                        }
+                        Err(reason) => format!("There is no row to go to: {reason}."),
+                    },
+                    Ok(None) => "This column is not part of a foreign key.".to_string(),
+                    Err(problem) => format!("The foreign keys could not be read: {problem}"),
+                };
+                this.status_message = Some(problem);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn known_foreign_keys(&self, cx: &App) -> Option<Arc<[ForeignKey]>> {
+        self.table_name.as_ref()?;
+        let store = self.store.as_ref()?.upgrade()?;
+        store
+            .read(cx)
+            .known_foreign_keys(self.connection_id?, self.database.as_deref()?)
+    }
+
+    fn read_foreign_keys(&self, cx: &mut Context<Self>) -> Option<ForeignKeysRead> {
+        self.table_name.as_ref()?;
+        if !self.driver(cx).has_foreign_keys() {
+            return None;
+        }
+        let store = self.store.as_ref()?.upgrade()?;
+        let (connection_id, database) = (self.connection_id?, self.database.clone()?);
+        Some(store.update(cx, |store, cx| {
+            store.read_foreign_keys(connection_id, database, cx)
+        }))
+    }
+
+    /// The same for what nobody has asked to go to yet, which is no reason to connect
+    /// to a server that has gone away.
+    fn read_foreign_keys_while_connected(&self, cx: &mut Context<Self>) -> Option<ForeignKeysRead> {
+        let is_connected = self.store.as_ref()?.upgrade().is_some_and(|store| {
+            store.read(cx).connections().iter().any(|connection| {
+                Some(connection.config.id) == self.connection_id
+                    && matches!(connection.status, ConnectionStatus::Connected)
+            })
+        });
+        if is_connected || self.known_foreign_keys(cx).is_some() {
+            self.read_foreign_keys(cx)
+        } else {
+            None
+        }
+    }
+
+    fn read_foreign_keys_for_the_status_bar(&self, cx: &mut Context<Self>) {
+        if let Some(read) = self.read_foreign_keys_while_connected(cx) {
+            cx.spawn(async move |this, cx| {
+                read.await.ok();
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Where the result has a column of the table, unless the statement gives its name to
+    /// something else.
+    fn position_of_table_column(&self, column: &str, cx: &App) -> Option<usize> {
+        let mut positions = self.grid_caches.table_columns.borrow_mut();
+        if positions.0 != self.result_generation {
+            *positions = (self.result_generation, std::collections::HashMap::new());
+        }
+        if let Some(position) = positions.1.get(column) {
+            return *position;
+        }
+        let columns = &self.result.as_ref()?.columns;
+        let is_genuine = !crate::sql_ast::gives_another_value_the_name(
+            self.base_sql.as_deref().unwrap_or_default(),
+            self.driver(cx),
+            column,
         );
-        self.run_sql(store, conn_id, db, sql, cx);
+        let position = columns
+            .iter()
+            .position(|name| name == column)
+            .or_else(|| {
+                columns
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(column))
+            })
+            .filter(|_| is_genuine);
+        positions.1.insert(column.to_string(), position);
+        position
+    }
+
+    /// The rows that a cell refers to, once for every foreign key its column is part of.
+    /// What was typed into the cell and not written yet counts.
+    fn referenced_rows(
+        &self,
+        keys: &[ForeignKey],
+        abs_idx: usize,
+        col_idx: usize,
+        cx: &App,
+    ) -> Vec<RelatedRows> {
+        let (Some(database), Some(table)) = (self.database.as_deref(), self.table_name.as_deref())
+        else {
+            return Vec::new();
+        };
+        let related = keys_at(keys, table, |key| {
+            key.from_database
+                .eq_ignore_ascii_case(database)
+                .then_some(key.from_table.as_str())
+        })
+        .into_iter()
+        .filter(|key| {
+            key.columns
+                .iter()
+                .any(|(from, _)| self.position_of_table_column(from, cx) == Some(col_idx))
+        })
+        .map(|key| {
+            let values = key.columns.iter().map(|(from, to)| {
+                let value = match self.position_of_table_column(from, cx) {
+                    None => Err(format!("{from} is not in the result")),
+                    Some(position) => match self.current_cell_value(abs_idx, position) {
+                        CellValue::Text(value) => Ok(value),
+                        CellValue::Null => Err(format!("{from} is NULL")),
+                        CellValue::Default | CellValue::Untouched => {
+                            Err(format!("{from} has no value yet"))
+                        }
+                    },
+                };
+                (to.as_str(), from.as_str(), value)
+            });
+            let place = (key.to_database.as_str(), key.to_table.as_str());
+            RelatedRows {
+                label: name_beside(database, place),
+                database: key.to_database.clone(),
+                table: key.to_table.clone(),
+                condition: self.condition_on_key(place, values, cx),
+            }
+        });
+        without_repeats(related)
+    }
+
+    /// The rows of other tables that refer to a row, once for every foreign key.
+    fn referencing_rows(&self, keys: &[ForeignKey], abs_idx: usize, cx: &App) -> Vec<RelatedRows> {
+        let (Some(database), Some(table), Some(row)) = (
+            self.database.as_deref(),
+            self.table_name.as_deref(),
+            self.result
+                .as_ref()
+                .and_then(|result| result.rows.get(abs_idx)),
+        ) else {
+            return Vec::new();
+        };
+        let related = keys_at(keys, table, |key| {
+            key.to_database
+                .eq_ignore_ascii_case(database)
+                .then_some(key.to_table.as_str())
+        })
+        .into_iter()
+        .map(|key| {
+            let values = key.columns.iter().map(|(from, to)| {
+                let value = match self.position_of_table_column(to, cx) {
+                    None => Err(format!("{to} is not in the result")),
+                    Some(position) => row
+                        .get(position)
+                        .cloned()
+                        .flatten()
+                        .ok_or_else(|| format!("{to} is NULL")),
+                };
+                (from.as_str(), to.as_str(), value)
+            });
+            let place = (key.from_database.as_str(), key.from_table.as_str());
+            let table = name_beside(database, place);
+            let columns: Vec<&str> = key.columns.iter().map(|(from, _)| from.as_str()).collect();
+            RelatedRows {
+                label: match columns.as_slice() {
+                    [column] => format!("{table}.{column}"),
+                    columns => format!("{table} ({})", columns.join(", ")),
+                },
+                database: key.from_database.clone(),
+                table: key.from_table.clone(),
+                condition: self.condition_on_key(place, values, cx),
+            }
+        });
+        without_repeats(related)
+    }
+
+    /// The condition that finds the rows with these values in the columns of a key: each
+    /// with its name there, its name in the table of this grid, and the value. A key with a
+    /// NULL in it refers to nothing.
+    fn condition_on_key<'a>(
+        &self,
+        (database, table): (&str, &str),
+        values: impl Iterator<Item = (&'a str, &'a str, Result<String, String>)>,
+        cx: &App,
+    ) -> Result<String, String> {
+        let driver = self.driver(cx);
+        let store = self.store.as_ref().and_then(|store| store.upgrade());
+        let known_columns = |database: &str, table: &str| {
+            store
+                .as_ref()?
+                .read(cx)
+                .connections()
+                .iter()
+                .find(|connection| Some(connection.config.id) == self.connection_id)?
+                .expanded_tables
+                .get(&(database.to_string(), table.to_string()))
+                .cloned()
+        };
+        let there = known_columns(database, table);
+        let here = self
+            .database
+            .as_deref()
+            .zip(self.table_name.as_deref())
+            .and_then(|(database, table)| known_columns(database, table));
+        fn type_of<'a>(columns: &'a Option<Arc<[ColumnInfo]>>, name: &str) -> Option<&'a str> {
+            let known = columns.iter().flat_map(|columns| columns.iter());
+            known
+                .into_iter()
+                .find(|known| known.name == name)
+                .map(|known| known.data_type.as_str())
+        }
+        let conditions = values
+            .map(|(column, column_here, value)| {
+                // Both ends of a key have one type, and the other table may never have been
+                // opened.
+                let data_type = type_of(&there, column).or_else(|| type_of(&here, column_here));
+                Ok(format!(
+                    "{} = {}",
+                    driver.quote_identifier(column),
+                    key_literal(&value?, data_type, driver)
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(conditions.join(" AND "))
+    }
+
+    /// Opens a table in a tab of its own, the way the explorer does, with a condition in
+    /// the bar where the reader writes theirs.
+    fn open_rows_of(
+        &self,
+        database: String,
+        table: String,
+        condition: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(store), Some(connection_id)) = (self.store.clone(), self.connection_id) else {
+            return;
+        };
+        let env_accent = self.env_accent;
+        // The new tab takes the place of this one, which is told so.
+        window.defer(cx, move |window, cx| {
+            let Some(workspace) = Workspace::for_window(window, cx) else {
+                return;
+            };
+            let view = cx.new(|cx| {
+                let title = SharedString::from(table.clone());
+                let mut view = ResultView::new(title, cx)
+                    .with_table_context(store, connection_id, database, table, window, cx)
+                    .with_workspace(workspace.downgrade())
+                    .with_env_color(env_accent);
+                if let Some(editor) = view.filter_editor.clone() {
+                    editor.update(cx, |editor, cx| editor.set_text(condition, window, cx));
+                }
+                view.refresh_table_data(window, cx);
+                view
+            });
+            workspace.update(cx, |workspace, cx| {
+                crate::panel::add_result_item(workspace, view, window, cx);
+            });
+        });
     }
 
     fn record_view_step(&mut self, delta: i64, cx: &mut Context<Self>) {
@@ -12591,6 +12865,234 @@ fn html_escape_into(out: &mut String, text: &str) {
             other => out.push(other),
         }
     }
+}
+
+/// Rows of another table that belong to one of this grid.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RelatedRows {
+    label: String,
+    database: String,
+    table: String,
+    /// What finds them, or why there can be none.
+    condition: Result<String, String>,
+}
+
+impl RelatedRows {
+    /// An item of a menu that opens them, or `None` where there is nothing to open.
+    fn entry(&self, label: String, view: &WeakEntity<ResultView>) -> Option<ContextMenuEntry> {
+        let condition = self.condition.clone().ok()?;
+        let (database, table, view) = (self.database.clone(), self.table.clone(), view.clone());
+        Some(ContextMenuEntry::new(label).handler(move |window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_rows_of(
+                    database.clone(),
+                    table.clone(),
+                    condition.clone(),
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+        }))
+    }
+}
+
+/// The same columns may be bound twice, by keys of different names.
+fn without_repeats(related: impl Iterator<Item = RelatedRows>) -> Vec<RelatedRows> {
+    let mut related: Vec<RelatedRows> = related.collect();
+    related.sort();
+    related.dedup();
+    related
+}
+
+/// The keys that have `table` at one end, which `end` names where the database is the
+/// right one. A statement may write the name in another case than the catalogue.
+fn keys_at<'a>(
+    keys: &'a [ForeignKey],
+    table: &str,
+    end: impl Fn(&'a ForeignKey) -> Option<&'a str>,
+) -> Vec<&'a ForeignKey> {
+    let named = |is_named: &dyn Fn(&str) -> bool| -> Vec<&'a ForeignKey> {
+        keys.iter()
+            .filter(|key| end(key).is_some_and(is_named))
+            .collect()
+    };
+    let exactly = named(&|name| name == table);
+    if exactly.is_empty() {
+        named(&|name| name.eq_ignore_ascii_case(table))
+    } else {
+        exactly
+    }
+}
+
+/// The name of a table for a reader who looks at `database`.
+fn name_beside(database: &str, (table_database, table): (&str, &str)) -> String {
+    if table_database == database {
+        table.to_string()
+    } else {
+        format!("{table_database}.{table}")
+    }
+}
+
+/// A value of a key as a condition compares it. A string finds a number in nearly every
+/// database, while a number does not find text.
+fn key_literal(value: &str, data_type: Option<&str>, driver: DatabaseDriver) -> String {
+    let is_for_numbers = match driver {
+        DatabaseDriver::SurrealDb => return surrealql::record_literal(value),
+        DatabaseDriver::BigQuery => {
+            data_type.is_none_or(|data_type| !data_type.to_lowercase().starts_with("string"))
+        }
+        _ => data_type.is_some_and(|data_type| {
+            matches!(column_editor_kind(data_type), CellEditorKind::Numeric)
+        }),
+    };
+    if is_for_numbers {
+        sql_literal(Some(value), driver)
+    } else {
+        driver.quote_string(value)
+    }
+}
+
+const GO_TO_REFERENCED_ROW: &str = "Go to Referenced Row";
+const REFERENCING_ROWS: &str = "Referencing Rows";
+
+/// The foreign keys that a menu is about, which may still be on their way when it opens.
+#[derive(Clone)]
+struct RelatedRowsMenu {
+    view: WeakEntity<ResultView>,
+    read: ForeignKeysRead,
+    were_known: bool,
+    abs_idx: usize,
+}
+
+impl RelatedRowsMenu {
+    /// `None` where the grid is no table, or one without foreign keys.
+    fn of_row(view: &WeakEntity<ResultView>, abs_idx: usize, cx: &mut App) -> Option<Self> {
+        let (read, were_known) = view
+            .update(cx, |grid, cx| {
+                let is_loaded = abs_idx < grid.loaded_row_count();
+                let read = grid
+                    .read_foreign_keys_while_connected(cx)
+                    .filter(|_| is_loaded);
+                (read, grid.known_foreign_keys(cx).is_some())
+            })
+            .ok()?;
+        Some(Self {
+            view: view.clone(),
+            read: read?,
+            were_known,
+            abs_idx,
+        })
+    }
+
+    /// Builds the menu again when the keys are there.
+    fn follow(&self, menu: &Entity<ContextMenu>, window: &mut Window, cx: &mut App) {
+        if self.were_known {
+            return;
+        }
+        let read = self.read.clone();
+        menu.update(cx, |_, cx| {
+            cx.spawn_in(window, async move |menu, cx| {
+                read.await.ok();
+                menu.update_in(cx, |menu, window, cx| menu.rebuild(window, cx))
+                    .ok();
+            })
+            .detach();
+        });
+    }
+
+    /// `col_idx` is `None` in the menu of a whole row.
+    fn add_to(&self, menu: ContextMenu, col_idx: Option<usize>, cx: &App) -> ContextMenu {
+        let menu = menu.separator().header("Related Rows");
+        let menu = match col_idx {
+            Some(col_idx) => self.add_referenced(menu, col_idx, cx),
+            None => menu,
+        };
+        let this = self.clone();
+        menu.item(
+            ContextMenuSubmenu::new(REFERENCING_ROWS, move |menu, _, cx| {
+                this.add_referencing(menu, cx)
+            })
+            .id("referencing-rows"),
+        )
+    }
+
+    fn add_referenced(&self, menu: ContextMenu, col_idx: usize, cx: &App) -> ContextMenu {
+        let related = match (self.view.upgrade(), self.read.clone().now_or_never()) {
+            (Some(view), Some(Ok(keys))) => {
+                view.read(cx)
+                    .referenced_rows(&keys, self.abs_idx, col_idx, cx)
+            }
+            _ => Vec::new(),
+        };
+        // It keeps its place in a menu that is open already, for nothing to move under
+        // the pointer.
+        if related.is_empty() && !self.were_known {
+            return menu.item(ContextMenuEntry::new(GO_TO_REFERENCED_ROW).disabled(true));
+        }
+        let is_one_of_several = related.len() > 1;
+        related.iter().fold(menu, |menu, rows| {
+            let mut label = GO_TO_REFERENCED_ROW.to_string();
+            if is_one_of_several {
+                label.push_str(&format!(" in {}", rows.label));
+            }
+            if let Err(reason) = &rows.condition {
+                return menu
+                    .item(ContextMenuEntry::new(format!("{label} ({reason})")).disabled(true));
+            }
+            match rows.entry(label, &self.view) {
+                Some(entry) => menu.item(entry),
+                None => menu,
+            }
+        })
+    }
+
+    fn add_referencing(&self, menu: ContextMenu, cx: &App) -> ContextMenu {
+        let keys = match self.read.clone().now_or_never() {
+            None => return with_remark(menu, "Reading the foreign keys…"),
+            Some(Err(problem)) => {
+                return with_remark(
+                    menu,
+                    format!("The foreign keys could not be read: {problem}"),
+                );
+            }
+            Some(Ok(keys)) => keys,
+        };
+        let related = self
+            .view
+            .upgrade()
+            .map(|view| view.read(cx).referencing_rows(&keys, self.abs_idx, cx));
+        let related = related.unwrap_or_default();
+        if related.is_empty() {
+            return with_remark(menu, "No foreign key refers to this table");
+        }
+        related.iter().fold(menu, |menu, rows| {
+            match (rows.entry(rows.label.clone(), &self.view), &rows.condition) {
+                (Some(entry), _) => menu.item(entry),
+                (None, Err(reason)) => with_remark(menu, format!("{} ({reason})", rows.label)),
+                (None, Ok(_)) => menu,
+            }
+        })
+    }
+}
+
+/// A line that can only be read. It can be selected all the same: a submenu with nothing
+/// to select closes when it is built again.
+fn with_remark(menu: ContextMenu, remark: impl Into<SharedString>) -> ContextMenu {
+    let remark = remark.into();
+    menu.custom_entry(
+        move |_, _| {
+            let remark = remark.clone();
+            div()
+                .debug_selector({
+                    let remark = remark.clone();
+                    move || format!("MENU_REMARK-{remark}")
+                })
+                .child(Label::new(remark).color(Color::Muted))
+                .into_any_element()
+        },
+        |_, _| {},
+    )
 }
 
 // Renders a cell value as a SQL literal. NULL stays unquoted; numeric-looking
@@ -21361,22 +21863,22 @@ mod tests {
         }
     }
 
-    // navigate_to_fk_row used to hardcode MySQL-style backtick quoting for the
-    // generated lookup query, which produced invalid SQL against PostgreSQL
-    // (and SQLite) connections, whose identifier quote character is `"`.
-    #[gpui::test]
-    fn navigate_to_fk_row_quotes_identifiers_for_the_active_driver(cx: &mut gpui::TestAppContext) {
-        init_result_view_test(cx);
+    /// A grid of `public.orders` on a connected fake server of `driver`.
+    fn grid_of_orders(
+        driver: DatabaseDriver,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<DatabaseStore>,
+        gpui::WindowHandle<ResultView>,
+        gpui::VisualTestContext,
+    ) {
         let connection_id = uuid::Uuid::new_v4();
         let store = cx.update(|cx| {
             let store = cx.new(DatabaseStore::new);
             store.update(cx, |store, cx| {
                 let mut config = db_client::ConnectionConfig::default();
                 config.id = connection_id;
-                config.driver = DatabaseDriver::PostgreSQL;
-                // A connected fake provider, not `add_connection`, so
-                // `run_sql`'s background fill never attempts a real network
-                // connection using this driver's default host/port.
+                config.driver = driver;
                 store.add_connected_for_test(config, Arc::new(ReadOnlyProbeProvider), cx);
             });
             store
@@ -21394,44 +21896,136 @@ mod tests {
                     cx,
                 );
                 view.set_result(table_result_with_customer_fk_column(), cx);
-                view.fk_columns.insert(
-                    1,
-                    FkInfo {
-                        name: "orders_customer_id_fkey".to_string(),
-                        from_column: "customer_id".to_string(),
-                        to_table: "customers".to_string(),
-                        to_column: "id".to_string(),
-                    },
-                );
                 view
             }
         });
-        let view = window.root(cx).unwrap();
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         draw_result_view(window, &mut cx);
+        (store, window, cx)
+    }
 
-        let fk_cell = debug_center(&mut cx, "CELL-0-1");
-        cx.simulate_click(fk_cell, gpui::Modifiers::none());
-        draw_result_view(window, &mut cx);
-        view.update(&mut cx, |view, _cx| {
-            assert_eq!(
-                view.selected_cell,
-                Some((0, 1)),
-                "a real click on the FK cell should select it"
+    #[gpui::test]
+    fn the_condition_of_a_key_is_written_in_the_dialect_of_the_database(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_result_view_test(cx);
+        let (store, window, mut cx) = grid_of_orders(DatabaseDriver::PostgreSQL, cx);
+        let key = ForeignKey {
+            name: "orders_customer_id_fkey".to_string(),
+            from_database: "public".to_string(),
+            from_table: "orders".to_string(),
+            to_database: "public".to_string(),
+            to_table: "customers".to_string(),
+            columns: vec![("customer_id".to_string(), "i\"d".to_string())],
+        };
+        let view = window.root(&mut cx).unwrap();
+        let condition = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let twice = [key.clone(), key.clone()];
+                let rows = view.referenced_rows(&twice, 0, 1, cx);
+                assert_eq!(rows.len(), 1, "a key that is there twice is one way");
+                rows[0].condition.clone()
+            })
+        };
+        assert_eq!(condition(&mut cx).as_deref(), Ok(r#""i""d" = '42'"#));
+
+        store.update(&mut cx, |store, _| {
+            let connection = store.connections.first_mut().expect("the connection");
+            connection.expanded_tables.insert(
+                ("public".to_string(), "customers".to_string()),
+                Arc::from([ColumnInfo {
+                    name: "i\"d".to_string(),
+                    data_type: "bigint".to_string(),
+                    is_nullable: false,
+                    column_key: None,
+                    default_value: None,
+                    extra: String::new(),
+                }]),
             );
         });
+        assert_eq!(
+            condition(&mut cx).as_deref(),
+            Ok(r#""i""d" = 42"#),
+            "a number stands as it is where the column is known to hold numbers"
+        );
 
-        cx.dispatch_action(NavigateToFkRow);
-        draw_result_view(window, &mut cx);
-
-        view.update(&mut cx, |view, _cx| {
-            assert_eq!(
-                view.base_sql.as_deref(),
-                Some(r#"SELECT * FROM "customers" WHERE "id" = '42'"#),
-                "a real NavigateToFkRow dispatch must quote identifiers using the active \
-                 connection's driver (double quotes for PostgreSQL), not hardcoded MySQL backticks"
+        view.update(&mut cx, |view, _| {
+            view.pending_edits.insert(
+                (0, 1),
+                PendingEdit {
+                    original: Some("42".to_string()),
+                    new_value: CellValue::Text("43".to_string()),
+                },
             );
         });
+        assert_eq!(
+            condition(&mut cx).as_deref(),
+            Ok(r#""i""d" = 43"#),
+            "what the cell shows is what it refers to"
+        );
+    }
+
+    #[test]
+    fn a_value_of_a_key_is_compared_as_its_column_takes_it() {
+        for (driver, data_type, value, expected) in [
+            (DatabaseDriver::MySQL, None, "42", "'42'"),
+            (DatabaseDriver::MySQL, Some("bigint unsigned"), "42", "42"),
+            (
+                DatabaseDriver::PostgreSQL,
+                Some("character varying"),
+                "007",
+                "'007'",
+            ),
+            (
+                DatabaseDriver::PostgreSQL,
+                Some("integer"),
+                "1 OR 1",
+                "'1 OR 1'",
+            ),
+            (
+                DatabaseDriver::SqlServer,
+                Some("nvarchar(9)"),
+                "Zoë",
+                "N'Zoë'",
+            ),
+            (DatabaseDriver::Oracle, None, "it's", "'it''s'"),
+            (DatabaseDriver::BigQuery, None, "42", "42"),
+            (DatabaseDriver::BigQuery, Some("INT64"), "42", "42"),
+            (DatabaseDriver::BigQuery, Some("STRING"), "42", "'42'"),
+            (
+                DatabaseDriver::SurrealDb,
+                None,
+                "person:ann",
+                "r'person:ann'",
+            ),
+        ] {
+            assert_eq!(
+                key_literal(value, data_type, driver),
+                expected,
+                "{value} for {data_type:?} of {driver}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_database_without_foreign_keys_offers_no_related_rows(cx: &mut gpui::TestAppContext) {
+        init_result_view_test(cx);
+        for (driver, is_offered) in [
+            (DatabaseDriver::PostgreSQL, true),
+            (DatabaseDriver::ClickHouse, false),
+        ] {
+            let (_store, window, mut cx) = grid_of_orders(driver, cx);
+            let cell = debug_center(&mut cx, "CELL-0-0");
+            cx.simulate_mouse_down(cell, MouseButton::Right, gpui::Modifiers::none());
+            cx.simulate_mouse_up(cell, MouseButton::Right, gpui::Modifiers::none());
+            draw_result_view(window, &mut cx);
+            assert!(cx.debug_bounds("MENU_ITEM-Quick Documentation").is_some());
+            assert_eq!(
+                cx.debug_bounds("MENU_ITEM-Referencing Rows").is_some(),
+                is_offered,
+                "{driver}"
+            );
+        }
     }
 
     // Registers the same "enter"/"shift-enter" -> ConfirmCompletion/ConfirmCompletionReplace

@@ -20,8 +20,8 @@ use crate::interrupt::{
 use crate::provider::{DbProvider, RowSink};
 use crate::read_only::{self, Language};
 use crate::schema::{
-    ColumnInfo, DatabaseInfo, FkInfo, ProcedureInfo, ProcedureKind, QueryResult, TableInfo,
-    TableKind, UNENFORCED_KEY, add_note,
+    ColumnInfo, DatabaseInfo, FkInfo, ForeignKey, ProcedureInfo, ProcedureKind, QueryResult,
+    TableInfo, TableKind, UNENFORCED_KEY, add_note,
 };
 use crate::{DEFAULT_APPLICATION_NAME, MAX_RESULT_ROWS};
 
@@ -936,6 +936,13 @@ fn is_too_large(error: &anyhow::Error) -> bool {
         .any(ServiceError::is_about_the_size)
 }
 
+/// The foreign keys from and to the tables of a schema, with a line for every column.
+fn keys_between_tables_query(catalog: &str, schema: &str) -> String {
+    format!(
+        "SELECT k.constraint_name, k.table_catalog, k.table_schema, k.table_name, k.column_name, u.table_catalog, u.table_schema, u.table_name, u.column_name FROM {catalog}.referential_constraints AS r JOIN {catalog}.key_column_usage AS k ON k.constraint_catalog = r.constraint_catalog AND k.constraint_schema = r.constraint_schema AND k.constraint_name = r.constraint_name JOIN {catalog}.key_column_usage AS u ON u.constraint_catalog = r.unique_constraint_catalog AND u.constraint_schema = r.unique_constraint_schema AND u.constraint_name = r.unique_constraint_name AND u.ordinal_position = k.position_in_unique_constraint WHERE k.table_schema = {schema} OR u.table_schema = {schema} ORDER BY k.table_schema, k.table_name, k.constraint_name, k.ordinal_position"
+    )
+}
+
 fn cell(row: &[Option<String>], position: usize) -> Option<&str> {
     row.get(position)?.as_deref()
 }
@@ -1157,6 +1164,35 @@ impl DbProvider for DatabricksProvider {
             .collect())
     }
 
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        let Some((catalog, schema)) = self.information_schema(database)? else {
+            return Ok(Vec::new());
+        };
+        let own = self.schema_of(database)?;
+        // The entry that was asked about keeps the name it was asked by.
+        let entry = |catalog: &str, schema: &str| {
+            if (catalog, schema) == (own.0.as_str(), own.1.as_str()) {
+                database.to_string()
+            } else {
+                schema_name(catalog, schema)
+            }
+        };
+        let rows = self
+            .rows(database, &keys_between_tables_query(&catalog, &schema))
+            .await
+            .context("Failed to list the foreign keys of the schema")?;
+        Ok(ForeignKey::from_lines(rows.iter().filter_map(|row| {
+            Some(ForeignKey {
+                name: cell(row, 0)?.to_string(),
+                from_database: entry(cell(row, 1)?, cell(row, 2)?),
+                from_table: cell(row, 3)?.to_string(),
+                to_database: entry(cell(row, 5)?, cell(row, 6)?),
+                to_table: cell(row, 7)?.to_string(),
+                columns: vec![(cell(row, 4)?.to_string(), cell(row, 8)?.to_string())],
+            })
+        })))
+    }
+
     async fn list_procedures(&self, database: &str) -> Result<Vec<ProcedureInfo>> {
         let Some((catalog, schema)) = self.information_schema(database)? else {
             return Ok(Vec::new());
@@ -1317,6 +1353,18 @@ impl DbProvider for DatabricksProvider {
 mod tests {
     use super::*;
     use crate::http_api::fake_server::{Answer, Log, Received, lines, serve, wait_for};
+
+    #[test]
+    fn keys_are_read_for_a_whole_schema_with_their_columns_in_pairs() {
+        let query = keys_between_tables_query("`main`.information_schema", "'sales'");
+        for part in [
+            "FROM `main`.information_schema.referential_constraints AS r",
+            "u.ordinal_position = k.position_in_unique_constraint",
+            "WHERE k.table_schema = 'sales' OR u.table_schema = 'sales'",
+        ] {
+            assert!(query.contains(part), "{part} is not in {query}");
+        }
+    }
 
     const ID: &str = "01eef1da-5b89-1df5-9e7f-7f2b6d0a0001";
     const CLIENT_ID: &str = "2f3a7c1e-0000-4000-8000-000000000001";

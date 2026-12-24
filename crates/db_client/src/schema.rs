@@ -8,6 +8,54 @@ pub struct FkInfo {
     pub to_column: String,
 }
 
+/// A foreign key with both of its ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKey {
+    pub name: String,
+    /// The entry of the tree that the table is listed under.
+    pub from_database: String,
+    pub from_table: String,
+    pub to_database: String,
+    pub to_table: String,
+    /// Each column of `from_table` with the one of `to_table` its value is looked for in.
+    pub columns: Vec<(String, String)>,
+}
+
+impl ForeignKey {
+    /// Puts together the keys of a catalogue, which has a line for every column. The
+    /// lines of one key have to follow each other.
+    pub(crate) fn from_lines(lines: impl IntoIterator<Item = Self>) -> Vec<Self> {
+        let mut keys: Vec<Self> = Vec::new();
+        for line in lines {
+            match keys.last_mut() {
+                Some(key) if key.has_the_ends_of(&line) => key.columns.extend(line.columns),
+                _ => keys.push(line),
+            }
+        }
+        keys
+    }
+
+    fn has_the_ends_of(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.from_database == other.from_database
+            && self.from_table == other.from_table
+            && self.to_database == other.to_database
+            && self.to_table == other.to_table
+    }
+
+    /// The keys of a table that points only at tables listed beside it.
+    pub(crate) fn within(database: &str, table: &str, lines: Vec<FkInfo>) -> Vec<Self> {
+        Self::from_lines(lines.into_iter().map(|line| Self {
+            name: line.name,
+            from_database: database.to_string(),
+            from_table: table.to_string(),
+            to_database: database.to_string(),
+            to_table: line.to_table,
+            columns: vec![(line.from_column, line.to_column)],
+        }))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseInfo {
     pub name: String,
@@ -162,6 +210,36 @@ pub struct TableStructure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line(name: &str, from_table: &str, from_column: &str, to_column: &str) -> ForeignKey {
+        ForeignKey {
+            name: name.to_string(),
+            from_database: "shop".to_string(),
+            from_table: from_table.to_string(),
+            to_database: "shop".to_string(),
+            to_table: "orders".to_string(),
+            columns: vec![(from_column.to_string(), to_column.to_string())],
+        }
+    }
+
+    #[test]
+    fn the_columns_of_a_key_are_kept_in_pairs_and_keys_of_one_name_apart() {
+        let keys = ForeignKey::from_lines([
+            line("of_order", "items", "order_id", "id"),
+            line("of_order", "items", "order_region", "region"),
+            line("of_order", "payments", "order_id", "id"),
+        ]);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(
+            keys[0].columns,
+            [
+                ("order_id".to_string(), "id".to_string()),
+                ("order_region".to_string(), "region".to_string()),
+            ]
+        );
+        assert_eq!(keys[1].from_table, "payments");
+        assert_eq!(keys[1].columns.len(), 1);
+    }
 
     #[test]
     fn total_ms_sums_every_measured_phase() {

@@ -18,8 +18,8 @@ use crate::interrupt::{
 use crate::postgres_family::{self as family, Hypertable, Server, TextRow, quoted, quoted_literal};
 use crate::provider::DbProvider;
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, IndexInfo, ProcedureInfo, ProcedureKind,
-    QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, ForeignKey, IndexInfo, ProcedureInfo,
+    ProcedureKind, QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
 };
 
 pub struct PostgresProvider {
@@ -2559,6 +2559,17 @@ impl DbProvider for PostgresProvider {
                 to_column,
             })
             .collect())
+    }
+
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        let Some(query) = family::keys_between_tables_query(self.server, database) else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .text_rows(&query)
+            .await
+            .context("Failed to list the foreign keys of the schema")?;
+        Ok(family::keys_between_tables(self.server, &rows))
     }
 
     async fn list_check_constraints(

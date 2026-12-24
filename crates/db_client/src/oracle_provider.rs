@@ -1348,6 +1348,35 @@ fn vector_text(value: &Vector) -> String {
     }
 }
 
+/// The foreign keys from and to the tables of a schema, with a line for every column.
+const KEYS_BETWEEN_TABLES_QUERY: &str = "-- name: ListKeysBetweenTables :many
+             SELECT constraint_.constraint_name, constraint_.owner, constraint_.table_name,
+                    column_.column_name, target.owner, target.table_name, target.column_name
+             FROM all_constraints constraint_
+             JOIN all_cons_columns column_
+               ON column_.owner = constraint_.owner
+              AND column_.constraint_name = constraint_.constraint_name
+             JOIN all_cons_columns target
+               ON target.owner = constraint_.r_owner
+              AND target.constraint_name = constraint_.r_constraint_name
+              AND target.position = column_.position
+             WHERE constraint_.constraint_type = 'R'
+               AND (constraint_.owner = :1 OR constraint_.r_owner = :2)
+             ORDER BY constraint_.owner, constraint_.table_name, constraint_.constraint_name,
+                      column_.position";
+
+fn key_between_tables(row: &[Option<String>]) -> crate::schema::ForeignKey {
+    let text = |index| text_at(row, index).to_string();
+    crate::schema::ForeignKey {
+        name: text(0),
+        from_database: text(1),
+        from_table: text(2),
+        to_database: text(4),
+        to_table: text(5),
+        columns: vec![(text(3), text(6))],
+    }
+}
+
 fn text_at(row: &[Option<String>], index: usize) -> &str {
     cell_at(row, index).unwrap_or_default()
 }
@@ -2948,6 +2977,19 @@ impl DbProvider for OracleProvider {
             .collect())
     }
 
+    async fn list_keys_between_tables(
+        &self,
+        schema: &str,
+    ) -> Result<Vec<crate::schema::ForeignKey>> {
+        let rows = self
+            .read_catalogue(KEYS_BETWEEN_TABLES_QUERY, &[schema, schema])
+            .await
+            .context("Failed to list the foreign keys of the schema")?;
+        Ok(crate::schema::ForeignKey::from_lines(
+            rows.iter().map(|row| key_between_tables(row)),
+        ))
+    }
+
     async fn list_check_constraints(
         &self,
         schema: &str,
@@ -3155,6 +3197,32 @@ impl OracleProvider {
 mod tests {
     use super::*;
     use crate::read_only::is_refusal;
+
+    #[test]
+    fn keys_are_read_for_a_whole_schema_with_their_columns_in_pairs() {
+        for part in [
+            "(constraint_.owner = :1 OR constraint_.r_owner = :2)",
+            "target.position = column_.position",
+            "constraint_.constraint_type = 'R'",
+        ] {
+            assert!(KEYS_BETWEEN_TABLES_QUERY.contains(part), "{part}");
+        }
+        let row = [
+            "OF_ORDER", "SHOP", "ITEMS", "ORDER_ID", "SALES", "ORDERS", "ID",
+        ]
+        .map(|cell| Some(cell.to_string()));
+        assert_eq!(
+            key_between_tables(&row),
+            crate::schema::ForeignKey {
+                name: "OF_ORDER".to_string(),
+                from_database: "SHOP".to_string(),
+                from_table: "ITEMS".to_string(),
+                to_database: "SALES".to_string(),
+                to_table: "ORDERS".to_string(),
+                columns: vec![("ORDER_ID".to_string(), "ID".to_string())],
+            }
+        );
+    }
 
     fn config(database: &str) -> ConnectionConfig {
         ConnectionConfig {

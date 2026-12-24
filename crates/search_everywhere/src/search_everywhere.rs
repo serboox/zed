@@ -1,25 +1,38 @@
+pub mod recent_places;
+
+mod ranking;
+mod sources;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use editor::{Editor, SelectionEffects, scroll::Autoscroll};
-use fuzzy::{StringMatch, StringMatchCandidate};
+use futures::FutureExt as _;
+use futures::future::Shared;
+use fuzzy::StringMatchCandidate;
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, Task, TaskExt as _, WeakEntity, Window,
     actions,
 };
-use picker::{Picker, PickerDelegate, PreviewUpdate};
+use picker::{ErasedEditor, HighlightedTextBuilder, Picker, PickerDelegate, PreviewUpdate};
 use project::{Project, ProjectPath, search::SearchQuery, search::SearchResult};
-use ui::{ListItem, ListItemSpacing, prelude::*};
+use ui::{Divider, KeyBinding, ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt as _;
 use util::rel_path::RelPath;
 use workspace::Workspace;
+
+use crate::ranking::{Closeness, Named, Searched};
+use crate::sources::Catalogue;
+pub use crate::sources::{EntryAction, SearchEntry, SearchSource, register_search_source};
 
 actions!(
     search_everywhere,
     [
         /// Opens one window that searches the whole project: its files, the
-        /// editor's own commands, and the text inside the files.
+        /// editor's own commands, the text inside the files, and what else the
+        /// editor keeps, such as database tables and settings.
         Toggle
     ]
 );
@@ -41,15 +54,18 @@ pub enum Among {
     Commands,
     Text,
     Symbols,
+    /// What the registered sources have.
+    Other,
 }
 
 impl Among {
-    const ALL: [Among; 5] = [
+    const ALL: [Among; 6] = [
         Among::Everything,
         Among::Files,
         Among::Commands,
         Among::Text,
         Among::Symbols,
+        Among::Other,
     ];
 
     fn shown(self) -> &'static str {
@@ -59,16 +75,20 @@ impl Among {
             Among::Commands => "Actions",
             Among::Text => "Text",
             Among::Symbols => "Symbols",
+            Among::Other => "Other",
         }
     }
 
     fn asked_for(self) -> &'static str {
         match self {
-            Among::Everything => "Search the project: a file, a command, text, or a symbol…",
+            Among::Everything => {
+                "Search for a file, a symbol, a command, a table, a request, a setting, or text…"
+            }
             Among::Files => "Find a file by its name…",
             Among::Commands => "Run a command…",
             Among::Text => "Find text anywhere in the project…",
             Among::Symbols => "Find a function, a type, or another symbol by its name…",
+            Among::Other => "Find a table, a saved request, a run configuration, or a setting…",
         }
     }
 }
@@ -104,9 +124,20 @@ enum Found {
         line: u32,
         absolute: Option<PathBuf>,
     },
+    Entry(SearchEntry),
 }
 
 impl Found {
+    fn closeness(&self, query: &str) -> Closeness {
+        match self {
+            Found::File { name, .. } => Closeness::of_a_file(name, query),
+            Found::Command { shown, .. } => Closeness::of_a_command(shown, query),
+            Found::Symbol { name, .. } => Closeness::of(name, query),
+            Found::Entry(entry) => entry.closeness(query),
+            Found::Text { .. } => Closeness::Loose,
+        }
+    }
+
     /// What the footer says about it: the whole path, which is the one thing a
     /// list of short names cannot tell you.
     fn where_it_is(&self) -> String {
@@ -121,11 +152,19 @@ impl Found {
                 }
             }
             Found::Command { shown, .. } => shown.clone(),
+            Found::Entry(entry) => {
+                let name = entry.other_name.as_ref().unwrap_or(&entry.name);
+                match entry.from.is_empty() {
+                    true => name.to_string(),
+                    false => format!("{name}  ·  {}", entry.from),
+                }
+            }
         }
     }
 }
 
 pub fn init(cx: &mut App) {
+    recent_places::init(cx);
     cx.observe_new(
         |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
             workspace.register_action(|workspace, _: &Toggle, window, cx| {
@@ -143,6 +182,7 @@ pub fn init(cx: &mut App) {
                     // of it. Two thirds across and two thirds down is what a
                     // JetBrains editor gives the same job.
                     Picker::uniform_list_with_preview(delegate, preview, window, cx)
+                        .show_scrollbar(true)
                         .initial_width(picker::RelativeWidth::viewport(0.66))
                         .max_height(picker::RelativeHeight::viewport(0.68))
                 });
@@ -160,8 +200,9 @@ pub struct SearchEverywhereDelegate {
     /// when the window opens: a project does not change under a search that
     /// lasts a few seconds, and collecting them on every keystroke is the one
     /// thing that would make this window feel slow.
-    files: Vec<FileOfTheProject>,
-    candidates: Arc<Vec<StringMatchCandidate>>,
+    files: Arc<Searched<FileOfTheProject>>,
+    /// What the sources have, asked for once for the same reason.
+    catalogue: Shared<Task<Arc<Catalogue>>>,
     found: Vec<Found>,
     selected: usize,
     /// What the symbol index answered from on the last query that asked it,
@@ -169,6 +210,8 @@ pub struct SearchEverywhereDelegate {
     /// before any query has asked, and while a source other than symbols is
     /// being shown on its own.
     symbols_state: Option<symbol_index::State>,
+    /// Tells the search for an earlier query to stop.
+    cancel_search: Arc<AtomicBool>,
 }
 
 struct FileOfTheProject {
@@ -184,21 +227,18 @@ impl SearchEverywhereDelegate {
         project: Entity<Project>,
         cx: &mut Context<Picker<Self>>,
     ) -> Self {
-        let files = files_of(&project, cx);
-        let candidates = files
-            .iter()
-            .enumerate()
-            .map(|(at, file)| StringMatchCandidate::new(at, &file.searched_as()))
-            .collect();
+        let files = Arc::new(Searched::new(files_of(&project, cx)));
+        let catalogue = Catalogue::of(&project, cx).shared();
         Self {
             workspace,
             project,
             among: Among::Everything,
             files,
-            candidates: Arc::new(candidates),
+            catalogue,
             found: Vec::new(),
             selected: 0,
             symbols_state: None,
+            cancel_search: Arc::default(),
         }
     }
 
@@ -228,25 +268,48 @@ impl SearchEverywhereDelegate {
         }
     }
 
-    fn matching_files(&self, matches: Vec<StringMatch>) -> Vec<Found> {
-        matches
-            .into_iter()
-            .filter_map(|matched| {
-                let file = self.files.get(matched.candidate_id)?;
-                Some(Found::File {
-                    path: file.path.clone(),
-                    name: file.name.clone(),
-                    at: file.at.clone(),
-                    absolute: file.absolute.clone(),
-                })
-            })
-            .collect()
+    fn show(&mut self, found: Vec<Found>, symbols_state: Option<symbol_index::State>) {
+        self.found = found;
+        self.symbols_state = symbols_state;
+        self.selected = 0;
+    }
+
+    fn closest_files(&self, query: &str, cx: &App) -> Task<Vec<Found>> {
+        let files = self.files.clone();
+        let query = query.to_string();
+        let cancel = self.cancel_search.clone();
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            files
+                .clone()
+                .closest(query, 0., cancel, executor)
+                .await
+                .into_iter()
+                .filter_map(|at| Some(files.all.get(at)?.found()))
+                .collect()
+        })
+    }
+
+    fn closest_entries(&self, query: &str, cx: &App) -> Task<Vec<Found>> {
+        let catalogue = self.catalogue.clone();
+        let query = query.to_string();
+        let cancel = self.cancel_search.clone();
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            catalogue
+                .await
+                .closest(query, cancel, executor)
+                .await
+                .into_iter()
+                .map(Found::Entry)
+                .collect()
+        })
     }
 
     fn matching_commands(&self, query: &str, window: &mut Window, cx: &mut App) -> Vec<Found> {
         let filter = command_palette_hooks::CommandPaletteFilter::try_global(cx);
-        let asked = query.trim().to_lowercase();
-        window
+        let asked = query.to_lowercase();
+        let commands = window
             .available_actions(cx)
             .into_iter()
             .filter_map(|action| {
@@ -261,8 +324,10 @@ impl SearchEverywhereDelegate {
                     },
                 )
             })
-            .take(AT_MOST)
-            .collect()
+            .collect();
+        let mut commands = nearest_first(commands, query);
+        commands.truncate(AT_MOST);
+        commands
     }
 
     /// Symbols whose name matches `query`, ranked by the same matcher every
@@ -402,14 +467,52 @@ fn files_of(project: &Entity<Project>, cx: &App) -> Vec<FileOfTheProject> {
 }
 
 impl FileOfTheProject {
-    /// What the fuzzy match reads: the name and the path both, so a query naming
-    /// a directory finds what is in it.
-    fn searched_as(&self) -> String {
-        match self.at.is_empty() {
-            true => self.name.clone(),
-            false => format!("{}/{}", self.at, self.name),
+    fn found(&self) -> Found {
+        Found::File {
+            path: self.path.clone(),
+            name: self.name.clone(),
+            at: self.at.clone(),
+            absolute: self.absolute.clone(),
         }
     }
+}
+
+impl Named for FileOfTheProject {
+    /// The name and the path both, so a query naming a directory finds what is
+    /// in it.
+    fn read_as(&self) -> Vec<String> {
+        vec![match self.at.is_empty() {
+            true => self.name.clone(),
+            false => format!("{}/{}", self.at, self.name),
+        }]
+    }
+
+    fn closeness(&self, query: &str) -> Closeness {
+        Closeness::of_a_file(&self.name, query)
+    }
+}
+
+/// What is exactly what was typed, then what begins with it, then the rest,
+/// whatever kind each of them is. Those that are equally near keep their order.
+fn nearest_first(mut found: Vec<Found>, query: &str) -> Vec<Found> {
+    found.sort_by_cached_key(|one| one.closeness(query));
+    found
+}
+
+fn show_once_found(
+    found: Task<Vec<Found>>,
+    window: &mut Window,
+    cx: &mut Context<Picker<SearchEverywhereDelegate>>,
+) -> Task<()> {
+    cx.spawn_in(window, async move |picker, cx| {
+        let found = found.await;
+        picker
+            .update(cx, |picker, cx| {
+                picker.delegate.show(found, None);
+                cx.notify();
+            })
+            .log_err();
+    })
 }
 
 /// Opens `path` in the workspace, moving to `line` afterward if one is
@@ -486,11 +589,17 @@ impl PickerDelegate for SearchEverywhereDelegate {
     }
 
     fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
-        match self.found.get(self.selected)? {
+        let found = self.found.get(self.selected)?;
+        match found {
             Found::File { absolute, .. }
             | Found::Text { absolute, .. }
             | Found::Symbol { absolute, .. } => Some(PreviewUpdate::from_path(absolute.clone()?)),
-            Found::Command { .. } => None,
+            // There is no file to show, and the one chosen before must not stay.
+            Found::Command { .. } | Found::Entry(_) => {
+                let mut message = HighlightedTextBuilder::default();
+                message.push_plain(found.where_it_is());
+                Some(PreviewUpdate::message(message.build()))
+            }
         }
     }
 
@@ -500,65 +609,33 @@ impl PickerDelegate for SearchEverywhereDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        let among = self.among;
-        match among {
+        self.cancel_search.store(true, Ordering::Relaxed);
+        self.cancel_search = Arc::default();
+        let name = query.trim().to_string();
+        match self.among {
             Among::Commands => {
-                self.found = self.matching_commands(&query, window, cx);
-                self.symbols_state = None;
-                self.selected = 0;
+                let commands = self.matching_commands(&name, window, cx);
+                self.show(commands, None);
                 Task::ready(())
             }
             Among::Symbols => {
-                let (found, state) = self.matching_symbols(&query, cx);
-                self.found = found;
-                self.symbols_state = state;
-                self.selected = 0;
+                let (symbols, state) = self.matching_symbols(&name, cx);
+                self.show(nearest_first(symbols, &name), state);
                 Task::ready(())
             }
-            Among::Files => {
-                let candidates = self.candidates.clone();
-                let asked = query.clone();
-                let background = cx.background_executor().clone();
-                cx.spawn_in(window, async move |picker, cx| {
-                    let matches = fuzzy::match_strings(
-                        candidates,
-                        &asked,
-                        false,
-                        true,
-                        AT_MOST,
-                        Default::default(),
-                        background,
-                    )
-                    .await;
-                    picker
-                        .update(cx, |picker, cx| {
-                            picker.delegate.found = picker.delegate.matching_files(matches);
-                            picker.delegate.symbols_state = None;
-                            picker.delegate.selected = 0;
-                            cx.notify();
-                        })
-                        .log_err();
-                })
-            }
+            Among::Files => show_once_found(self.closest_files(&name, cx), window, cx),
+            Among::Other => show_once_found(self.closest_entries(&name, cx), window, cx),
             Among::Everything => {
-                let candidates = self.candidates.clone();
-                let asked = query.clone();
-                let background = cx.background_executor().clone();
-                let commands = self.matching_commands(&query, window, cx);
-                let (symbols, symbols_state) = self.matching_symbols(&query, cx);
+                let files = self.closest_files(&name, cx);
+                let entries = match name.is_empty() {
+                    true => Task::ready(Vec::new()),
+                    false => self.closest_entries(&name, cx),
+                };
+                let commands = self.matching_commands(&name, window, cx);
+                let (symbols, symbols_state) = self.matching_symbols(&name, cx);
                 let project = self.project.clone();
-                let text_query = query.clone();
                 cx.spawn_in(window, async move |picker, cx| {
-                    let matches = fuzzy::match_strings(
-                        candidates,
-                        &asked,
-                        false,
-                        true,
-                        AT_MOST,
-                        Default::default(),
-                        background,
-                    )
-                    .await;
+                    let (mut found, entries) = futures::join!(files, entries);
                     // The cheap kinds are shown the moment they are ready and
                     // are not made to wait for the expensive one. Searching the
                     // text of a whole project takes as long as it takes, and a
@@ -568,23 +645,23 @@ impl PickerDelegate for SearchEverywhereDelegate {
                     //
                     // Files first: a name typed into this window is a file far
                     // more often than anything else. Symbols next, since they
-                    // are also "go to this code", then commands.
+                    // are also "go to this code", then what the sources have,
+                    // then commands.
+                    found.extend(symbols);
+                    found.extend(entries);
+                    found.extend(commands);
+                    let found = nearest_first(found, &name);
                     picker
                         .update(cx, |picker, cx| {
-                            let mut found = picker.delegate.matching_files(matches);
-                            found.extend(symbols);
-                            found.extend(commands);
-                            picker.delegate.found = found;
-                            picker.delegate.symbols_state = symbols_state;
-                            picker.delegate.selected = 0;
+                            picker.delegate.show(found, symbols_state);
                             cx.notify();
                         })
                         .log_err();
 
-                    if text_query.trim().is_empty() {
+                    if name.is_empty() {
                         return;
                     }
-                    let text = text_of(project, text_query, cx).await;
+                    let text = text_of(project, query, cx).await;
                     if text.is_empty() {
                         return;
                     }
@@ -600,10 +677,8 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 })
             }
             Among::Text => {
-                self.symbols_state = None;
-                if query.trim().is_empty() {
-                    self.found = Vec::new();
-                    self.selected = 0;
+                if name.is_empty() {
+                    self.show(Vec::new(), None);
                     return Task::ready(());
                 }
                 let project = self.project.clone();
@@ -611,8 +686,7 @@ impl PickerDelegate for SearchEverywhereDelegate {
                     let found = text_of(project, query, cx).await;
                     picker
                         .update(cx, |picker, cx| {
-                            picker.delegate.found = found;
-                            picker.delegate.selected = 0;
+                            picker.delegate.show(found, None);
                             cx.notify();
                         })
                         .log_err();
@@ -642,8 +716,19 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 let action = action.boxed_clone();
                 window.dispatch_action(action, cx);
             }
+            Found::Entry(entry) => {
+                let action = match &entry.on_secondary_enter {
+                    Some(action) if secondary => action.clone(),
+                    _ => entry.on_enter.clone(),
+                };
+                let workspace = self.workspace.clone();
+                // This window is closed before anything is opened, so that what
+                // is opened gets the focus and may show a window of its own.
+                cx.emit(DismissEvent);
+                window.defer(cx, move |window, cx| (action.act)(&workspace, window, cx));
+                return;
+            }
         }
-        let _ = secondary;
         cx.emit(DismissEvent);
     }
 
@@ -694,6 +779,14 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 };
                 (IconName::Code, format!("{name}  ·  {kind}"), where_it_is)
             }
+            Found::Entry(entry) => (
+                entry.icon,
+                entry.name.to_string(),
+                match entry.from.is_empty() {
+                    true => entry.kind.to_string(),
+                    false => format!("{}  ·  {}", entry.kind, entry.from),
+                },
+            ),
         };
         Some(
             ListItem::new(ix)
@@ -721,44 +814,34 @@ impl PickerDelegate for SearchEverywhereDelegate {
         )
     }
 
-    fn render_header(
+    /// The tabs stand with the search field and not above the results: nothing
+    /// is drawn there when there are none, and a tab where nothing matches would
+    /// take the way to the other tabs with it.
+    fn render_editor(
         &self,
-        _window: &mut Window,
+        editor: &Arc<dyn ErasedEditor>,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
-    ) -> Option<AnyElement> {
-        let picker = cx.entity();
-        let among = self.among;
+    ) -> Option<Div> {
         Some(
-            h_flex()
-                .id("search-everywhere-tabs")
-                .debug_selector(|| "search-everywhere-tabs".to_string())
-                .w_full()
-                .gap_1()
-                .px_2()
-                .pb_1()
-                .children(Among::ALL.into_iter().map(|one| {
-                    let picker = picker.clone();
-                    Button::new(("search-everywhere-tab", one as usize), one.shown())
-                        .label_size(LabelSize::Small)
-                        .toggle_state(one == among)
-                        .selected_style(ButtonStyle::Filled)
-                        .style(ButtonStyle::Outlined)
-                        .on_click(move |_, window, cx| {
-                            picker.update(cx, |picker, cx| {
-                                picker.delegate.look_among(one);
-                                picker.refresh_placeholder(window, cx);
-                                picker.refresh(window, cx);
-                            });
-                        })
-                }))
-                .into_any_element(),
+            v_flex()
+                .child(
+                    h_flex()
+                        .h_9()
+                        .px_2p5()
+                        .flex_none()
+                        .overflow_hidden()
+                        .child(div().flex_1().child(editor.render(window, cx))),
+                )
+                .child(self.render_tabs(cx))
+                .child(Divider::horizontal()),
         )
     }
 
     fn render_footer(
         &self,
-        _window: &mut Window,
-        _cx: &mut Context<Picker<Self>>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
         // An empty list of symbols has to say whether that means "no
         // matches" or "there is no index to search yet" -- the whole reason
@@ -787,17 +870,28 @@ impl PickerDelegate for SearchEverywhereDelegate {
         // The whole path of what is highlighted. A list of short names cannot say
         // which of four files called `main.go` this is, and that is the one thing
         // the reader is deciding between.
-        let where_it_is = self
-            .found
-            .get(self.selected)
-            .map(Found::where_it_is)
-            .unwrap_or_default();
+        let chosen = self.found.get(self.selected);
+        let where_it_is = chosen.map(Found::where_it_is).unwrap_or_default();
+        let entry = match chosen {
+            Some(Found::Entry(entry)) => Some(entry),
+            _ => None,
+        };
+        let on_enter = entry.map_or("to open".into(), |entry| entry.on_enter.words.clone());
+        let secondary_key = match window.focused(cx) {
+            Some(focus) => KeyBinding::for_action_in(&menu::SecondaryConfirm, &focus, cx),
+            None => KeyBinding::for_action(&menu::SecondaryConfirm, cx),
+        };
+        let on_secondary_enter = entry
+            .and_then(|entry| entry.on_secondary_enter.as_ref())
+            .filter(|_| secondary_key.has_binding(window))
+            .map(|action| action.words.clone());
         Some(
             h_flex()
                 .w_full()
                 .min_w_0()
                 .px_2()
                 .py_1()
+                .gap_2()
                 .justify_between()
                 .child(
                     div().min_w_0().child(
@@ -808,12 +902,55 @@ impl PickerDelegate for SearchEverywhereDelegate {
                     ),
                 )
                 .child(
-                    Label::new("Enter to open")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .child(
+                            Label::new(format!("Enter {on_enter}"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .when_some(on_secondary_enter, |keys, words| {
+                            keys.child(secondary_key.size(rems_from_px(12_f32)))
+                                .child(Label::new(words).size(LabelSize::Small).color(Color::Muted))
+                        }),
                 )
                 .into_any_element(),
         )
+    }
+}
+
+impl SearchEverywhereDelegate {
+    fn render_tabs(&self, cx: &mut Context<Picker<Self>>) -> impl IntoElement + use<> {
+        let picker = cx.entity();
+        let among = self.among;
+        h_flex()
+            .id("search-everywhere-tabs")
+            .debug_selector(|| "search-everywhere-tabs".to_string())
+            .w_full()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .pb_1()
+            .children(Among::ALL.into_iter().map(|one| {
+                let picker = picker.clone();
+                div()
+                    .debug_selector(move || format!("search-everywhere-tab-{}", one.shown()))
+                    .child(
+                        Button::new(("search-everywhere-tab", one as usize), one.shown())
+                            .label_size(LabelSize::Small)
+                            .toggle_state(one == among)
+                            .selected_style(ButtonStyle::Filled)
+                            .style(ButtonStyle::Outlined)
+                            .on_click(move |_, window, cx| {
+                                picker.update(cx, |picker, cx| {
+                                    picker.delegate.look_among(one);
+                                    picker.refresh_placeholder(window, cx);
+                                    picker.refresh(window, cx);
+                                });
+                            }),
+                    )
+            }))
     }
 }
 
@@ -909,7 +1046,9 @@ mod tests {
     use project::FakeFs;
     use serde_json::json;
     use settings::SettingsStore;
+    use std::sync::Mutex;
     use util::path;
+    use util::rel_path::rel_path;
     use workspace::MultiWorkspace;
 
     fn init_test(cx: &mut TestAppContext) {
@@ -1303,5 +1442,294 @@ mod tests {
             );
         });
         let _ = index;
+    }
+
+    type Sample = (&'static str, &'static str, &'static str);
+
+    /// A source with the kinds, the names and the places it is given, which
+    /// notes what is done with them.
+    struct SampleSource {
+        samples: Vec<Sample>,
+        done: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SampleSource {
+        fn noting(
+            &self,
+            deed: &'static str,
+            name: &'static str,
+        ) -> impl Fn(&WeakEntity<Workspace>, &mut Window, &mut App) + Send + Sync + 'static + use<>
+        {
+            let done = self.done.clone();
+            move |_, _, _| {
+                done.lock()
+                    .expect("nobody panicked with the notes")
+                    .push(format!("{deed} {name}"))
+            }
+        }
+    }
+
+    impl SearchSource for SampleSource {
+        fn entries(&self, _: &Entity<Project>, _: &mut App) -> Task<Vec<SearchEntry>> {
+            let entries = self.samples.iter().map(|&(kind, name, from)| {
+                let open = self.noting("opened", name);
+                let mut entry = SearchEntry::new(kind, name, from, IconName::Table, open)
+                    .also_named(format!("{from}.{name}"));
+                entry.on_secondary_enter = Some(EntryAction {
+                    words: "to run".into(),
+                    act: Arc::new(self.noting("ran", name)),
+                });
+                entry
+            });
+            Task::ready(entries.collect())
+        }
+    }
+
+    fn register_samples(
+        samples: impl IntoIterator<Item = Sample>,
+        cx: &mut TestAppContext,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let source = SampleSource {
+            samples: samples.into_iter().collect(),
+            done: done.clone(),
+        };
+        cx.update(|cx| {
+            register_search_source(Arc::new(source), cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", menu::Confirm, None),
+                gpui::KeyBinding::new("ctrl-enter", menu::SecondaryConfirm, None),
+            ]);
+        });
+        done
+    }
+
+    fn found_names(
+        picker: &Entity<Picker<SearchEverywhereDelegate>>,
+        cx: &VisualTestContext,
+    ) -> Vec<String> {
+        picker.read_with(cx, |picker, _| {
+            let found = picker.delegate.found.iter();
+            found
+                .filter_map(|found| match found {
+                    Found::File { name, .. } | Found::Symbol { name, .. } => Some(name.clone()),
+                    Found::Entry(entry) => Some(entry.name.to_string()),
+                    Found::Command { .. } | Found::Text { .. } => None,
+                })
+                .collect()
+        })
+    }
+
+    fn click_on_the_tab(among: Among, cx: &mut VisualTestContext) {
+        let selector = format!("search-everywhere-tab-{}", among.shown()).leak();
+        let tab = cx.debug_bounds(selector).expect("the tab is drawn");
+        cx.simulate_click(tab.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn enter_opens_what_a_source_has_under_the_name_that_was_typed(cx: &mut TestAppContext) {
+        init_test(cx);
+        let done = register_samples(
+            [
+                ("Table", "reorders", "shop"),
+                ("View", "order_totals", "shop"),
+                ("Table", "orders", "shop"),
+            ],
+            cx,
+        );
+        let (_on_disk, project) =
+            a_project_on_disk(&[("my_orders_and_lines.rs", ""), ("order.rs", "")], cx).await;
+        let (picker, workspace, cx) = build_picker(project, cx);
+        cx.simulate_input("order");
+        cx.run_until_parked();
+        assert_eq!(
+            found_names(&picker, cx),
+            [
+                "order.rs",
+                "orders",
+                "order_totals",
+                "my_orders_and_lines.rs",
+                "reorders"
+            ],
+            "what begins with the query stands before every loose match, a file's too"
+        );
+        cx.simulate_input("s");
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let Some(Found::Entry(entry)) = picker.delegate.found.first() else {
+                panic!("the table with this very name is the first");
+            };
+            assert_eq!(entry.kind.as_ref(), "Table");
+            assert_eq!(
+                Found::Entry(entry.clone()).where_it_is(),
+                "shop.orders  ·  shop"
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(*done.lock().expect("the notes"), ["opened orders"]);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .active_modal::<Picker<SearchEverywhereDelegate>>(cx)
+                    .is_none()
+            );
+        });
+
+        cx.dispatch_action(Toggle);
+        cx.simulate_input("view shop total");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+        assert_eq!(
+            *done.lock().expect("the notes"),
+            ["opened orders", "ran order_totals"],
+            "several words find an entry by its kind and its place as well"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_tab_of_the_sources_shows_something_of_each_and_is_never_a_dead_end(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        register_samples((0..200).map(|_| ("Table", "orders", "shop")), cx);
+        register_samples([("Request", "Get users", "shop")], cx);
+        let (_on_disk, project) = a_project_on_disk(&[("order.rs", "")], cx).await;
+        let (picker, _workspace, cx) = build_picker(project, cx);
+        cx.run_until_parked();
+        assert_eq!(found_names(&picker, cx), ["order.rs"]);
+
+        click_on_the_tab(Among::Other, cx);
+        let names = found_names(&picker, cx);
+        assert_eq!(names.len(), AT_MOST / 2 + 1);
+        assert_eq!(names.last().map(String::as_str), Some("Get users"));
+
+        cx.simulate_input("order.rs");
+        cx.run_until_parked();
+        assert!(found_names(&picker, cx).is_empty());
+        click_on_the_tab(Among::Files, cx);
+        assert_eq!(found_names(&picker, cx), ["order.rs"]);
+    }
+
+    #[gpui::test]
+    async fn every_tab_is_in_sight_in_a_narrow_window(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_on_disk, project) = a_project_on_disk(&[("order.rs", "")], cx).await;
+        let (_picker, _workspace, cx) = build_picker(project, cx);
+        cx.simulate_resize(gpui::size(px(400.), px(500.)));
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("search-everywhere-tabs")
+            .expect("the tabs are drawn");
+        assert!(row.right() <= px(400.));
+        let tabs = Among::ALL.map(|among| {
+            let selector = format!("search-everywhere-tab-{}", among.shown()).leak();
+            cx.debug_bounds(selector).expect("the tab is drawn")
+        });
+        for (at, tab) in tabs.iter().enumerate() {
+            assert!(tab.right() <= row.right() && tab.bottom() <= row.bottom());
+            assert!(
+                tabs.iter().take(at).all(|other| !other.intersects(tab)),
+                "no tab covers another"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_begins_with_the_query_stands_before_loose_matches_of_any_kind() {
+        let path = ProjectPath {
+            worktree_id: project::WorktreeId::from_usize(0),
+            path: rel_path("somewhere").into(),
+        };
+        let file = |name: &str| Found::File {
+            path: path.clone(),
+            name: name.to_string(),
+            at: String::new(),
+            absolute: None,
+        };
+        let symbol = |name: &str| Found::Symbol {
+            path: path.clone(),
+            name: name.to_string(),
+            kind: "function".to_string(),
+            at: String::new(),
+            line: 1,
+            absolute: None,
+        };
+        let command = |name: &str| Found::Command {
+            shown: name.to_string(),
+            action: Toggle.boxed_clone(),
+        };
+        let setting = |name: &'static str, key: &'static str| {
+            let entry = SearchEntry::new("Setting", name, "", IconName::Settings, |_, _, _| {});
+            Found::Entry(entry.also_named(key))
+        };
+        for (query, given, wanted) in [
+            (
+                "orders",
+                vec![
+                    file("reorders.rs"),
+                    file("orders_test.rs"),
+                    file("orders.rs"),
+                    symbol("Orders"),
+                    symbol("load_orders"),
+                    setting("Orders", "shop.orders"),
+                    command("orders: reload"),
+                    command("editor: sort orders"),
+                ],
+                vec![
+                    "orders.rs",
+                    "Orders",
+                    "Orders",
+                    "orders_test.rs",
+                    "orders: reload",
+                    "reorders.rs",
+                    "load_orders",
+                    "editor: sort orders",
+                ],
+            ),
+            (
+                "ui_font",
+                vec![
+                    file("my_ui_font.rs"),
+                    setting("UI Font Size", "ui_font_size"),
+                    setting("UI Font", "ui_font"),
+                ],
+                vec!["UI Font", "UI Font Size", "my_ui_font.rs"],
+            ),
+            (
+                "format",
+                vec![
+                    file("reformat_all.rs"),
+                    symbol("format_range"),
+                    command("editor: reformat"),
+                    command("editor: format"),
+                ],
+                vec![
+                    "format_range",
+                    "editor: format",
+                    "reformat_all.rs",
+                    "editor: reformat",
+                ],
+            ),
+            (
+                "",
+                vec![file("b.rs"), command("a"), file("a.rs")],
+                vec!["b.rs", "a", "a.rs"],
+            ),
+        ] {
+            let names: Vec<String> = nearest_first(given, query)
+                .into_iter()
+                .map(|found| match found {
+                    Found::File { name, .. }
+                    | Found::Symbol { name, .. }
+                    | Found::Command { shown: name, .. }
+                    | Found::Text { name, .. } => name,
+                    Found::Entry(entry) => entry.name.to_string(),
+                })
+                .collect();
+            assert_eq!(names, wanted, "for {query}");
+        }
     }
 }

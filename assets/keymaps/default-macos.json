@@ -801,6 +801,7 @@
       "cmd-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "cmd-shift-d": "debug_panel::ToggleFocus",
+      "cmd-alt-7": "recent_places::Show",
       "cmd-alt-8": "database_panel::ToggleFocus",
       "cmd-alt-9": "api_client_panel::ToggleFocus",
       "ctrl-cmd-1": ["workspace::ActivateLeftDockPanel", 0],
@@ -2037,7 +2038,11 @@
       // `f2` renames, and falls through to this view when no server answers.
       // `shift-f2` asks for the view outright, so every place that would change
       // is listed whether a server is running or not.
-      "shift-f2": "rename_preview::Toggle"
+      "shift-f2": "rename_preview::Toggle",
+      // Give an expression a name, put the value back in its place, make a function.
+      "cmd-alt-v": "refactorings::ExtractVariable",
+      "cmd-alt-shift-v": "refactorings::InlineVariable",
+      "cmd-alt-m": "refactorings::ExtractFunction"
     }
   },
   {

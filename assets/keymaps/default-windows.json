@@ -739,6 +739,7 @@
       "ctrl-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "ctrl-shift-d": "debug_panel::ToggleFocus",
+      "ctrl-alt-7": "recent_places::Show",
       "ctrl-alt-8": "database_panel::ToggleFocus",
       "ctrl-alt-9": "api_client_panel::ToggleFocus",
       "ctrl-1": ["workspace::ActivateLeftDockPanel", 0],

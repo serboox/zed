@@ -246,6 +246,49 @@ impl DatabaseDriver {
         }
     }
 
+    /// Whether its tables refer to each other in a way that its provider can tell about.
+    pub fn has_foreign_keys(self) -> bool {
+        match self {
+            DatabaseDriver::MySQL
+            | DatabaseDriver::PostgreSQL
+            | DatabaseDriver::SQLite
+            | DatabaseDriver::SqlServer
+            | DatabaseDriver::MariaDb
+            | DatabaseDriver::CockroachDb
+            | DatabaseDriver::BigQuery
+            | DatabaseDriver::TiDb
+            | DatabaseDriver::TimescaleDb
+            | DatabaseDriver::YugabyteDb
+            | DatabaseDriver::Greenplum
+            | DatabaseDriver::Redshift
+            | DatabaseDriver::SurrealDb
+            | DatabaseDriver::Databricks
+            | DatabaseDriver::SapHana
+            | DatabaseDriver::Oracle
+            | DatabaseDriver::DuckDb => true,
+            DatabaseDriver::ClickHouse
+            | DatabaseDriver::Redis
+            | DatabaseDriver::MongoDB
+            | DatabaseDriver::Cassandra
+            | DatabaseDriver::Aerospike
+            | DatabaseDriver::Elasticsearch
+            | DatabaseDriver::OpenSearch
+            | DatabaseDriver::Neo4j
+            | DatabaseDriver::Trino
+            | DatabaseDriver::DynamoDb
+            | DatabaseDriver::InfluxDb
+            | DatabaseDriver::Snowflake
+            | DatabaseDriver::StarRocks
+            | DatabaseDriver::Doris
+            | DatabaseDriver::SingleStore
+            | DatabaseDriver::QuestDb
+            | DatabaseDriver::Valkey
+            | DatabaseDriver::Kafka
+            | DatabaseDriver::Couchbase
+            | DatabaseDriver::Etcd => false,
+        }
+    }
+
     /// The name a statement calls a table by when it is sent to the table's own
     /// database. The providers switch the session there first, so the table's
     /// name is enough -- except on SQL Server, which has no such switch for a

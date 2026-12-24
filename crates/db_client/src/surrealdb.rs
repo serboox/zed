@@ -15,8 +15,8 @@ use crate::document_rows::{DocumentStream, Fields, TableBuilder, cell_text};
 use crate::http_api::{ReplyTooLarge, base_url, build_client, read_body, read_body_up_to};
 use crate::provider::{DbProvider, RowSink};
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, IndexInfo, ProcedureInfo, ProcedureKind,
-    QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, ForeignKey, IndexInfo, ProcedureInfo,
+    ProcedureKind, QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
 };
 use crate::surrealql::{self, Definition, alternatives, argument_of};
 
@@ -313,6 +313,28 @@ fn definitions(information: &Value, group: &str) -> Vec<(String, String)> {
         .collect();
     definitions.sort();
     definitions
+}
+
+/// Fields that hold a link to a record of another table.
+fn links_of(information: &Value) -> Vec<FkInfo> {
+    let mut links = Vec::new();
+    for (name, definition) in definitions(information, "fields") {
+        let name = surrealql::unquoted(&name);
+        for alternative in alternatives(&Definition::read(&definition).kind) {
+            for target in argument_of(&alternative, "record")
+                .into_iter()
+                .flat_map(alternatives)
+            {
+                links.push(FkInfo {
+                    name: name.clone(),
+                    from_column: name.clone(),
+                    to_table: surrealql::unquoted(&target),
+                    to_column: "id".to_string(),
+                });
+            }
+        }
+    }
+    links
 }
 
 /// The types of the fields a sample found, in the order they were met.
@@ -1178,27 +1200,32 @@ impl DbProvider for SurrealDbProvider {
             .collect())
     }
 
-    /// Fields that hold a link to a record of another table.
     async fn list_foreign_keys(&self, database: &str, table: &str) -> Result<Vec<FkInfo>> {
-        let information = self.table_information(database, table).await?;
-        let mut links = Vec::new();
-        for (name, definition) in definitions(&information, "fields") {
-            let name = surrealql::unquoted(&name);
-            for alternative in alternatives(&Definition::read(&definition).kind) {
-                for target in argument_of(&alternative, "record")
-                    .into_iter()
-                    .flat_map(alternatives)
-                {
-                    links.push(FkInfo {
-                        name: name.clone(),
-                        from_column: name.clone(),
-                        to_table: surrealql::unquoted(&target),
-                        to_column: "id".to_string(),
-                    });
+        Ok(links_of(&self.table_information(database, table).await?))
+    }
+
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        let place = self.place(database);
+        let tables = self.list_tables(database).await?;
+        let mut keys = Vec::new();
+        for tables in tables.chunks(TABLES_IN_A_REQUEST) {
+            let statements: Vec<String> = tables
+                .iter()
+                .map(|table| {
+                    let name = DatabaseDriver::SurrealDb.quote_identifier(&table.name);
+                    format!("INFO FOR TABLE {name}")
+                })
+                .collect();
+            let replies = self.run(&place, &statements.join(";\n")).await?;
+            for (table, reply) in tables.iter().zip(replies) {
+                if let Some(error) = reply.error {
+                    anyhow::bail!("Failed to read the definition of {}: {error}", table.name);
                 }
+                let links = links_of(&reply.result);
+                keys.extend(ForeignKey::within(database, &table.name, links));
             }
         }
-        Ok(links)
+        Ok(keys)
     }
 
     async fn list_check_constraints(
@@ -1710,6 +1737,7 @@ mod exchange_tests {
                     }
                 })]),
                 "INFO FOR TABLE `a`" => results(&[table]),
+                "INFO FOR TABLE `a`;\nINFO FOR TABLE `v`" => results(&[table, json!({})]),
                 _ => return None,
             })
         })
@@ -1731,6 +1759,15 @@ mod exchange_tests {
             .expect("the links");
         let targets: Vec<&str> = links.iter().map(|link| link.to_table.as_str()).collect();
         assert_eq!(targets, ["person", "team"]);
+        let between = provider
+            .list_keys_between_tables("")
+            .await
+            .expect("the links of the database");
+        let ends: Vec<(&str, &str)> = between
+            .iter()
+            .map(|key| (key.from_table.as_str(), key.to_table.as_str()))
+            .collect();
+        assert_eq!(ends, [("a", "person"), ("a", "team")]);
         let checks = provider
             .list_check_constraints("", "a")
             .await

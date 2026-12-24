@@ -17,6 +17,7 @@ mod response_view;
 mod runner;
 mod runner_view;
 mod saving;
+mod search_source;
 mod store;
 mod text_prompt_modal;
 
@@ -29,4 +30,5 @@ use gpui::App;
 
 pub fn init(cx: &mut App) {
     panel::init(cx);
+    search_source::init(cx);
 }

@@ -31,6 +31,7 @@ parking_lot.workspace = true
 platform_title_bar.workspace = true
 project.workspace = true
 release_channel.workspace = true
+search_everywhere.workspace = true
 serde_json.workspace = true
 settings.workspace = true
 settings_json.workspace = true

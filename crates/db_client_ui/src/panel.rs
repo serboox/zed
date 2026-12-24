@@ -23,14 +23,15 @@ use crate::native_dump::{
     render_dump_status_row, spawn_dump,
 };
 use crate::result_view::{ResultView, format_query_error};
+use crate::saved_queries::{NamingFor, OnName, QueryNameDialog, SavedQuery, SavedQueryId};
 use crate::sql_completion_provider::install_on_editor;
 use crate::sql_highlight::install_sql_highlighting;
 use crate::statement_chooser::{
     DatabaseConsoleSettings, OnChoose, StatementChoice, StatementChooser, choices_at_cursor,
 };
 use crate::store::{
-    ActiveConnection, ConnectionStatus, DatabaseStore, DatabaseStoreEvent, RelativePosition,
-    RunConfiguration, SchemaCacheStatus, TreeItemRef,
+    ActiveConnection, ConnectionStatus, DatabaseStore, DatabaseStoreEvent, KnownTable,
+    RelativePosition, RunConfiguration, SchemaCacheStatus, TreeItemRef,
 };
 use crate::whole_table_question::{OnAnswer, WholeTableQuestion, changes_to_ask_about};
 use anyhow::Context as _;
@@ -46,7 +47,10 @@ use db_client::{
     schema::{ColumnInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo, SequenceInfo, TriggerInfo},
     surrealql,
 };
-use editor::{Editor, EditorEvent, GotoDefinitionKind, SemanticsProvider, ToOffset, ToPoint};
+use editor::{
+    Editor, EditorEvent, GotoDefinitionKind, MultiBufferOffset, SelectionEffects,
+    SemanticsProvider, ToOffset, ToPoint, scroll::Autoscroll,
+};
 use futures::future::Shared;
 use gpui::{
     AnyElement, App, AsyncApp, AsyncWindowContext, ClickEvent, Context, DismissEvent,
@@ -87,7 +91,7 @@ use workspace::{
     notifications::NotificationId,
 };
 use zed_actions::database_panel::{
-    CollapseSelectedEntry, ExpandSelectedEntry, GoToDdl, GoToObject, MoveSelectedDown,
+    self, CollapseSelectedEntry, ExpandSelectedEntry, GoToDdl, GoToObject, MoveSelectedDown,
     MoveSelectedUp, QuickDocumentation, ShowDiagram, ToggleFocus,
 };
 
@@ -269,6 +273,16 @@ enum DbTreeRow {
         event: EventInfo,
         depth: usize,
     },
+    SavedQueriesGroup {
+        id: ConnectionId,
+        count: usize,
+        depth: usize,
+        expanded: bool,
+    },
+    SavedQuery {
+        query: SavedQuery,
+        depth: usize,
+    },
 }
 
 /// The rows of the tree, and which of them is the widest.
@@ -282,6 +296,7 @@ struct TreeRows {
 struct TreeRowsInputs {
     connections_revision: u64,
     folders_revision: u64,
+    saved_queries_revision: u64,
     filter: String,
     filter_is_regex: bool,
     collapsed_folders: HashSet<FolderId>,
@@ -295,6 +310,7 @@ struct TreeRowsInputs {
     table_triggers_expanded: HashSet<(ConnectionId, String, String)>,
     server_objects_expanded: HashSet<ConnectionId>,
     server_users: HashMap<ConnectionId, Vec<(String, String)>>,
+    saved_queries_expanded: HashSet<ConnectionId>,
 }
 
 impl TreeRowsInputs {
@@ -302,6 +318,7 @@ impl TreeRowsInputs {
         Self {
             connections_revision: store.connections.revision(),
             folders_revision: store.folders.revision(),
+            saved_queries_revision: store.saved_queries.revision(),
             filter,
             filter_is_regex: panel.table_filter_is_regex,
             collapsed_folders: panel.collapsed_folders.clone(),
@@ -315,6 +332,7 @@ impl TreeRowsInputs {
             table_triggers_expanded: panel.table_triggers_expanded.clone(),
             server_objects_expanded: panel.server_objects_expanded.clone(),
             server_users: panel.server_users.clone(),
+            saved_queries_expanded: panel.saved_queries_expanded.clone(),
         }
     }
 
@@ -322,6 +340,7 @@ impl TreeRowsInputs {
         let Self {
             connections_revision,
             folders_revision,
+            saved_queries_revision,
             filter: built_filter,
             filter_is_regex,
             collapsed_folders,
@@ -335,9 +354,11 @@ impl TreeRowsInputs {
             table_triggers_expanded,
             server_objects_expanded,
             server_users,
+            saved_queries_expanded,
         } = self;
         *connections_revision == store.connections.revision()
             && *folders_revision == store.folders.revision()
+            && *saved_queries_revision == store.saved_queries.revision()
             && built_filter == filter
             && *filter_is_regex == panel.table_filter_is_regex
             && *collapsed_folders == panel.collapsed_folders
@@ -351,6 +372,7 @@ impl TreeRowsInputs {
             && *table_triggers_expanded == panel.table_triggers_expanded
             && *server_objects_expanded == panel.server_objects_expanded
             && *server_users == panel.server_users
+            && *saved_queries_expanded == panel.saved_queries_expanded
     }
 }
 
@@ -408,6 +430,8 @@ fn row_width_metric(row: &DbTreeRow) -> usize {
         DbTreeRow::Sequence { sequence, depth } => (*depth, sequence.name.chars().count()),
         DbTreeRow::EventsGroup { depth, .. } => (*depth, "Events".len()),
         DbTreeRow::Event { event, depth, .. } => (*depth, event.name.chars().count()),
+        DbTreeRow::SavedQueriesGroup { depth, .. } => (*depth, "Saved Queries".len()),
+        DbTreeRow::SavedQuery { query, depth } => (*depth, query.name.chars().count()),
     };
     depth * 2 + text_len
 }
@@ -630,6 +654,11 @@ impl editor::Addon for DbQueryEditorAddon {
         {
             context.add("db_query_running");
         }
+    }
+
+    fn extend_context_menu(&self, menu: ContextMenu, _: &mut Window, _: &mut App) -> ContextMenu {
+        menu.separator()
+            .action("Save Query…", Box::new(database_panel::SaveQuery))
     }
 
     fn to_any(&self) -> &dyn std::any::Any {
@@ -3470,6 +3499,15 @@ pub fn open_new_sql_query(
     open_sql_query_console(workspace, connection_id, connection_label, None, window, cx);
 }
 
+/// What a console gets when it is opened.
+enum TextForConsole {
+    /// Goes to the end, whatever is there already.
+    Append(String),
+    /// Goes to the end where the console does not have these statements, and the cursor
+    /// goes to them either way.
+    Show(String),
+}
+
 /// Like [`open_new_sql_query`], but appends `text` (a generated sample query,
 /// e.g. from a "New Query" context menu entry) to the end of the connection's
 /// existing persistent console instead of leaving it untouched. There is only
@@ -3487,17 +3525,81 @@ pub fn open_sql_query_console_appending(
         workspace,
         connection_id,
         connection_label,
-        Some(text),
+        Some(TextForConsole::Append(text)),
         window,
         cx,
     );
+}
+
+/// The row where the statements of `sought` stand one after another in `text`.
+fn row_of_statements(text: &str, sought: &str, dialect: Option<&dyn Dialect>) -> Option<u32> {
+    let sought = statements_to_run(statement_runs_in_range(sought, 0..sought.len(), dialect));
+    let statements = statements_to_run(statement_runs_in_range(text, 0..text.len(), dialect));
+    if sought.is_empty() {
+        return None;
+    }
+    statements
+        .windows(sought.len())
+        .find(|found| {
+            found
+                .iter()
+                .zip(&sought)
+                .all(|(found, sought)| found.sql == sought.sql)
+        })
+        .and_then(|found| found.first())
+        .map(|first| first.start_row)
+}
+
+/// Puts the cursor of a console on `text`, which goes to its end where it is not there.
+fn show_statements(
+    editor: &mut Editor,
+    text: &str,
+    dialect: Option<&dyn Dialect>,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let existing = editor.text(cx);
+    let row = row_of_statements(&existing, text, dialect).or_else(|| {
+        let kept = existing.trim_end();
+        let separators: &[&str] = if kept.is_empty() {
+            &[""]
+        } else {
+            // A statement before it without a semicolon may need one, for the two not to
+            // be read as one.
+            &["\n\n", ";\n\n"]
+        };
+        let (added, row) = separators
+            .iter()
+            .map(|separator| {
+                let added = format!("{separator}{text}");
+                let row = row_of_statements(&format!("{kept}{added}"), text, dialect);
+                (added, row)
+            })
+            .find(|(_, row)| row.is_some())
+            .unwrap_or_else(|| (format!("\n\n{text}"), None));
+        let end = MultiBufferOffset(kept.len())..MultiBufferOffset(existing.len());
+        editor.edit([(end, added)], cx);
+        row
+    });
+    match row {
+        Some(row) => {
+            let start = language::Point::new(row, 0);
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| selections.select_ranges([start..start]),
+            );
+        }
+        None => editor.move_to_end(&editor::actions::MoveToEnd, window, cx),
+    }
 }
 
 fn open_sql_query_console(
     workspace: &mut Workspace,
     connection_id: ConnectionId,
     connection_label: String,
-    append_text: Option<String>,
+    text: Option<TextForConsole>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -3517,19 +3619,17 @@ fn open_sql_query_console(
         &connection_label,
         driver.unwrap_or(DatabaseDriver::MySQL),
     );
+    let files = workspace.project().read(cx).fs().clone();
     cx.spawn_in(window, async move |workspace, cx| {
-        // Make sure the file exists before opening it (blocking fs off the main thread).
-        let path_for_create = path.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if let Some(parent) = path_for_create.parent() {
-                    std::fs::create_dir_all(parent).ok();
-                }
-                if !path_for_create.exists() {
-                    std::fs::write(&path_for_create, b"").ok();
-                }
-            })
-            .await;
+        // Make sure the file exists before opening it.
+        if let Some(parent) = path.parent() {
+            files.create_dir(parent).await.log_err();
+        }
+        let only_if_missing = fs::CreateOptions {
+            overwrite: false,
+            ignore_if_exists: true,
+        };
+        files.create_file(&path, only_if_missing).await.log_err();
 
         let open = workspace.update_in(cx, |workspace, window, cx| {
             workspace.open_abs_path(
@@ -3552,10 +3652,18 @@ fn open_sql_query_console(
                 editor.update(cx, |editor, cx| {
                     editor.register_addon(DbQueryEditorAddon::new(connection_id));
                     editor.set_show_runnables(true, cx);
-                    if let Some(text) = append_text.as_deref().filter(|text| !text.is_empty()) {
-                        let combined = append_sample_query(&editor.text(cx), text);
-                        editor.set_text(combined, window, cx);
-                        editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+                    match &text {
+                        Some(TextForConsole::Append(text)) if !text.is_empty() => {
+                            let combined = append_sample_query(&editor.text(cx), text);
+                            editor.set_text(combined, window, cx);
+                            editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+                        }
+                        Some(TextForConsole::Show(text)) => {
+                            let dialect =
+                                driver.and_then(crate::sql_ast::splitting_dialect_for_driver);
+                            show_statements(editor, text, dialect.as_deref(), window, cx);
+                        }
+                        _ => {}
                     }
                 });
                 if let Some(store) = store.clone() {
@@ -3652,6 +3760,74 @@ pub(crate) fn add_result_item(
         }
         None => workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx),
     }
+}
+
+/// Shows the first rows of a table, or a message in place of them where the database
+/// has none: a set of keys is not something to select from. A table can be filtered
+/// and edited there, a view is only looked at.
+pub(crate) fn open_table_data(
+    workspace: WeakEntity<Workspace>,
+    store: &Entity<DatabaseStore>,
+    table: KnownTable,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let KnownTable {
+        connection_id,
+        database,
+        name,
+        is_view,
+    } = table;
+    let store_weak = store.downgrade();
+    let Some(driver) = connection_driver(&store_weak, connection_id, cx) else {
+        return;
+    };
+    let table = TableName::new(&database, &name);
+    let query = match is_view {
+        true => driver.preview_query(table, DEFAULT_PAGE_SIZE),
+        false => driver.select_rows(RowSelection {
+            table,
+            filter: None,
+            order_by: &[],
+            limit: DEFAULT_PAGE_SIZE,
+        }),
+    };
+    let Some(query) = query else {
+        show_db_toast(
+            &workspace,
+            "db-table-preview",
+            &format!("{driver} has no query that reads \"{name}\" as a table."),
+            cx,
+        );
+        return;
+    };
+    let rows = store.update(cx, |store, cx| {
+        store.execute_query(connection_id, database.clone(), query, cx)
+    });
+    let env_color = connection_env_color(&store_weak, connection_id, cx);
+    let result_view = cx.new(|cx| {
+        let view = ResultView::new(name.clone(), cx).with_env_color(env_color);
+        match is_view {
+            true => view,
+            false => view
+                .with_table_context(store_weak, connection_id, database, name, window, cx)
+                .with_workspace(workspace.clone()),
+        }
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let outcome = rows.await;
+            result_view.update(cx, |view, cx| match outcome {
+                Ok(result) => view.set_result(result, cx),
+                Err(error) => view.set_error(format_query_error(&error), cx),
+            });
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    add_result_item(workspace, result_view, window, cx);
+                })
+                .log_err();
+        })
+        .detach();
 }
 
 // Finds the result tab bound to `connection_id` in `pane`, or creates one, then
@@ -4176,6 +4352,148 @@ pub fn save_run_configuration(
     );
 }
 
+/// Keeps the selection of the console in front, or the statement at its cursor, under a
+/// name that the reader is asked for.
+pub fn save_current_sql_query(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(panel) = workspace.panel::<DatabasePanel>(cx) else {
+        cx.propagate();
+        return;
+    };
+    let store = panel.read(cx).store.clone();
+    let console = workspace
+        .active_item(cx)
+        .and_then(|item| item.act_as::<Editor>(cx))
+        .and_then(|editor| {
+            let connection_id = console_connection_for_editor(&editor, &store, cx)?;
+            Some((editor, connection_id))
+        });
+    let Some((editor, connection_id)) = console else {
+        workspace.show_toast(
+            Toast::new(
+                NotificationId::named("db-save-query-no-console".into()),
+                "Open a console of a connection to save a query from it.",
+            ),
+            cx,
+        );
+        return;
+    };
+    let dialect = connection_dialect(&store.downgrade(), connection_id, cx);
+    let text = editor.update(cx, |editor, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let selection = editor.selections.newest_anchor();
+        let start = selection.start.to_offset(&snapshot).0;
+        let end = selection.end.to_offset(&snapshot).0;
+        let full = editor.text(cx);
+        let range = if start == end {
+            statement_range_at_cursor(&full, start, dialect.as_deref())?
+        } else {
+            start..end
+        };
+        Some(full.get(range)?.trim().to_string())
+    });
+    let statements = text.as_deref().map(|text| {
+        statements_to_run(statement_runs_in_range(
+            text,
+            0..text.len(),
+            dialect.as_deref(),
+        ))
+    });
+    let (Some(text), Some(statements)) = (text, statements.filter(|runs| !runs.is_empty())) else {
+        workspace.show_toast(
+            Toast::new(
+                NotificationId::named("db-save-query-nothing".into()),
+                "There is no statement at the cursor to save.",
+            ),
+            cx,
+        );
+        return;
+    };
+
+    let panel = panel.downgrade();
+    let on_name: OnName = Rc::new({
+        let text = text.clone();
+        move |name: String, _: &mut Window, cx: &mut App| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.saved_queries_expanded.insert(connection_id);
+                    panel.serialize_tree_state(cx);
+                    panel.store.update(cx, |store, cx| {
+                        store.save_query(connection_id, name, text.clone(), cx);
+                    });
+                    cx.notify();
+                })
+                .ok();
+        }
+    });
+    let sent = text_of_statements(&statements);
+    let saved = saved_query_sent_as(&store, connection_id, &sent, cx);
+    let current_name = saved.map(|query| query.name).unwrap_or_default();
+    let taken = names_of_saved_queries(&store, connection_id, None, cx);
+    workspace.toggle_modal(window, cx, |window, cx| {
+        QueryNameDialog::new(
+            NamingFor::Saving,
+            &current_name,
+            beginning_of(&text),
+            taken,
+            on_name,
+            window,
+            cx,
+        )
+    });
+}
+
+/// The saved query whose statements are `sent`, the text of statements that a console is
+/// about to run.
+fn saved_query_sent_as(
+    store: &Entity<DatabaseStore>,
+    connection_id: ConnectionId,
+    sent: &str,
+    cx: &App,
+) -> Option<SavedQuery> {
+    let dialect = connection_dialect(&store.downgrade(), connection_id, cx);
+    store
+        .read(cx)
+        .saved_queries
+        .of_connection(connection_id)
+        .into_iter()
+        .find(|query| {
+            let runs =
+                statement_runs_in_range(&query.text, 0..query.text.len(), dialect.as_deref());
+            text_of_statements(&statements_to_run(runs)) == sent
+        })
+        .cloned()
+}
+
+fn names_of_saved_queries(
+    store: &Entity<DatabaseStore>,
+    connection_id: ConnectionId,
+    except: Option<SavedQueryId>,
+    cx: &App,
+) -> Vec<String> {
+    store
+        .read(cx)
+        .saved_queries
+        .of_connection(connection_id)
+        .into_iter()
+        .filter(|query| Some(query.id) != except)
+        .map(|query| query.name.clone())
+        .collect()
+}
+
+/// As much of a statement as fits on a line.
+fn beginning_of(text: &str) -> SharedString {
+    const LONGEST: usize = 200;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", line.get(..end).unwrap_or_default()).into(),
+        None => line.into(),
+    }
+}
+
 /// Runs the active SQL file against its saved run configuration, ignoring
 /// whichever connection is currently active in the panel. Fails gracefully
 /// (a toast, not a panic) when the file has no saved configuration or when
@@ -4595,42 +4913,23 @@ fn run_sql_from_editor(
                 .unwrap_or_default()
         }
     });
-    if statements.is_empty() {
-        return;
-    }
-    statements = statements
-        .into_iter()
-        .filter_map(|statement| {
-            let sql = statement
-                .sql
-                .trim()
-                .trim_end_matches(';')
-                .trim()
-                .to_string();
-            (!sql.is_empty()).then_some(SqlStatementRun {
-                sql,
-                start_row: statement.start_row,
-                end_row: statement.end_row,
-            })
-        })
-        .collect();
+    statements = statements_to_run(statements);
     if statements.is_empty() {
         return;
     }
 
     // A statement with named parameters can't run as-is; collect values from
     // the user first, then re-run the substituted SQL.
-    let combined_sql = statements
-        .iter()
-        .map(|statement| statement.sql.clone())
-        .collect::<Vec<_>>()
-        .join(";\n");
+    let combined_sql = text_of_statements(&statements);
     if takes_parameters(
         connection_driver(&store.downgrade(), bound_connection_id, cx),
         &combined_sql,
     ) {
-        panel.update(cx, |panel, cx| {
-            panel.open_query_params_prompt(bound_connection_id, combined_sql.clone(), window, cx);
+        // The prompt opens in the workspace, which is being updated here.
+        window.defer(cx, move |window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_query_params_prompt(bound_connection_id, combined_sql, window, cx);
+            });
         });
         return;
     }
@@ -4653,7 +4952,56 @@ fn run_sql_from_editor(
     let Some(connection_id) = connection_id else {
         return;
     };
+    ask_and_run_statements(
+        workspace,
+        store,
+        Some(editor),
+        connection_id,
+        statements,
+        window,
+        cx,
+    );
+}
 
+/// The statements that have something to run, each without its semicolon.
+fn statements_to_run(statements: Vec<SqlStatementRun>) -> Vec<SqlStatementRun> {
+    statements
+        .into_iter()
+        .filter_map(|statement| {
+            let sql = statement
+                .sql
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .to_string();
+            (!sql.is_empty()).then_some(SqlStatementRun {
+                sql,
+                start_row: statement.start_row,
+                end_row: statement.end_row,
+            })
+        })
+        .collect()
+}
+
+fn text_of_statements(statements: &[SqlStatementRun]) -> String {
+    statements
+        .iter()
+        .map(|statement| statement.sql.as_str())
+        .collect::<Vec<_>>()
+        .join(";\n")
+}
+
+/// `console` is the editor the statements stand in, or `None` when they were not started
+/// from one.
+fn ask_and_run_statements(
+    workspace: &mut Workspace,
+    store: Entity<DatabaseStore>,
+    console: Option<Entity<Editor>>,
+    connection_id: ConnectionId,
+    statements: Vec<SqlStatementRun>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let changes = changes_to_ask_about(
         &store,
         connection_id,
@@ -4661,10 +5009,10 @@ fn run_sql_from_editor(
         cx,
     );
     if changes.is_empty() {
-        run_statements_of_editor(
+        run_statements(
             workspace,
             store,
-            editor,
+            console,
             connection_id,
             statements,
             window,
@@ -4678,10 +5026,10 @@ fn run_sql_from_editor(
         move |window: &mut Window, cx: &mut App| {
             workspace
                 .update(cx, |workspace, cx| {
-                    run_statements_of_editor(
+                    run_statements(
                         workspace,
                         store,
-                        editor,
+                        console,
                         connection_id,
                         statements,
                         window,
@@ -4703,10 +5051,61 @@ fn run_sql_from_editor(
     );
 }
 
-fn run_statements_of_editor(
+fn mark_as_running(
+    editor: &mut Editor,
+    statement: &SqlStatementRun,
+    cx: &mut Context<Editor>,
+) -> (
+    Option<Entity<crate::inline_results::InlineResultsController>>,
+    Option<usize>,
+) {
+    let controller = editor
+        .addon::<DbQueryEditorAddon>()
+        .and_then(|addon| addon.inline_results.clone());
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let start = snapshot.anchor_before(language::Point::new(statement.start_row, 0));
+    let end_column = snapshot.line_len(multi_buffer::MultiBufferRow(statement.end_row));
+    let end = snapshot.anchor_after(language::Point::new(statement.end_row, end_column));
+    let statement_range = start..end;
+    let statement_text = snapshot
+        .text_for_range(statement_range.clone())
+        .collect::<String>();
+    let marker_id = editor.addon_mut::<DbQueryEditorAddon>().map(|addon| {
+        let id = addon.mark_query(
+            statement_range,
+            statement_text,
+            QueryExecutionStatus::Running,
+            &snapshot,
+        );
+        cx.notify();
+        id
+    });
+    (controller, marker_id)
+}
+
+/// Shows in the gutter of a console how a statement of it went.
+fn set_statement_status(
+    console: Option<&Entity<Editor>>,
+    marker_id: Option<usize>,
+    status: QueryExecutionStatus,
+    staged_in: Option<Instant>,
+    cx: &mut AsyncWindowContext,
+) {
+    let (Some(console), Some(marker_id)) = (console, marker_id) else {
+        return;
+    };
+    console.update(cx, |editor, cx| {
+        if let Some(addon) = editor.addon_mut::<DbQueryEditorAddon>() {
+            addon.set_query_status(marker_id, status, staged_in);
+            cx.notify();
+        }
+    });
+}
+
+fn run_statements(
     workspace: &mut Workspace,
     store: Entity<DatabaseStore>,
-    editor: Entity<Editor>,
+    console: Option<Entity<Editor>>,
     conn_id: ConnectionId,
     statements: Vec<SqlStatementRun>,
     window: &mut Window,
@@ -4752,12 +5151,14 @@ fn run_statements_of_editor(
             .find(|connection| connection.config.id == conn_id)
             .and_then(|connection| connection.transaction_open_since)
     };
-    editor.update(cx, |editor, cx| {
-        if let Some(addon) = editor.addon_mut::<DbQueryEditorAddon>() {
-            addon.keep_only_what_the_open_transaction_holds(open_transaction);
-            cx.notify();
-        }
-    });
+    if let Some(console) = &console {
+        console.update(cx, |editor, cx| {
+            if let Some(addon) = editor.addon_mut::<DbQueryEditorAddon>() {
+                addon.keep_only_what_the_open_transaction_holds(open_transaction);
+                cx.notify();
+            }
+        });
+    }
 
     // Results open as tabs in the terminal panel's pane — the same bottom-dock
     // area where terminals open — with one reused tab per connection. Reveal the
@@ -4799,31 +5200,12 @@ fn run_statements_of_editor(
                 }
                 return anyhow::Ok(());
             }
-            let (controller, marker_id) = editor.update(cx, |editor, cx| {
-                let controller = editor
-                    .addon::<DbQueryEditorAddon>()
-                    .and_then(|addon| addon.inline_results.clone());
-                let snapshot = editor.buffer().read(cx).snapshot(cx);
-                let start = snapshot.anchor_before(language::Point::new(statement.start_row, 0));
-                let end_column = snapshot.line_len(multi_buffer::MultiBufferRow(statement.end_row));
-                let end =
-                    snapshot.anchor_after(language::Point::new(statement.end_row, end_column));
-                let statement_range = start..end;
-                let statement_text = snapshot
-                    .text_for_range(statement_range.clone())
-                    .collect::<String>();
-                let marker_id = editor.addon_mut::<DbQueryEditorAddon>().map(|addon| {
-                    let id = addon.mark_query(
-                        statement_range,
-                        statement_text,
-                        QueryExecutionStatus::Running,
-                        &snapshot,
-                    );
-                    cx.notify();
-                    id
-                });
-                (controller, marker_id)
-            });
+            let (controller, marker_id) = match &console {
+                Some(console) => {
+                    console.update(cx, |editor, cx| mark_as_running(editor, &statement, cx))
+                }
+                None => (None, None),
+            };
             // Create the inline result block only after the editor lease above
             // has been released. `begin_statement` re-enters `editor.update` to
             // insert its block, so calling it inside the closure would lease the
@@ -4849,14 +5231,13 @@ fn run_statements_of_editor(
             if !connected {
                 let connect = store.update(cx, |store, cx| store.connect(conn_id, cx));
                 if let Err(err) = connect.await {
-                    editor.update(cx, |editor, cx| {
-                        if let Some((id, addon)) =
-                            marker_id.zip(editor.addon_mut::<DbQueryEditorAddon>())
-                        {
-                            addon.set_query_status(id, QueryExecutionStatus::Error, None);
-                            cx.notify();
-                        }
-                    });
+                    set_statement_status(
+                        console.as_ref(),
+                        marker_id,
+                        QueryExecutionStatus::Error,
+                        None,
+                        cx,
+                    );
                     if result_view.read_with(cx, |view, _| view.is_current_request(request_token)) {
                         let message = format!(
                             "Could not connect to '{conn_label}': {}",
@@ -4899,14 +5280,13 @@ fn run_statements_of_editor(
                             store.last_notes(conn_id),
                         )
                     });
-                    editor.update(cx, |editor, cx| {
-                        if let Some((id, addon)) =
-                            marker_id.zip(editor.addon_mut::<DbQueryEditorAddon>())
-                        {
-                            addon.set_query_status(id, QueryExecutionStatus::Success, staged_in);
-                            cx.notify();
-                        }
-                    });
+                    set_statement_status(
+                        console.as_ref(),
+                        marker_id,
+                        QueryExecutionStatus::Success,
+                        staged_in,
+                        cx,
+                    );
                     if !is_current {
                         // A newer run has already taken over this result view;
                         // applying this stale result would overwrite it.
@@ -4954,14 +5334,13 @@ fn run_statements_of_editor(
                 }
                 Err(err) if crate::query_runs::is_cancelled(&err) => {
                     let message = say_how_the_stop_ended(&store, conn_id, cx).await;
-                    editor.update(cx, |editor, cx| {
-                        if let Some((id, addon)) =
-                            marker_id.zip(editor.addon_mut::<DbQueryEditorAddon>())
-                        {
-                            addon.set_query_status(id, QueryExecutionStatus::Cancelled, None);
-                            cx.notify();
-                        }
-                    });
+                    set_statement_status(
+                        console.as_ref(),
+                        marker_id,
+                        QueryExecutionStatus::Cancelled,
+                        None,
+                        cx,
+                    );
                     if !is_current {
                         return anyhow::Ok(());
                     }
@@ -4972,14 +5351,13 @@ fn run_statements_of_editor(
                     return anyhow::Ok(());
                 }
                 Err(err) => {
-                    editor.update(cx, |editor, cx| {
-                        if let Some((id, addon)) =
-                            marker_id.zip(editor.addon_mut::<DbQueryEditorAddon>())
-                        {
-                            addon.set_query_status(id, QueryExecutionStatus::Error, None);
-                            cx.notify();
-                        }
-                    });
+                    set_statement_status(
+                        console.as_ref(),
+                        marker_id,
+                        QueryExecutionStatus::Error,
+                        None,
+                        cx,
+                    );
                     if !is_current {
                         return anyhow::Ok(());
                     }
@@ -5061,6 +5439,7 @@ pub struct DatabasePanel {
     table_fks_expanded: HashSet<(ConnectionId, String, String)>,
     table_triggers_expanded: HashSet<(ConnectionId, String, String)>,
     server_objects_expanded: HashSet<ConnectionId>,
+    saved_queries_expanded: HashSet<ConnectionId>,
     server_users: HashMap<ConnectionId, Vec<(String, String)>>,
     table_filter_is_regex: bool,
     selected_tree_node: Option<SelectedTreeNode>,
@@ -5112,6 +5491,8 @@ struct SerializedDatabasePanel {
     table_triggers_expanded: HashSet<(ConnectionId, String, String)>,
     #[serde(default)]
     server_objects_expanded: HashSet<ConnectionId>,
+    #[serde(default)]
+    saved_queries_expanded: HashSet<ConnectionId>,
     #[serde(default)]
     dock_position: Option<String>,
 }
@@ -5472,6 +5853,8 @@ struct QueryParamsView {
     sql: String,
     driver: DatabaseDriver,
     inputs: Vec<(String, Entity<Editor>)>,
+    /// The saved query that remembers the values, where the statement is one.
+    saved_query: Option<(Entity<DatabaseStore>, SavedQueryId)>,
     on_run: QueryRunCallback,
 }
 
@@ -5479,16 +5862,25 @@ impl QueryParamsView {
     fn new(
         sql: String,
         driver: DatabaseDriver,
+        saved_query: Option<(Entity<DatabaseStore>, SavedQueryId)>,
         on_run: QueryRunCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let remembered = saved_query
+            .as_ref()
+            .and_then(|(store, id)| store.read(cx).saved_queries.get(*id))
+            .map(|query| query.parameters.clone())
+            .unwrap_or_default();
         let inputs = extract_marked_parameters(&sql, parameter_marks(driver))
             .into_iter()
             .map(|name| {
                 let editor = cx.new(|cx| {
                     let mut editor = Editor::single_line(window, cx);
                     editor.set_placeholder_text("value", window, cx);
+                    if let Some(value) = remembered.get(&name) {
+                        editor.set_text(value.as_str(), window, cx);
+                    }
                     editor
                 });
                 (name, editor)
@@ -5499,6 +5891,7 @@ impl QueryParamsView {
             sql,
             driver,
             inputs,
+            saved_query,
             on_run,
         }
     }
@@ -5512,7 +5905,11 @@ impl QueryParamsView {
                 .iter()
                 .map(|(name, editor)| (name.clone(), editor.read(cx).text(cx)))
                 .collect();
-            substitute_query_parameters(&self.sql, &values, self.driver)
+            let final_sql = substitute_query_parameters(&self.sql, &values, self.driver);
+            if let Some((store, id)) = &self.saved_query {
+                store.update(cx, |store, cx| store.remember_parameters(*id, values, cx));
+            }
+            final_sql
         };
         (self.on_run.clone())(final_sql, window, cx);
         cx.emit(DismissEvent);
@@ -6041,8 +6438,11 @@ impl DatabasePanel {
                     &store,
                     |this: &mut DatabasePanel,
                      _store: Entity<DatabaseStore>,
-                     _event: &DatabaseStoreEvent,
+                     event: &DatabaseStoreEvent,
                      cx: &mut Context<DatabasePanel>| {
+                        if let DatabaseStoreEvent::SavedQueriesFailed(problem) = event {
+                            show_db_toast(&this.workspace, "db-saved-queries", problem, cx);
+                        }
                         this.apply_initial_collapse_if_needed(cx);
                         cx.notify();
                     },
@@ -6095,6 +6495,7 @@ impl DatabasePanel {
                     table_fks_expanded: restored.table_fks_expanded,
                     table_triggers_expanded: restored.table_triggers_expanded,
                     server_objects_expanded: restored.server_objects_expanded,
+                    saved_queries_expanded: restored.saved_queries_expanded,
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -6156,6 +6557,7 @@ impl DatabasePanel {
             table_fks_expanded: self.table_fks_expanded.clone(),
             table_triggers_expanded: self.table_triggers_expanded.clone(),
             server_objects_expanded: self.server_objects_expanded.clone(),
+            saved_queries_expanded: self.saved_queries_expanded.clone(),
             dock_position: Some(dock_position_to_str(self.position).to_string()),
         };
         let kvp = KeyValueStore::global(cx);
@@ -6380,6 +6782,7 @@ impl DatabasePanel {
         self.table_fks_expanded.clear();
         self.table_triggers_expanded.clear();
         self.server_objects_expanded.clear();
+        self.saved_queries_expanded.clear();
         self.store
             .update(cx, |store, cx| store.collapse_all_schema(cx));
         self.serialize_tree_state(cx);
@@ -8002,32 +8405,6 @@ impl DatabasePanel {
         .detach_and_log_err(cx);
     }
 
-    /// The query that shows a table's first rows, or a message in place of it
-    /// where the database has none: a set of keys is not something to select from.
-    fn table_preview_query(
-        &self,
-        driver: DatabaseDriver,
-        database: &str,
-        table: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let query = driver.select_rows(RowSelection {
-            table: TableName::new(database, table),
-            filter: None,
-            order_by: &[],
-            limit: DEFAULT_PAGE_SIZE,
-        });
-        if query.is_none() {
-            show_db_toast(
-                &self.workspace,
-                "db-table-preview",
-                &format!("{driver} has no query that reads \"{table}\" as a table."),
-                cx,
-            );
-        }
-        query
-    }
-
     fn open_explain_plan(
         &mut self,
         id: ConnectionId,
@@ -8554,13 +8931,7 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let driver = self
-            .store
-            .read(cx)
-            .connections()
-            .iter()
-            .find(|connection| connection.config.id == connection_id)
-            .map_or(DatabaseDriver::MySQL, |connection| connection.config.driver);
+        let saved_query = saved_query_sent_as(&self.store, connection_id, &sql, cx);
         let panel = cx.entity().downgrade();
         let on_run: QueryRunCallback = Arc::new(move |final_sql, window, cx| {
             panel
@@ -8576,13 +8947,258 @@ impl DatabasePanel {
                 })
                 .ok();
         });
+        let saved_query = saved_query.map(|query| query.id);
+        self.ask_for_parameters(connection_id, sql, saved_query, on_run, window, cx);
+    }
+
+    fn ask_for_parameters(
+        &mut self,
+        connection_id: ConnectionId,
+        sql: String,
+        saved_query: Option<SavedQueryId>,
+        on_run: QueryRunCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let driver = connection_driver(&self.store.downgrade(), connection_id, cx)
+            .unwrap_or(DatabaseDriver::MySQL);
+        let saved_query = saved_query.map(|id| (self.store.clone(), id));
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace.toggle_modal(window, cx, |window, cx| {
-                    QueryParamsView::new(sql, driver, on_run, window, cx)
+                    QueryParamsView::new(sql, driver, saved_query, on_run, window, cx)
                 });
             })
             .log_err();
+    }
+
+    fn toggle_saved_queries(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        if !self.saved_queries_expanded.remove(&id) {
+            self.saved_queries_expanded.insert(id);
+        }
+        self.serialize_tree_state(cx);
+        cx.notify();
+    }
+
+    fn open_saved_query(&mut self, id: SavedQueryId, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let Some(query) = store.saved_queries.get(id).cloned() else {
+            return;
+        };
+        let connection = store
+            .connections()
+            .iter()
+            .find(|connection| connection.config.id == query.connection_id);
+        let Some(label) = connection.map(|connection| connection.config.label.clone()) else {
+            return;
+        };
+        let text = TextForConsole::Show(query.text);
+        self.workspace
+            .update(cx, |workspace, cx| {
+                open_sql_query_console(
+                    workspace,
+                    query.connection_id,
+                    label,
+                    Some(text),
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+    }
+
+    /// Runs a saved query without a console. The result comes where one from the console of
+    /// the connection would, and a change of a whole table is asked about here as well.
+    fn run_saved_query(&mut self, id: SavedQueryId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(query) = self.store.read(cx).saved_queries.get(id).cloned() else {
+            return;
+        };
+        let connection_id = query.connection_id;
+        let run: QueryRunCallback = Arc::new({
+            let workspace = self.workspace.clone();
+            let store = self.store.clone();
+            move |sql: String, window: &mut Window, cx: &mut App| {
+                let (workspace, store) = (workspace.clone(), store.clone());
+                // Whoever asks to run it may be a dialog that the next question replaces.
+                window.defer(cx, move |window, cx| {
+                    let dialect = connection_dialect(&store.downgrade(), connection_id, cx);
+                    let statements = statements_to_run(statement_runs_in_range(
+                        &sql,
+                        0..sql.len(),
+                        dialect.as_deref(),
+                    ));
+                    if statements.is_empty() {
+                        return;
+                    }
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            ask_and_run_statements(
+                                workspace,
+                                store,
+                                None,
+                                connection_id,
+                                statements,
+                                window,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                });
+            }
+        });
+        let driver = connection_driver(&self.store.downgrade(), connection_id, cx);
+        if takes_parameters(driver, &query.text) {
+            self.ask_for_parameters(connection_id, query.text, Some(id), run, window, cx);
+        } else {
+            run(query.text, window, cx);
+        }
+    }
+
+    fn rename_saved_query(
+        &mut self,
+        id: SavedQueryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(query) = self.store.read(cx).saved_queries.get(id).cloned() else {
+            return;
+        };
+        let taken = names_of_saved_queries(&self.store, query.connection_id, Some(id), cx);
+        let store = self.store.clone();
+        let on_name: OnName = Rc::new(move |name: String, _: &mut Window, cx: &mut App| {
+            store.update(cx, |store, cx| store.rename_saved_query(id, name, cx));
+        });
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    QueryNameDialog::new(
+                        NamingFor::Renaming,
+                        &query.name,
+                        beginning_of(&query.text),
+                        taken,
+                        on_name,
+                        window,
+                        cx,
+                    )
+                });
+            })
+            .log_err();
+    }
+
+    fn copy_saved_query(&mut self, id: SavedQueryId, cx: &mut Context<Self>) {
+        if let Some(query) = self.store.read(cx).saved_queries.get(id) {
+            let text = query.text.clone();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+
+    fn delete_saved_query(
+        &mut self,
+        id: SavedQueryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(query) = self.store.read(cx).saved_queries.get(id) else {
+            return;
+        };
+        let question = format!("Delete the saved query \"{}\"?", query.name);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &question,
+            None,
+            &["Delete", "Cancel"],
+            cx,
+        );
+        let store = self.store.clone();
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(0) {
+                store.update(cx, |store, cx| store.delete_saved_query(id, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn render_saved_queries_group(
+        &self,
+        id: ConnectionId,
+        count: usize,
+        depth: usize,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .id(ElementId::from(SharedString::from(format!(
+                "saved-queries-{id}"
+            ))))
+            .debug_selector(move || format!("saved-queries-{id}"))
+            .gap_1()
+            .pl(tree_indent(depth))
+            .pr_2()
+            .py_0p5()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_saved_queries(id, cx)))
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+            )
+            .child(
+                Icon::new(IconName::Bookmark)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(format!("Saved Queries ({count})"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .into_any_element()
+    }
+
+    fn render_saved_query(
+        &self,
+        query: &SavedQuery,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = query.id;
+        let row = h_flex()
+            .id(ElementId::from(SharedString::from(format!(
+                "saved-query-{id}"
+            ))))
+            .debug_selector({
+                let name = query.name.clone();
+                move || format!("saved-query-{name}")
+            })
+            .gap_1()
+            .pl(tree_indent(depth))
+            .pr_2()
+            .py_0p5()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_saved_query(id, window, cx);
+            }))
+            .child(
+                Icon::new(IconName::Code)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(query.name.clone())
+                    .size(LabelSize::Small)
+                    .single_line(),
+            );
+        let panel = cx.entity();
+        right_click_menu(SharedString::from(format!("saved-query-menu-{id}")))
+            .trigger(move |_, _, _| row)
+            .menu(move |window, cx| saved_query_menu(&panel, id, window, cx))
+            .into_any_element()
     }
 
     /// Opens the rename dialog for a table: scans every open console buffer
@@ -9536,18 +10152,17 @@ impl DatabasePanel {
         };
 
         let store = self.store.read(cx);
-        let connections = store.connections();
-        let nodes = build_folder_tree(store.folders(), connections, None, 1);
+        let nodes = build_folder_tree(store.folders(), store.connections(), None, 1);
 
         let mut rows = Vec::new();
-        self.append_tree_nodes(&nodes, connections, 0, &filter, &mut rows);
+        self.append_tree_nodes(&nodes, store, 0, &filter, &mut rows);
         rows
     }
 
     fn append_tree_nodes(
         &self,
         nodes: &[TreeNode],
-        connections: &[ActiveConnection],
+        store: &DatabaseStore,
         depth: usize,
         filter: &TableFilter,
         rows: &mut Vec<DbTreeRow>,
@@ -9562,12 +10177,13 @@ impl DatabasePanel {
                         is_collapsed,
                     });
                     if !is_collapsed && !children.is_empty() {
-                        self.append_tree_nodes(children, connections, depth + 1, filter, rows);
+                        self.append_tree_nodes(children, store, depth + 1, filter, rows);
                     }
                 }
                 TreeNode::Connection { index } => {
-                    if let Some(conn) = connections.get(*index) {
-                        self.append_connection_rows(conn, depth, filter, rows);
+                    if let Some(conn) = store.connections().get(*index) {
+                        let saved_queries = store.saved_queries.of_connection(conn.config.id);
+                        self.append_connection_rows(conn, saved_queries, depth, filter, rows);
                     }
                 }
             }
@@ -9577,6 +10193,7 @@ impl DatabasePanel {
     fn append_connection_rows(
         &self,
         conn: &ActiveConnection,
+        saved_queries: Vec<&SavedQuery>,
         depth: usize,
         filter: &TableFilter,
         rows: &mut Vec<DbTreeRow>,
@@ -9631,6 +10248,21 @@ impl DatabasePanel {
 
         if is_collapsed {
             return;
+        }
+        let expanded = self.saved_queries_expanded.contains(&id);
+        if !saved_queries.is_empty() {
+            rows.push(DbTreeRow::SavedQueriesGroup {
+                id,
+                count: saved_queries.len(),
+                depth: depth + 1,
+                expanded,
+            });
+        }
+        for query in saved_queries.into_iter().filter(|_| expanded) {
+            rows.push(DbTreeRow::SavedQuery {
+                query: query.clone(),
+                depth: depth + 2,
+            });
         }
         let Some(databases) = &conn.databases else {
             return;
@@ -9894,6 +10526,15 @@ impl DatabasePanel {
                 depth,
                 is_collapsed,
             } => self.render_folder_row(folder, *depth, *is_collapsed, cx),
+
+            DbTreeRow::SavedQueriesGroup {
+                id,
+                count,
+                depth,
+                expanded,
+            } => self.render_saved_queries_group(*id, *count, *depth, *expanded, cx),
+
+            DbTreeRow::SavedQuery { query, depth } => self.render_saved_query(query, *depth, cx),
 
             DbTreeRow::Connection {
                 id,
@@ -10754,48 +11395,18 @@ impl DatabasePanel {
                                     let db = db_for_table.clone();
                                     let tbl = table_name.clone();
                                     move |this, _, window, cx| {
-                                        let Some(sql) =
-                                            this.table_preview_query(driver, &db, &tbl, cx)
-                                        else {
-                                            return;
-                                        };
-                                        let store_weak = this.store.downgrade();
-                                        let task = this.store.update(cx, |store, cx| {
-                                            store.execute_query(id, db.clone(), sql, cx)
-                                        });
-                                        let title = SharedString::from(tbl.as_str());
-                                        let workspace = this.workspace.clone();
-                                        let env_color = connection_env_color(&store_weak, id, cx);
-                                        let result_view = cx.new(|cx| {
-                                            ResultView::new(title, cx)
-                                                .with_table_context(
-                                                    store_weak,
-                                                    id,
-                                                    db.clone(),
-                                                    tbl.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                                .with_workspace(workspace.clone())
-                                                .with_env_color(env_color)
-                                        });
-                                        let rv = result_view.clone();
-                                        cx.spawn_in(window, async move |_, cx| {
-                                            let outcome = task.await;
-                                            rv.update(cx, |view, cx| match outcome {
-                                                Ok(r) => view.set_result(r, cx),
-                                                Err(e) => {
-                                                    view.set_error(format_query_error(&e), cx)
-                                                }
-                                            });
-                                            workspace
-                                                .update_in(cx, |ws, window, cx| {
-                                                    add_result_item(ws, result_view, window, cx);
-                                                })
-                                                .log_err();
-                                            anyhow::Ok(())
-                                        })
-                                        .detach_and_log_err(cx);
+                                        open_table_data(
+                                            this.workspace.clone(),
+                                            &this.store,
+                                            KnownTable {
+                                                connection_id: id,
+                                                database: db.clone(),
+                                                name: tbl.clone(),
+                                                is_view: false,
+                                            },
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 })),
                             )
@@ -10902,38 +11513,20 @@ impl DatabasePanel {
                                                         let entity = entity.clone();
                                                         let db = db.clone();
                                                         let tbl = tbl.clone();
-                                                        let workspace = workspace.clone();
                                                         move |window, cx| {
                                                             entity.update(cx, |panel, cx| {
-                                                                let Some(sql) = panel.table_preview_query(driver, &db, &tbl, cx) else {
-                                                                    return;
-                                                                };
-                                                                let store_weak = panel.store.downgrade();
-                                                                let task = panel.store.update(cx, |store, cx| {
-                                                                    store.execute_query(id, db.clone(), sql, cx)
-                                                                });
-                                                                let title = SharedString::from(tbl.as_str());
-                                                                let ws = workspace.clone();
-                                                                let env_color = connection_env_color(&store_weak, id, cx);
-                                                                let result_view = cx.new(|cx| {
-                                                                    ResultView::new(title, cx)
-                                                                        .with_table_context(store_weak, id, db.clone(), tbl.clone(), window, cx)
-                                                                        .with_workspace(workspace.clone())
-                                                                        .with_env_color(env_color)
-                                                                });
-                                                                let rv = result_view.clone();
-                                                                cx.spawn_in(window, async move |_, cx| {
-                                                                    let outcome = task.await;
-                                                                    rv.update(cx, |view, cx| match outcome {
-                                                                        Ok(r) => view.set_result(r, cx),
-                                                                        Err(e) => view.set_error(format_query_error(&e), cx),
-                                                                    });
-                                                                    ws.update_in(cx, |ws, window, cx| {
-                                                                        add_result_item(ws, result_view, window, cx);
-                                                                    }).log_err();
-                                                                    anyhow::Ok(())
-                                                                })
-                                                                .detach_and_log_err(cx);
+                                                                open_table_data(
+                                                                    panel.workspace.clone(),
+                                                                    &panel.store,
+                                                                    KnownTable {
+                                                                        connection_id: id,
+                                                                        database: db.clone(),
+                                                                        name: tbl.clone(),
+                                                                        is_view: false,
+                                                                    },
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             });
                                                         }
                                                     })
@@ -11889,46 +12482,20 @@ impl DatabasePanel {
                                     let entity = entity.clone();
                                     let db = db.clone();
                                     let vw = vw.clone();
-                                    let workspace = workspace.clone();
                                     move |window, cx| {
                                         entity.update(cx, |panel, cx| {
-                                            let driver =
-                                                connection_driver(&panel.store.downgrade(), id, cx);
-                                            let Some(sql) = driver.and_then(|driver| {
-                                                driver.preview_query(
-                                                    TableName::new(&db, &vw),
-                                                    DEFAULT_PAGE_SIZE,
-                                                )
-                                            }) else {
-                                                return;
-                                            };
-                                            let task = panel.store.update(cx, |store, cx| {
-                                                store.execute_query(id, db.clone(), sql, cx)
-                                            });
-                                            let title = SharedString::from(vw.as_str());
-                                            let ws = workspace.clone();
-                                            let store_weak = panel.store.downgrade();
-                                            let env_color =
-                                                connection_env_color(&store_weak, id, cx);
-                                            let result_view = cx.new(|cx| {
-                                                ResultView::new(title, cx).with_env_color(env_color)
-                                            });
-                                            let rv = result_view.clone();
-                                            cx.spawn_in(window, async move |_, cx| {
-                                                let outcome = task.await;
-                                                rv.update(cx, |view, cx| match outcome {
-                                                    Ok(r) => view.set_result(r, cx),
-                                                    Err(e) => {
-                                                        view.set_error(format_query_error(&e), cx)
-                                                    }
-                                                });
-                                                ws.update_in(cx, |ws, window, cx| {
-                                                    add_result_item(ws, result_view, window, cx);
-                                                })
-                                                .log_err();
-                                                anyhow::Ok(())
-                                            })
-                                            .detach_and_log_err(cx);
+                                            open_table_data(
+                                                panel.workspace.clone(),
+                                                &panel.store,
+                                                KnownTable {
+                                                    connection_id: id,
+                                                    database: db.clone(),
+                                                    name: vw.clone(),
+                                                    is_view: true,
+                                                },
+                                                window,
+                                                cx,
+                                            );
                                         });
                                     }
                                 })
@@ -12675,6 +13242,35 @@ impl DatabasePanel {
         self.context_menu = Some((menu, position, subscription));
         cx.notify();
     }
+}
+
+fn saved_query_menu(
+    panel: &Entity<DatabasePanel>,
+    id: SavedQueryId,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    let entry =
+        |action: fn(&mut DatabasePanel, SavedQueryId, &mut Window, &mut Context<DatabasePanel>)| {
+            let panel = panel.clone();
+            move |window: &mut Window, cx: &mut App| {
+                panel.update(cx, |panel, cx| action(panel, id, window, cx));
+            }
+        };
+    let open = entry(DatabasePanel::open_saved_query);
+    let run = entry(DatabasePanel::run_saved_query);
+    let rename = entry(DatabasePanel::rename_saved_query);
+    let copy = entry(|panel, id, _, cx| panel.copy_saved_query(id, cx));
+    let delete = entry(DatabasePanel::delete_saved_query);
+    ContextMenu::build(window, cx, move |menu, _, _| {
+        menu.entry("Open in Console", None, open)
+            .entry("Run", None, run)
+            .separator()
+            .entry("Rename…", None, rename)
+            .entry("Copy", None, copy)
+            .separator()
+            .entry("Delete…", None, delete)
+    })
 }
 
 /// Builds the panel's "create" menu (New Folder / New Connection at the top
@@ -14997,6 +15593,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -15185,6 +15782,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -15429,6 +16027,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -15627,6 +16226,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -15865,6 +16465,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -16053,6 +16654,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -16192,6 +16794,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -16305,6 +16908,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -16429,6 +17033,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -16596,6 +17201,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -16780,6 +17386,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -16865,6 +17472,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -17128,6 +17736,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -17214,6 +17823,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -17325,6 +17935,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -17567,6 +18178,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -17692,6 +18304,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -17811,6 +18424,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -17915,6 +18529,7 @@ mod tests {
                 table_fks_expanded: HashSet::default(),
                 table_triggers_expanded: HashSet::default(),
                 server_objects_expanded: HashSet::default(),
+                saved_queries_expanded: HashSet::default(),
                 server_users: HashMap::default(),
                 table_filter_is_regex: false,
                 selected_tree_node: None,
@@ -19540,6 +20155,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -19633,6 +20249,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -19782,6 +20399,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -19889,6 +20507,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -22285,6 +22904,7 @@ mod tests {
                     table_fks_expanded: HashSet::default(),
                     table_triggers_expanded: HashSet::default(),
                     server_objects_expanded: HashSet::default(),
+                    saved_queries_expanded: HashSet::default(),
                     server_users: HashMap::default(),
                     table_filter_is_regex: false,
                     selected_tree_node: None,
@@ -22631,6 +23251,7 @@ mod tests {
                         table_fks_expanded: HashSet::default(),
                         table_triggers_expanded: HashSet::default(),
                         server_objects_expanded: HashSet::default(),
+                        saved_queries_expanded: HashSet::default(),
                         server_users: HashMap::default(),
                         table_filter_is_regex: false,
                         selected_tree_node: None,
@@ -23621,5 +24242,866 @@ mod tests {
         ] {
             assert!(console.cx.debug_bounds(row).is_some(), "{row} is not drawn");
         }
+    }
+
+    fn foreign_key(
+        (from_database, from_table): (&str, &str),
+        (to_database, to_table): (&str, &str),
+        columns: &[(&str, &str)],
+    ) -> db_client::ForeignKey {
+        db_client::ForeignKey {
+            name: format!("{from_table}_{to_table}"),
+            from_database: from_database.to_string(),
+            from_table: from_table.to_string(),
+            to_database: to_database.to_string(),
+            to_table: to_table.to_string(),
+            columns: columns
+                .iter()
+                .map(|(from, to)| (from.to_string(), to.to_string()))
+                .collect(),
+        }
+    }
+
+    /// A shop whose tables refer to each other. It writes down what it is asked.
+    #[derive(Default)]
+    struct ShopProvider {
+        calls: std::sync::Mutex<Vec<(String, String)>>,
+        requests_for_keys: std::sync::atomic::AtomicUsize,
+        /// Waited for by the next request for the keys.
+        gate: std::sync::Mutex<Option<smol::channel::Receiver<()>>>,
+        has_no_answer: std::sync::atomic::AtomicBool,
+    }
+
+    impl ShopProvider {
+        fn requests_for_keys(&self) -> usize {
+            self.requests_for_keys
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn last_call(&self) -> (String, String) {
+            self.calls
+                .lock()
+                .expect("the lock is not poisoned")
+                .last()
+                .cloned()
+                .expect("something was asked")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl db_client::DbProvider for ShopProvider {
+        async fn ping(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> anyhow::Result<Vec<db_client::DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(&self, _database: &str) -> anyhow::Result<Vec<db_client::TableInfo>> {
+            Ok(Vec::new())
+        }
+        async fn describe_table(
+            &self,
+            _database: &str,
+            _table: &str,
+        ) -> anyhow::Result<Vec<db_client::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_keys_between_tables(
+            &self,
+            database: &str,
+        ) -> anyhow::Result<Vec<db_client::ForeignKey>> {
+            assert_eq!(database, "shop");
+            self.requests_for_keys
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.gate.lock().expect("the lock is not poisoned").take();
+            if let Some(gate) = gate {
+                gate.recv().await.ok();
+            }
+            if self.has_no_answer.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("access denied");
+            }
+            let orders = ("shop", "orders");
+            Ok(vec![
+                foreign_key(orders, ("shop", "customers"), &[("customer_id", "id")]),
+                foreign_key(
+                    orders,
+                    ("shop", "cities"),
+                    &[("country", "country"), ("city", "name")],
+                ),
+                foreign_key(("shop", "order_items"), orders, &[("order_id", "id")]),
+                foreign_key(
+                    ("shop", "shipments"),
+                    orders,
+                    &[("order", "id"), ("destination", "city")],
+                ),
+                foreign_key(("web", "visits"), orders, &[("order_id", "id")]),
+                foreign_key(
+                    ("shop", "invoices"),
+                    ("shop", "customers"),
+                    &[("customer", "id")],
+                ),
+            ])
+        }
+        async fn execute_query(
+            &self,
+            database: &str,
+            sql: &str,
+        ) -> anyhow::Result<db_client::schema::QueryResult> {
+            self.calls
+                .lock()
+                .expect("the lock is not poisoned")
+                .push((database.to_string(), sql.to_string()));
+            let (columns, rows): (&[&str], Vec<Vec<Option<&str>>>) =
+                if sql.contains("FROM shop.orders") {
+                    (
+                        &["id", "customer_id", "country", "city"],
+                        vec![
+                            vec![Some("1"), Some("42"), Some("de"), Some("be'rlin")],
+                            vec![Some("2"), None, Some("fr"), None],
+                        ],
+                    )
+                } else {
+                    (&["id"], vec![vec![Some("42")]])
+                };
+            Ok(db_client::schema::QueryResult {
+                columns: columns.iter().map(|column| column.to_string()).collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|cell| cell.map(str::to_string))
+                            .collect()
+                    })
+                    .collect(),
+                rows_affected: 0,
+                execution_time_ms: 0,
+                timing: None,
+                raw_documents: None,
+            })
+        }
+        async fn get_table_ddl(&self, _database: &str, _table: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    impl ChooserConsole {
+        fn draw(&mut self) {
+            self.cx.run_until_parked();
+            draw_tree(&mut self.cx);
+        }
+
+        fn is_drawn(&mut self, selector: &str) -> bool {
+            self.cx.debug_bounds(selector.to_string().leak()).is_some()
+        }
+
+        /// Opens the menu of what a selector names, goes over `items` with the pointer and
+        /// clicks the last of them.
+        fn choose_from_menu(&mut self, selector: &str, items: &[&str]) {
+            let at = debug_center(&mut self.cx, selector.to_string().leak());
+            self.cx
+                .simulate_mouse_move(at, None, gpui::Modifiers::none());
+            self.cx
+                .simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+            self.cx
+                .simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
+            self.draw();
+            for item in items {
+                self.point_at(item);
+            }
+            if let Some(last) = items.last() {
+                let at = debug_center(&mut self.cx, last.to_string().leak());
+                self.cx.simulate_click(at, gpui::Modifiers::none());
+                self.draw();
+            }
+        }
+
+        /// The menu may have opened with the pointer over the entry of another one, which a
+        /// first `escape` closes alone.
+        fn close_menu(&mut self) {
+            for _ in 0..3 {
+                if self.is_drawn(REFERENCING) {
+                    self.press("escape");
+                    self.draw();
+                }
+            }
+        }
+
+        fn point_at(&mut self, selector: &str) {
+            let at = debug_center(&mut self.cx, selector.to_string().leak());
+            self.cx
+                .simulate_mouse_move(at, None, gpui::Modifiers::none());
+            self.draw();
+        }
+
+        fn shown_result(&mut self) -> Entity<ResultView> {
+            self.workspace
+                .read_with(&self.cx, |workspace, cx| {
+                    let pane = workspace.panel::<TerminalPanel>(cx)?.read(cx).pane()?;
+                    pane.read(cx).active_item()?.downcast::<ResultView>()
+                })
+                .expect("a result is in front")
+        }
+
+        /// The table in front, and the condition in the bar above its rows.
+        fn shown_table(&mut self) -> (String, String, String) {
+            let view = self.shown_result();
+            view.read_with(&self.cx, |view, cx| {
+                let (database, table) = view.table_context_for_test().expect("it is a table");
+                (database, table, view.condition_for_test(cx))
+            })
+        }
+
+        fn connection_id(&self) -> ConnectionId {
+            self.store
+                .read_with(&self.cx, |store, _| store.connections()[0].config.id)
+        }
+    }
+
+    async fn a_console_with_orders(
+        cx: &mut TestAppContext,
+        sql: &str,
+    ) -> (ChooserConsole, std::sync::Arc<ShopProvider>) {
+        let shop = std::sync::Arc::new(ShopProvider::default());
+        let mut console = ChooserConsole::open_on(cx, sql, 0..0, Some(shop.clone())).await;
+        console.press("ctrl-enter");
+        console.draw();
+        (console, shop)
+    }
+
+    fn table(database: &str, table: &str, condition: &str) -> (String, String, String) {
+        (
+            database.to_string(),
+            table.to_string(),
+            condition.to_string(),
+        )
+    }
+
+    const REFERENCING: &str = "MENU_ITEM-Referencing Rows";
+    const REFERENCED: &str = "MENU_ITEM-Go to Referenced Row";
+
+    #[gpui::test]
+    async fn a_row_leads_to_the_rows_that_refer_to_it(cx: &mut TestAppContext) {
+        let (mut console, shop) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        assert_eq!(shop.requests_for_keys(), 0, "nobody has opened a menu");
+        let orders = console.shown_result();
+
+        console.choose_from_menu("CELL-0-0", &[REFERENCING, "MENU_ITEM-order_items.order_id"]);
+        assert_ne!(console.shown_result(), orders, "it is a tab of its own");
+        assert_eq!(
+            console.shown_table(),
+            table("shop", "order_items", "`order_id` = '1'")
+        );
+        let (database, sql) = shop.last_call();
+        assert_eq!(database, "shop");
+        assert!(
+            sql.contains("FROM `order_items` WHERE `order_id` = '1'"),
+            "{sql}"
+        );
+
+        console.click("RESULT_FILTER");
+        console.press("end");
+        console.cx.simulate_input(" OR `order_id` = 2");
+        console.click("ICON-RefreshTitle");
+        let (_, sql) = shop.last_call();
+        assert!(
+            sql.contains("WHERE `order_id` = '1' OR `order_id` = 2"),
+            "the reader goes on from there: {sql}"
+        );
+        assert_eq!(
+            orders.read_with(&console.cx, |view, _| view.table_context_for_test()),
+            Some(("shop".to_string(), "orders".to_string())),
+            "the tab of the row is as it was"
+        );
+    }
+
+    #[gpui::test]
+    async fn every_key_that_points_at_a_table_is_offered_with_its_columns(cx: &mut TestAppContext) {
+        let (mut console, shop) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        console.choose_from_menu("CELL-0-0", &[]);
+        console.point_at(REFERENCING);
+        for item in [
+            "MENU_ITEM-order_items.order_id",
+            "MENU_ITEM-shipments (order, destination)",
+            "MENU_ITEM-web.visits.order_id",
+        ] {
+            assert!(console.is_drawn(item), "{item} is not there");
+        }
+        assert!(
+            !console.is_drawn("MENU_ITEM-invoices.customer"),
+            "it points at another table"
+        );
+        let shipments = "MENU_ITEM-shipments (order, destination)";
+        console.click(shipments);
+        console.draw();
+        assert_eq!(
+            console.shown_table(),
+            table(
+                "shop",
+                "shipments",
+                "`order` = '1' AND `destination` = 'be''rlin'"
+            )
+        );
+        assert_eq!(shop.requests_for_keys(), 1);
+    }
+
+    #[gpui::test]
+    async fn rows_of_another_database_open_there(cx: &mut TestAppContext) {
+        let (mut console, shop) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        console.choose_from_menu("CELL-1-2", &[REFERENCING, "MENU_ITEM-web.visits.order_id"]);
+        assert_eq!(
+            console.shown_table(),
+            table("web", "visits", "`order_id` = '2'")
+        );
+        assert_eq!(shop.last_call().0, "web");
+    }
+
+    #[gpui::test]
+    async fn a_row_with_null_in_the_key_says_why_nothing_refers_to_it(cx: &mut TestAppContext) {
+        let (mut console, _) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        console.choose_from_menu("CELL-1-0", &[]);
+        console.point_at(REFERENCING);
+        assert!(console.is_drawn("MENU_ITEM-order_items.order_id"));
+        assert!(!console.is_drawn("MENU_ITEM-shipments (order, destination)"));
+        assert!(console.is_drawn("MENU_REMARK-shipments (order, destination) (city is NULL)"));
+    }
+
+    #[gpui::test]
+    async fn a_name_given_to_another_value_finds_no_rows(cx: &mut TestAppContext) {
+        let sql = "SELECT customer_id AS id, id AS customer_id, city FROM shop.orders";
+        let (mut console, _) = a_console_with_orders(cx, sql).await;
+        console.choose_from_menu("CELL-0-0", &[]);
+        console.close_menu();
+        console.choose_from_menu("CELL-0-0", &[]);
+        console.point_at(REFERENCING);
+        assert!(!console.is_drawn("MENU_ITEM-order_items.order_id"));
+        assert!(console.is_drawn("MENU_REMARK-order_items.order_id (id is not in the result)"));
+        assert!(!console.is_drawn(REFERENCED));
+    }
+
+    #[gpui::test]
+    async fn a_cell_of_a_foreign_key_leads_to_its_row_and_back(cx: &mut TestAppContext) {
+        let (mut console, shop) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        // The keys are read by the first menu, which is closed again.
+        console.choose_from_menu("CELL-0-1", &[]);
+        console.close_menu();
+        let orders = console.shown_result();
+
+        console.choose_from_menu("CELL-0-0", &[]);
+        assert!(console.is_drawn(REFERENCING));
+        assert!(!console.is_drawn(REFERENCED), "`id` refers to nothing");
+        console.close_menu();
+        console.choose_from_menu("CELL-1-1", &[]);
+        assert!(!console.is_drawn(REFERENCED));
+        let reason = "MENU_ITEM-Go to Referenced Row (customer_id is NULL)";
+        console.click(reason);
+        console.draw();
+        assert_eq!(console.shown_result(), orders, "there is no row to go to");
+        console.close_menu();
+        console.choose_from_menu("CELL-1-2", &[]);
+        assert!(console.is_drawn("MENU_ITEM-Go to Referenced Row (city is NULL)"));
+        console.close_menu();
+
+        console.choose_from_menu("CELL-0-1", &[REFERENCED]);
+        assert_eq!(
+            console.shown_table(),
+            table("shop", "customers", "`id` = '42'")
+        );
+        assert!(
+            shop.last_call()
+                .1
+                .contains("FROM `customers` WHERE `id` = '42'")
+        );
+
+        console.choose_from_menu("CELL-0-0", &[REFERENCING, "MENU_ITEM-orders.customer_id"]);
+        assert_eq!(
+            console.shown_table(),
+            table("shop", "orders", "`customer_id` = '42'")
+        );
+        assert_eq!(
+            shop.requests_for_keys(),
+            1,
+            "one request answers for every table of the schema"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_key_of_two_columns_leads_from_either_of_them(cx: &mut TestAppContext) {
+        let (mut console, _) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        console.choose_from_menu("CELL-0-0", &[]);
+        console.close_menu();
+        let orders = console.shown_result();
+        let condition = "`country` = 'de' AND `name` = 'be''rlin'";
+        for cell in ["CELL-0-2", "CELL-0-3"] {
+            orders.update_in(&mut console.cx, |view, window, cx| {
+                window.focus(&view.focus_handle(cx), cx);
+            });
+            let pane = console
+                .workspace
+                .read_with(&console.cx, |workspace, cx| {
+                    workspace.panel::<TerminalPanel>(cx)?.read(cx).pane()
+                })
+                .expect("the dock has a pane");
+            pane.update_in(&mut console.cx, |pane, window, cx| {
+                pane.activate_item(0, true, true, window, cx)
+            });
+            console.draw();
+            console.choose_from_menu(cell, &[REFERENCED]);
+            assert_eq!(console.shown_table(), table("shop", "cities", condition));
+        }
+    }
+
+    #[gpui::test]
+    async fn a_menu_that_opens_before_the_keys_are_there_is_filled_in(cx: &mut TestAppContext) {
+        let (mut console, shop) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        let (open_the_gate, gate) = smol::channel::bounded(1);
+        *shop.gate.lock().expect("the lock is not poisoned") = Some(gate);
+        let orders = console.shown_result();
+
+        console.choose_from_menu("CELL-0-1", &[]);
+        assert!(console.is_drawn(REFERENCED));
+        console.click("MENU_ITEM-Go to Referenced Row");
+        console.draw();
+        assert_eq!(console.shown_result(), orders, "it is not known yet");
+        console.point_at(REFERENCING);
+        assert!(console.is_drawn("MENU_REMARK-Reading the foreign keys…"));
+
+        open_the_gate.try_send(()).expect("the request waits");
+        console.draw();
+        assert!(!console.is_drawn("MENU_REMARK-Reading the foreign keys…"));
+        assert!(
+            console.is_drawn("MENU_ITEM-order_items.order_id"),
+            "the submenu is open and filled in"
+        );
+        console.click(REFERENCED);
+        console.draw();
+        assert_eq!(
+            console.shown_table(),
+            table("shop", "customers", "`id` = '42'")
+        );
+        assert_eq!(shop.requests_for_keys(), 1);
+    }
+
+    #[gpui::test]
+    async fn keys_that_cannot_be_read_are_asked_for_again_by_the_next_menu(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut console, shop) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        shop.has_no_answer
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        console.choose_from_menu("CELL-0-0", &[]);
+        console.point_at(REFERENCING);
+        assert!(console.is_drawn("MENU_REMARK-The foreign keys could not be read: access denied"));
+        assert_eq!(
+            shop.requests_for_keys(),
+            1,
+            "an open menu does not ask over and over"
+        );
+        console.close_menu();
+
+        shop.has_no_answer
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        console.choose_from_menu("CELL-0-0", &[REFERENCING, "MENU_ITEM-order_items.order_id"]);
+        assert_eq!(console.shown_table().1, "order_items");
+        assert_eq!(shop.requests_for_keys(), 2);
+    }
+
+    #[gpui::test]
+    async fn the_keys_are_read_again_after_a_change_of_the_schema(cx: &mut TestAppContext) {
+        let (mut console, shop) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        let id = console.connection_id();
+        console.choose_from_menu("CELL-0-0", &[]);
+        console.close_menu();
+        assert_eq!(shop.requests_for_keys(), 1);
+        for (sql, requests) in [("SELECT 1", 1), ("ALTER TABLE a ADD b INT", 2)] {
+            console.store.update(&mut console.cx, |store, cx| {
+                store
+                    .execute_query(id, "shop".to_string(), sql.to_string(), cx)
+                    .detach();
+            });
+            console.settle_a_stop();
+            console.choose_from_menu("CELL-0-0", &[]);
+            console.close_menu();
+            assert_eq!(shop.requests_for_keys(), requests, "after {sql}");
+        }
+        console.store.update(&mut console.cx, |store, cx| {
+            store.refresh_schema_cache(id, cx).detach();
+        });
+        console.draw();
+        console.choose_from_menu("CELL-0-0", &[]);
+        assert_eq!(shop.requests_for_keys(), 3, "after a refresh");
+    }
+
+    #[gpui::test]
+    async fn the_menu_of_a_row_number_leads_to_the_rows_that_refer_to_it(cx: &mut TestAppContext) {
+        let (mut console, _) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        console.choose_from_menu("GUTTER-1", &[]);
+        assert!(console.is_drawn("MENU_ITEM-Clone Row"));
+        assert!(!console.is_drawn(REFERENCED), "a row is no cell");
+        console.point_at(REFERENCING);
+        console.click("MENU_ITEM-order_items.order_id");
+        console.draw();
+        assert_eq!(
+            console.shown_table(),
+            table("shop", "order_items", "`order_id` = '2'")
+        );
+    }
+
+    #[gpui::test]
+    async fn the_selected_cell_leads_to_its_row_from_the_status_bar_and_by_the_action(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut console, _) = a_console_with_orders(cx, "SELECT * FROM shop.orders").await;
+        let orders = console.shown_result();
+        console.click("CELL-0-0");
+        console
+            .cx
+            .dispatch_action(crate::result_view::NavigateToFkRow);
+        console.draw();
+        assert_eq!(console.shown_result(), orders);
+        assert_eq!(
+            orders.read_with(&console.cx, |view, _| view.status_message_for_test()),
+            Some("This column is not part of a foreign key.".to_string())
+        );
+
+        console.click("CELL-0-1");
+        console.draw();
+        console.click("BUTTON-→ customers");
+        console.draw();
+        assert_eq!(
+            console.shown_table(),
+            table("shop", "customers", "`id` = '42'")
+        );
+    }
+
+    impl ChooserConsole {
+        fn open_explorer(&mut self) {
+            self.workspace
+                .update_in(&mut self.cx, |workspace, window, cx| {
+                    workspace.toggle_panel_focus::<DatabasePanel>(window, cx);
+                });
+            self.draw();
+        }
+
+        fn save_query(&mut self, name: &str, text: &str) {
+            let id = self.connection_id();
+            self.store.update(&mut self.cx, |store, cx| {
+                store.save_query(id, name.to_string(), text.to_string(), cx)
+            });
+            self.draw();
+        }
+
+        fn saved_queries(&mut self) -> Vec<(String, String)> {
+            let id = self.connection_id();
+            self.store.read_with(&self.cx, |store, _| {
+                store
+                    .saved_queries
+                    .of_connection(id)
+                    .into_iter()
+                    .map(|query| (query.name.clone(), query.text.clone()))
+                    .collect()
+            })
+        }
+
+        fn unfold_saved_queries(&mut self) {
+            let group = format!("saved-queries-{}", self.connection_id());
+            self.click(group.leak());
+            self.draw();
+        }
+
+        fn has_open_dialog<V: ModalView>(&mut self) -> bool {
+            self.workspace.read_with(&self.cx, |workspace, cx| {
+                workspace.active_modal::<V>(cx).is_some()
+            })
+        }
+
+        /// What the prompt for parameters has in its fields.
+        fn offered_values(&mut self) -> Vec<(String, String)> {
+            let prompt = self
+                .workspace
+                .read_with(&self.cx, |workspace, cx| {
+                    workspace.active_modal::<QueryParamsView>(cx)
+                })
+                .expect("the prompt is open");
+            prompt.read_with(&self.cx, |prompt, cx| {
+                prompt
+                    .inputs
+                    .iter()
+                    .map(|(name, editor)| (name.clone(), editor.read(cx).text(cx)))
+                    .collect()
+            })
+        }
+    }
+
+    #[gpui::test]
+    async fn a_statement_is_saved_from_the_menu_of_its_console(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "", 0..0).await;
+        let connection_id = console.connection_id();
+        let sql = "SELECT 1;\n\n-- name: Late :many\nSELECT *\nFROM orders;\n";
+        let editor = console
+            .workspace
+            .update_in(&mut console.cx, |workspace, window, cx| {
+                workspace.register_action(
+                    |workspace, _: &zed_actions::database_panel::SaveQuery, window, cx| {
+                        save_current_sql_query(workspace, window, cx);
+                    },
+                );
+                let project = workspace.project().clone();
+                let buffer = cx.new(|cx| language::Buffer::local(sql, cx));
+                let multi = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::for_multibuffer(multi, Some(project), window, cx);
+                    editor.register_addon(DbQueryEditorAddon::new(connection_id));
+                    editor
+                });
+                workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+                editor
+            });
+        console.editor = editor.clone();
+        console.focus_editor();
+        let select = |console: &mut ChooserConsole, range: Range<usize>| {
+            editor.update_in(&mut console.cx, |editor, window, cx| {
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                    s.select_ranges([MultiBufferOffset(range.start)..MultiBufferOffset(range.end)]);
+                });
+            });
+            console.draw();
+        };
+        let orders = sql.find("orders").expect("it is there");
+        select(&mut console, orders..orders);
+        let at = editor
+            .read_with(&console.cx, |editor, cx| {
+                workspace::Item::pixel_position_of_cursor(editor, cx)
+            })
+            .expect("the cursor is drawn");
+        let at = gpui::point(at.x + px(3.), at.y + px(5.));
+        select(&mut console, 0..0);
+
+        console
+            .cx
+            .simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+        console.draw();
+        console.click("MENU_ITEM-Save Query…");
+        console.draw();
+        assert!(console.has_open_dialog::<QueryNameDialog>());
+        console.cx.simulate_input("late orders");
+        console.press("enter");
+        let late = "-- name: Late :many\nSELECT *\nFROM orders";
+        assert_eq!(
+            console.saved_queries(),
+            [("late orders".to_string(), late.to_string())],
+            "the statement under the pointer, with the comment above it"
+        );
+        assert!(!console.has_open_dialog::<QueryNameDialog>());
+
+        select(&mut console, 0..sql.len());
+        console
+            .cx
+            .dispatch_action(zed_actions::database_panel::SaveQuery);
+        console.draw();
+        console.cx.simulate_input("late orders");
+        console.draw();
+        console.click("BUTTON-Replace");
+        assert_eq!(
+            console.saved_queries(),
+            [("late orders".to_string(), sql.trim().to_string())],
+            "a selection is saved as it is, and the name that is taken gets it"
+        );
+    }
+
+    #[gpui::test]
+    async fn saved_queries_have_a_folder_only_where_there_are_any(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "", 0..0).await;
+        console.open_explorer();
+        let group = format!("saved-queries-{}", console.connection_id());
+        assert!(!console.is_drawn(&group));
+
+        console.save_query("weekly", "SELECT 1");
+        console.save_query("Daily", "SELECT 2");
+        assert!(console.is_drawn(&group));
+        assert!(!console.is_drawn("saved-query-weekly"), "it is folded");
+        console.unfold_saved_queries();
+        let top = |console: &mut ChooserConsole, selector: &'static str| {
+            console
+                .cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not drawn"))
+                .top()
+        };
+        let daily = top(&mut console, "saved-query-Daily");
+        assert!(daily < top(&mut console, "saved-query-weekly"), "by name");
+
+        console.choose_from_menu("saved-query-Daily", &["MENU_ITEM-Copy"]);
+        let copied = console.cx.read_from_clipboard();
+        assert_eq!(
+            copied.and_then(|copied| copied.text()).as_deref(),
+            Some("SELECT 2")
+        );
+        console.unfold_saved_queries();
+        assert!(!console.is_drawn("saved-query-weekly"));
+    }
+
+    #[gpui::test]
+    async fn a_saved_query_is_renamed_and_keeps_out_of_the_name_of_another(
+        cx: &mut TestAppContext,
+    ) {
+        let mut console = ChooserConsole::open(cx, "", 0..0).await;
+        console.open_explorer();
+        console.save_query("daily", "SELECT 1");
+        console.save_query("weekly", "SELECT 2");
+        console.unfold_saved_queries();
+
+        console.choose_from_menu("saved-query-daily", &["MENU_ITEM-Rename…"]);
+        console.cx.simulate_input("weekly");
+        console.press("enter");
+        assert!(
+            console.has_open_dialog::<QueryNameDialog>(),
+            "the name is another query's"
+        );
+        console.cx.simulate_input(" too");
+        console.press("enter");
+        assert!(!console.has_open_dialog::<QueryNameDialog>());
+        assert_eq!(
+            console.saved_queries(),
+            [
+                ("weekly".to_string(), "SELECT 2".to_string()),
+                ("weekly too".to_string(), "SELECT 1".to_string()),
+            ]
+        );
+        console.draw();
+        assert!(console.is_drawn("saved-query-weekly too"));
+    }
+
+    #[gpui::test]
+    async fn a_saved_query_is_deleted_only_after_the_answer(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "", 0..0).await;
+        console.open_explorer();
+        console.save_query("daily", "SELECT 1");
+        console.unfold_saved_queries();
+        for (answer, left) in [("Cancel", 1), ("Delete", 0)] {
+            console.choose_from_menu("saved-query-daily", &["MENU_ITEM-Delete…"]);
+            assert!(console.cx.has_pending_prompt());
+            assert_eq!(console.saved_queries().len(), 1, "it asks first");
+            console.cx.simulate_prompt_answer(answer);
+            console.draw();
+            assert_eq!(console.saved_queries().len(), left, "after {answer}");
+        }
+        let group = format!("saved-queries-{}", console.connection_id());
+        assert!(!console.is_drawn(&group), "the folder goes with the last");
+    }
+
+    #[gpui::test]
+    async fn a_saved_query_offers_the_values_it_was_last_run_with(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "", 0..0).await;
+        console.open_explorer();
+        let sql = "SELECT * FROM orders WHERE day = :day AND api = :api_token;";
+        console.save_query("late", sql);
+        console.unfold_saved_queries();
+
+        console.choose_from_menu("saved-query-late", &["MENU_ITEM-Run"]);
+        let empty = |name: &str| (name.to_string(), String::new());
+        assert_eq!(console.offered_values(), [empty("day"), empty("api_token")]);
+        console.click("DIALOG-FIELD-day");
+        console.cx.simulate_input("mon'day");
+        console.click("DIALOG-FIELD-api_token");
+        console.cx.simulate_input("xyz");
+        console.click("BUTTON-Run");
+        let sent = "SELECT * FROM orders WHERE day = 'mon''day' AND api = 'xyz'";
+        assert_eq!(console.calls(), [sent]);
+        assert!(
+            console.result_view().is_some(),
+            "the result comes where those of the console do"
+        );
+
+        console.choose_from_menu("saved-query-late", &["MENU_ITEM-Run"]);
+        let remembered = [
+            ("day".to_string(), "mon'day".to_string()),
+            empty("api_token"),
+        ];
+        assert_eq!(console.offered_values(), remembered);
+        console.press("escape");
+
+        console
+            .editor
+            .update_in(&mut console.cx, |editor, window, cx| {
+                editor.set_text(sql, window, cx);
+            });
+        console.focus_editor();
+        console.press("ctrl-enter");
+        assert_eq!(
+            console.offered_values(),
+            remembered,
+            "the console asks for the values of the same statement"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_saved_query_that_changes_a_whole_table_asks_first(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "", 0..0).await;
+        console.open_explorer();
+        console.save_query("clean", "SELECT 1;\nDELETE FROM orders");
+        console.unfold_saved_queries();
+        console.choose_from_menu("saved-query-clean", &["MENU_ITEM-Run"]);
+        assert!(question(&mut console).is_some());
+        assert!(console.calls().is_empty());
+        console.click("BUTTON-Run Anyway");
+        assert_eq!(console.calls(), ["SELECT 1", "DELETE FROM orders"]);
+    }
+
+    #[gpui::test]
+    async fn a_click_opens_a_saved_query_in_the_console_of_its_connection(cx: &mut TestAppContext) {
+        let mut console = ChooserConsole::open(cx, "", 0..0).await;
+        console.cx.update(|_, cx| editor::init(cx));
+        console.open_explorer();
+        console.save_query("late", "SELECT *\nFROM orders");
+        console.unfold_saved_queries();
+        let connection_id = console.connection_id();
+        let open = |console: &mut ChooserConsole| {
+            console.click("saved-query-late");
+            console.draw();
+            let editor = console
+                .workspace
+                .read_with(&console.cx, |workspace, cx| {
+                    workspace.active_item_as::<Editor>(cx)
+                })
+                .expect("an editor is in front");
+            let (text, row) = editor.update(&mut console.cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let cursor = editor.selections.newest_anchor().head();
+                (editor.text(cx), cursor.to_point(&snapshot).row)
+            });
+            (editor, text, row)
+        };
+
+        let (editor, text, row) = open(&mut console);
+        assert_ne!(editor, console.editor, "the console is a file of its own");
+        assert_eq!((text.as_str(), row), ("SELECT *\nFROM orders", 0));
+        editor.read_with(&console.cx, |editor, _| {
+            let addon = editor.addon::<DbQueryEditorAddon>().expect("a console");
+            assert_eq!(addon.connection_id, connection_id);
+        });
+
+        editor.update_in(&mut console.cx, |editor, window, cx| {
+            editor.set_text("SELECT 1\n", window, cx);
+        });
+        let both = "SELECT 1\n\nSELECT *\nFROM orders";
+        for again in 0..2 {
+            let (_, text, row) = open(&mut console);
+            assert_eq!((text.as_str(), row), (both, 2), "time {again}");
+        }
+    }
+
+    #[test]
+    fn statements_are_found_among_others_only_when_they_are_the_same() {
+        let dialect = sqlparser::dialect::MySqlDialect {};
+        let dialect: Option<&dyn sqlparser::dialect::Dialect> = Some(&dialect);
+        let console = "-- first\nSELECT 10;\n\nSELECT 1;\nSELECT 2";
+        assert_eq!(row_of_statements(console, "SELECT 1", dialect), Some(3));
+        assert_eq!(
+            row_of_statements(console, "SELECT 1;\n\nSELECT 2;", dialect),
+            Some(3)
+        );
+        assert_eq!(row_of_statements(console, "SELECT", dialect), None);
+        assert_eq!(row_of_statements(console, "-- nothing", dialect), None);
+        assert_eq!(row_of_statements("", "SELECT 1", dialect), None);
     }
 }

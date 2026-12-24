@@ -224,6 +224,7 @@ php_diagnostics.workspace = true
 ruby_diagnostics.workspace = true
 sql_diagnostics.workspace = true
 pdf_preview.workspace = true
+refactorings.workspace = true
 rename_preview.workspace = true
 structural_search.workspace = true
 symbol_index.workspace = true

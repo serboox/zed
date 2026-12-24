@@ -24,8 +24,8 @@ use crate::interrupt::{
 use crate::provider::{DbProvider, RowSink};
 use crate::read_only::{Language, check_console_statement};
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, IndexInfo, ProcedureInfo, ProcedureKind,
-    QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, ForeignKey, IndexInfo, ProcedureInfo,
+    ProcedureKind, QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo, UserInfo,
 };
 use crate::sql_script::{self, ScriptDialect};
 
@@ -667,6 +667,31 @@ fn plain_text(value: &HdbValue<'static>) -> Option<String> {
         }
         other => other.to_string(),
     })
+}
+
+/// The foreign keys from and to the tables of a schema, with a line for every column.
+fn keys_between_tables_query(schema: &str) -> String {
+    let schema = literal(schema);
+    format!(
+        "-- name: ListKeysBetweenTables :many
+             SELECT CONSTRAINT_NAME, SCHEMA_NAME, TABLE_NAME, COLUMN_NAME,
+                    REFERENCED_SCHEMA_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+             FROM SYS.REFERENTIAL_CONSTRAINTS
+             WHERE SCHEMA_NAME = {schema} OR REFERENCED_SCHEMA_NAME = {schema}
+             ORDER BY SCHEMA_NAME, TABLE_NAME, CONSTRAINT_NAME, POSITION"
+    )
+}
+
+fn key_between_tables(row: &[Option<String>]) -> ForeignKey {
+    let text = |index| text_at(row, index).to_string();
+    ForeignKey {
+        name: text(0),
+        from_database: text(1),
+        from_table: text(2),
+        to_database: text(4),
+        to_table: text(5),
+        columns: vec![(text(3), text(6))],
+    }
 }
 
 fn text_at(row: &[Option<String>], index: usize) -> &str {
@@ -1865,6 +1890,16 @@ impl DbProvider for SapHanaProvider {
             .collect())
     }
 
+    async fn list_keys_between_tables(&self, schema: &str) -> Result<Vec<ForeignKey>> {
+        let rows = self
+            .read_catalogue(&keys_between_tables_query(schema))
+            .await
+            .context("Failed to list the foreign keys of the schema")?;
+        Ok(ForeignKey::from_lines(
+            rows.iter().map(|row| key_between_tables(row)),
+        ))
+    }
+
     /// Older releases do not show the condition in the catalogue, only in the
     /// definition of the table.
     async fn list_check_constraints(
@@ -2051,6 +2086,34 @@ impl DbProvider for SapHanaProvider {
 mod tests {
     use super::*;
     use crate::read_only::is_refusal;
+
+    #[test]
+    fn keys_are_read_for_a_whole_schema_with_their_columns_in_pairs() {
+        let query = keys_between_tables_query("it's");
+        assert!(query.contains("SCHEMA_NAME = 'it''s' OR REFERENCED_SCHEMA_NAME = 'it''s'"));
+        assert!(query.ends_with("CONSTRAINT_NAME, POSITION"));
+        let line = |column: &str, referenced: &str| {
+            [
+                "OF_ORDER", "SHOP", "ITEMS", column, "SALES", "ORDERS", referenced,
+            ]
+            .map(|cell| Some(cell.to_string()))
+        };
+        let keys = ForeignKey::from_lines(
+            [line("ORDER_ID", "ID"), line("REGION", "AREA")]
+                .iter()
+                .map(|line| key_between_tables(line)),
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].from_database, "SHOP");
+        assert_eq!(keys[0].to_database, "SALES");
+        assert_eq!(
+            keys[0].columns,
+            [
+                ("ORDER_ID".to_string(), "ID".to_string()),
+                ("REGION".to_string(), "AREA".to_string()),
+            ]
+        );
+    }
 
     fn cells(row: &[&str]) -> Cells {
         row.iter()

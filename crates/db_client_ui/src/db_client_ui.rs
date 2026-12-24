@@ -21,7 +21,9 @@ pub mod query_runs;
 pub mod query_stop;
 mod rename_refactor;
 mod result_view;
+mod saved_queries;
 mod schema_diff;
+mod search_source;
 mod sql_ast;
 mod sql_binder;
 mod sql_completion_provider;
@@ -40,7 +42,7 @@ pub use panel::{
     DatabasePanel, cancel_running_queries, execute_current_sql_query_to_file,
     explain_analyze_current_sql_query, explain_current_sql_query, format_current_sql_query,
     new_query_for_active_connection, open_new_sql_query, run_current_sql_query, run_sql_file,
-    save_run_configuration, toggle_inline_results,
+    save_current_sql_query, save_run_configuration, toggle_inline_results,
 };
 pub use sql_exec::ExecStatusIndicator;
 pub use statement_chooser::{PositionInText, StatementAtPosition};
@@ -52,4 +54,5 @@ pub fn init(cx: &mut App) {
     panel::init(cx);
     db_agent_tools::init();
     sql_in_code::init(cx);
+    search_source::init(cx);
 }

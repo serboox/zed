@@ -863,27 +863,7 @@ impl ApiClientPanel {
     }
 
     fn open_request(&mut self, request_id: RequestId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(request) = self
-            .store
-            .read(cx)
-            .requests
-            .iter()
-            .find(|r| r.id == request_id)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(workspace) = self.workspace.upgrade() else {
-            return;
-        };
-        let store = self.store.clone();
-        let workspace_handle = self.workspace.clone();
-        workspace.update(cx, |workspace, cx| {
-            let view = cx.new(|cx| {
-                crate::request_view::RequestView::new(&request, store, workspace_handle, window, cx)
-            });
-            workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
-        });
+        open_request(&self.workspace, &self.store, request_id, window, cx);
     }
 
     fn open_new_grpc_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3001,6 +2981,26 @@ impl Panel for ApiClientPanel {
 }
 
 pub(crate) fn init(_cx: &mut App) {}
+
+pub(crate) fn open_request(
+    workspace: &WeakEntity<Workspace>,
+    store: &Entity<ApiClientStore>,
+    request_id: RequestId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let requests = &store.read(cx).requests;
+    let Some(request) = requests.iter().find(|r| r.id == request_id).cloned() else {
+        return;
+    };
+    workspace
+        .update(cx, |workspace, cx| {
+            let handle = workspace.weak_handle();
+            let view = cx.new(|cx| RequestView::new(&request, store.clone(), handle, window, cx));
+            workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+        })
+        .log_err();
+}
 
 #[cfg(test)]
 mod tests {

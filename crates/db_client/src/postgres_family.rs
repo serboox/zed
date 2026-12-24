@@ -1,5 +1,5 @@
 use crate::connection::DatabaseDriver;
-use crate::schema::{ColumnInfo, FkInfo, ProcedureInfo, ProcedureKind, UNENFORCED_KEY};
+use crate::schema::{ColumnInfo, FkInfo, ForeignKey, ProcedureInfo, ProcedureKind, UNENFORCED_KEY};
 
 /// One row as the server prints it over the simple query protocol.
 pub(crate) type TextRow = Vec<Option<String>>;
@@ -464,6 +464,71 @@ pub(crate) fn redshift_foreign_key(row: &TextRow) -> Option<FkInfo> {
         from_column: cell(row, 7)?.trim_end().to_string(),
         to_table: cell(row, 2)?.trim_end().to_string(),
         to_column: cell(row, 3)?.trim_end().to_string(),
+    })
+}
+
+/// The foreign keys from and to the tables of a schema, with a line for every column.
+///
+/// `information_schema` shows them to the owner of the tables alone and does not say
+/// which column looks for which. A partition repeats the keys of its table as its own,
+/// which `conislocal` tells apart; the catalogue of Redshift is older than that column.
+pub(crate) fn keys_between_tables_query(server: Server, schema: &str) -> Option<String> {
+    if server.is(DatabaseDriver::QuestDb) {
+        return None;
+    }
+    let schema = quoted_literal(schema);
+    let not_repeated = if server.is(DatabaseDriver::Redshift) {
+        ""
+    } else {
+        " AND key_.conislocal"
+    };
+    Some(format!(
+        "-- name: ListKeysBetweenTables :many
+             SELECT key_.conname, from_schema.nspname, from_table.relname, from_column.attname,
+                    to_schema.nspname, to_table.relname, to_column.attname
+             FROM pg_constraint key_
+             JOIN pg_class from_table ON from_table.oid = key_.conrelid
+             JOIN pg_namespace from_schema ON from_schema.oid = from_table.relnamespace
+             JOIN pg_class to_table ON to_table.oid = key_.confrelid
+             JOIN pg_namespace to_schema ON to_schema.oid = to_table.relnamespace
+             JOIN generate_series(1, 32) AS place(number) ON TRUE
+             JOIN pg_attribute from_column
+               ON from_column.attrelid = key_.conrelid
+              AND from_column.attnum = key_.conkey[place.number]
+             JOIN pg_attribute to_column
+               ON to_column.attrelid = key_.confrelid
+              AND to_column.attnum = key_.confkey[place.number]
+             WHERE key_.contype = 'f'{not_repeated}
+               AND (from_schema.nspname = {schema} OR to_schema.nspname = {schema})
+             ORDER BY from_schema.nspname, from_table.relname, key_.conname, place.number"
+    ))
+}
+
+/// Each piece of a hypertable has the keys of its table as well, and there may be
+/// thousands of them. They are in a schema that the tree does not show.
+pub(crate) fn keys_between_tables(server: Server, rows: &[TextRow]) -> Vec<ForeignKey> {
+    ForeignKey::from_lines(
+        rows.iter()
+            .filter_map(|row| key_between_tables(server, row))
+            .filter(|key| !is_system_schema(server, &key.from_database)),
+    )
+}
+
+fn key_between_tables(server: Server, row: &TextRow) -> Option<ForeignKey> {
+    let name = |index| -> Option<String> {
+        let name = cell(row, index)?;
+        Some(match server.is(DatabaseDriver::Redshift) {
+            true => name.trim_end().to_string(),
+            false => name.to_string(),
+        })
+    };
+    Some(ForeignKey {
+        name: name(0).unwrap_or_default(),
+        from_database: name(1)?,
+        from_table: name(2)?,
+        to_database: name(4)?,
+        to_table: name(5)?,
+        columns: vec![(name(3)?, name(6)?)],
     })
 }
 
@@ -1233,6 +1298,88 @@ mod tests {
             (key.to_table.as_str(), key.to_column.as_str()),
             ("users", "id")
         );
+    }
+
+    #[test]
+    fn keys_are_read_for_a_whole_schema_with_their_columns_in_pairs() {
+        let query = |driver| keys_between_tables_query(Server::assumed(driver), "it's");
+        for driver in [
+            DatabaseDriver::PostgreSQL,
+            DatabaseDriver::CockroachDb,
+            DatabaseDriver::TimescaleDb,
+            DatabaseDriver::YugabyteDb,
+        ] {
+            let query = query(driver).expect("it has foreign keys");
+            assert!(query.contains("from_schema.nspname = 'it''s' OR to_schema.nspname = 'it''s'"));
+            assert!(query.contains("key_.conkey[place.number]"));
+            assert!(query.contains("key_.confkey[place.number]"));
+            assert!(query.contains("AND key_.conislocal"));
+        }
+        let redshift = query(DatabaseDriver::Redshift).expect("it has foreign keys");
+        assert!(!redshift.contains("conislocal"));
+        assert_eq!(query(DatabaseDriver::QuestDb), None);
+
+        let pieces = "_timescaledb_internal";
+        let rows = [
+            [
+                "of_order",
+                pieces,
+                "_hyper_1_1_chunk",
+                "order_id",
+                "sales",
+                "orders",
+                "id",
+            ],
+            [
+                "of_order", "shop", "items", "order_id", "sales", "orders", "id",
+            ],
+            [
+                "of_order", "shop", "items", "region", "sales", "orders", "area",
+            ],
+        ]
+        .map(|line| texts(&line));
+        let keys = keys_between_tables(Server::assumed(DatabaseDriver::TimescaleDb), &rows);
+        assert_eq!(
+            keys.len(),
+            1,
+            "a piece of a hypertable is no table of the reader's"
+        );
+        assert_eq!(
+            (keys[0].from_database.as_str(), keys[0].from_table.as_str()),
+            ("shop", "items")
+        );
+        assert_eq!(
+            (keys[0].to_database.as_str(), keys[0].to_table.as_str()),
+            ("sales", "orders")
+        );
+        assert_eq!(
+            keys[0].columns,
+            [
+                ("order_id".to_string(), "id".to_string()),
+                ("region".to_string(), "area".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_names_of_redshift_lose_the_spaces_at_their_end() {
+        let row = [texts(&[
+            "of ",
+            "shop ",
+            "items ",
+            "order_id ",
+            "shop ",
+            "orders ",
+            "id ",
+        ])];
+        for (driver, table, column) in [
+            (DatabaseDriver::PostgreSQL, "orders ", "id "),
+            (DatabaseDriver::Redshift, "orders", "id"),
+        ] {
+            let keys = keys_between_tables(Server::assumed(driver), &row);
+            assert_eq!(keys[0].to_table, table);
+            assert_eq!(keys[0].columns[0].1, column);
+        }
     }
 
     #[test]

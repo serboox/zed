@@ -6,8 +6,8 @@ use futures::future::BoxFuture;
 
 use crate::interrupt::{Interrupt, Interrupted};
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo,
-    QueryResult, SequenceInfo, TableInfo, TriggerInfo, UserInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, FkInfo, ForeignKey, IndexInfo,
+    ProcedureInfo, QueryResult, SequenceInfo, TableInfo, TriggerInfo, UserInfo,
 };
 
 /// Receives a read query's columns and rows one at a time, so a caller can
@@ -222,6 +222,13 @@ pub trait DbProvider: Send + Sync {
     }
 
     async fn list_foreign_keys(&self, _database: &str, _table: &str) -> Result<Vec<FkInfo>> {
+        Ok(Vec::new())
+    }
+
+    /// The foreign keys of every table of `database`, and those of other databases that
+    /// point at one of them, in as few requests as the server allows: they are asked for
+    /// by whoever looks for the rows that belong to one row.
+    async fn list_keys_between_tables(&self, _database: &str) -> Result<Vec<ForeignKey>> {
         Ok(Vec::new())
     }
 

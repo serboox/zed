@@ -14,8 +14,8 @@ use crate::MAX_RESULT_ROWS;
 use crate::connection::ConnectionConfig;
 use crate::provider::DbProvider;
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, IndexInfo, QueryResult, TableInfo, TableKind,
-    TriggerInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, ForeignKey, IndexInfo, QueryResult, TableInfo,
+    TableKind, TriggerInfo,
 };
 
 pub struct SqliteProvider {
@@ -248,6 +248,39 @@ impl DbProvider for SqliteProvider {
             });
         }
         Ok(indexes)
+    }
+
+    /// A key without the columns it looks in means those of the primary key. The table it
+    /// names is found in any case, and may not be there at all.
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
+            "-- name: ListKeysBetweenTables :many
+             SELECT key_.id, from_table.name, key_.\"from\", to_table.name,
+                    CASE WHEN key_.\"to\" IS NULL THEN primary_.name ELSE key_.\"to\" END
+             FROM sqlite_master from_table
+             JOIN pragma_foreign_key_list(from_table.name) key_
+             JOIN sqlite_master to_table
+               ON to_table.type = 'table' AND to_table.name = key_.\"table\" COLLATE NOCASE
+             LEFT JOIN pragma_table_info(to_table.name) primary_
+               ON key_.\"to\" IS NULL AND primary_.pk = key_.seq + 1
+             WHERE from_table.type = 'table'
+             ORDER BY from_table.name, key_.id, key_.seq",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("Failed to list the foreign keys")?;
+        Ok(ForeignKey::from_lines(rows.into_iter().filter_map(
+            |(id, from_table, from_column, to_table, to_column)| {
+                Some(ForeignKey {
+                    name: format!("{from_table}_{id}"),
+                    from_database: database.to_string(),
+                    from_table,
+                    to_database: database.to_string(),
+                    to_table,
+                    columns: vec![(from_column, to_column?)],
+                })
+            },
+        )))
     }
 
     // SQLite exposes no system view for CHECK constraints, so this scans the
@@ -964,6 +997,59 @@ mod tests {
             .into_iter()
             .map(|(name,)| name)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn the_keys_between_tables_come_in_pairs_of_columns() {
+        let (_directory, provider) = a_provider_on_a_real_file().await;
+        for statement in [
+            "CREATE TABLE cities (country TEXT, code TEXT, PRIMARY KEY (country, code))",
+            "CREATE TABLE addresses (
+                 person INTEGER REFERENCES People,
+                 land TEXT, city TEXT, gone INTEGER REFERENCES missing (id),
+                 FOREIGN KEY (land, city) REFERENCES cities
+             )",
+            "CREATE TABLE \"it's\" (friend INTEGER REFERENCES people (id))",
+        ] {
+            provider
+                .execute_query("held.db", statement)
+                .await
+                .expect("the table is made");
+        }
+        let mut keys: Vec<_> = provider
+            .list_keys_between_tables("held.db")
+            .await
+            .expect("the keys")
+            .into_iter()
+            .map(|key| {
+                assert_eq!((key.from_database, key.to_database), {
+                    ("held.db".to_string(), "held.db".to_string())
+                });
+                (key.from_table, key.to_table, key.columns)
+            })
+            .collect();
+        keys.sort();
+        let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
+        assert_eq!(
+            keys,
+            [
+                (
+                    "addresses".to_string(),
+                    "cities".to_string(),
+                    vec![pair("land", "country"), pair("city", "code")]
+                ),
+                (
+                    "addresses".to_string(),
+                    "people".to_string(),
+                    vec![pair("person", "id")]
+                ),
+                (
+                    "it's".to_string(),
+                    "people".to_string(),
+                    vec![pair("friend", "id")]
+                ),
+            ]
+        );
     }
 
     /// A query that matches nothing still has to say what the columns are.

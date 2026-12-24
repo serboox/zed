@@ -1,6 +1,7 @@
 mod components;
 mod page_data;
 pub mod pages;
+mod search_source;
 
 use agent_skills::SkillIndex;
 use anyhow::{Context as _, Result};
@@ -449,6 +450,7 @@ pub fn init(cx: &mut App) {
     init_renderers(cx);
     let queue = ProjectSettingsUpdateQueue::new(cx);
     cx.set_global(queue);
+    search_source::init(cx);
 
     cx.on_action(|_: &OpenSettings, cx| {
         open_settings_editor(None, None, None, cx);

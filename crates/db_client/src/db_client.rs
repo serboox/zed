@@ -56,8 +56,8 @@ pub use kubernetes_tunnel::{
 pub use provider::DbProvider;
 pub use runtime::{ReadOnlyProvider, RuntimeProvider, on_runtime};
 pub use schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, IndexInfo, ProcedureInfo, ProcedureKind,
-    QueryResult, TableInfo, TableKind, TriggerInfo, UserInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, ForeignKey, IndexInfo, ProcedureInfo,
+    ProcedureKind, QueryResult, TableInfo, TableKind, TriggerInfo, UserInfo,
 };
 pub use ssh_tunnel::{SshAuth, SshTunnel};
 

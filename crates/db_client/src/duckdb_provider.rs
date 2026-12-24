@@ -27,8 +27,8 @@ use crate::interrupt::{
 use crate::provider::{DbProvider, RowSink};
 use crate::read_only::Language;
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, IndexInfo, ProcedureInfo, ProcedureKind,
-    QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, FkInfo, ForeignKey, IndexInfo, ProcedureInfo,
+    ProcedureKind, QueryResult, SequenceInfo, TableInfo, TableKind, TriggerInfo,
 };
 
 const DRIVER: DatabaseDriver = DatabaseDriver::DuckDb;
@@ -1688,6 +1688,33 @@ impl DbProvider for DuckDbProvider {
             .collect())
     }
 
+    /// A key of DuckDB never leaves the schema of its table.
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        let rows = self
+            .catalog_rows(
+                database,
+                &[],
+                "-- name: ListKeysBetweenTables :many
+                 SELECT constraint_name, table_name, unnest(constraint_column_names),
+                        referenced_table, unnest(referenced_column_names)
+                 FROM duckdb_constraints()
+                 WHERE database_name = $1 AND schema_name = $2
+                   AND constraint_type = 'FOREIGN KEY'",
+            )
+            .await
+            .context("Failed to list the foreign keys of the schema")?;
+        Ok(ForeignKey::from_lines(rows.into_iter().map(|mut row| {
+            ForeignKey {
+                name: text(&mut row, 0),
+                from_database: database.to_string(),
+                from_table: text(&mut row, 1),
+                to_database: database.to_string(),
+                to_table: text(&mut row, 3),
+                columns: vec![(text(&mut row, 2), text(&mut row, 4))],
+            }
+        })))
+    }
+
     async fn list_check_constraints(
         &self,
         database: &str,
@@ -2429,6 +2456,37 @@ mod tests {
                 keys[0].to_column.as_str()
             ),
             ("city", "cities", "id")
+        );
+        run(
+            &provider,
+            "CREATE TABLE shop.parcels (
+                 order_id BIGINT, order_total DECIMAL(10,2),
+                 FOREIGN KEY (order_id, order_total) REFERENCES shop.orders (id, total)
+             )",
+        )
+        .await;
+        let between: Vec<_> = provider
+            .list_keys_between_tables("shop")
+            .await
+            .expect("the keys of the schema")
+            .into_iter()
+            .map(|key| (key.from_table, key.to_table, key.columns))
+            .collect();
+        let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
+        assert_eq!(
+            between,
+            [
+                (
+                    "orders".to_string(),
+                    "cities".to_string(),
+                    vec![pair("city", "id")]
+                ),
+                (
+                    "parcels".to_string(),
+                    "orders".to_string(),
+                    vec![pair("order_id", "id"), pair("order_total", "total")]
+                ),
+            ]
         );
         let checks = provider
             .list_check_constraints("shop", "orders")

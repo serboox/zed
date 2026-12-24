@@ -1673,6 +1673,14 @@ fn register_actions(
                 db_client_ui::toggle_inline_results(workspace, window, cx);
             },
         )
+        .register_action(
+            |workspace: &mut Workspace,
+             _: &zed_actions::database_panel::SaveQuery,
+             window: &mut Window,
+             cx: &mut Context<Workspace>| {
+                db_client_ui::save_current_sql_query(workspace, window, cx);
+            },
+        )
         .register_action({
             let app_state = app_state.clone();
             move |_, _: &NewWindow, _, cx| {
@@ -7114,7 +7122,9 @@ mod tests {
                 "prose_diagnostics",  // fork: prose diagnostics provider
                 "proto_diagnostics",  // fork: protobuf diagnostics provider
                 "python_diagnostics", // fork: Python diagnostics provider
+                "recent_places",      // fork: recent places
                 "recent_projects",
+                "refactorings", // fork: refactorings without a language server
                 "remote_debug",
                 "rename_preview", // fork: rename preview
                 "repl",
@@ -7449,6 +7459,7 @@ mod tests {
             hierarchy_view::init(cx);
             structural_search::init(cx);
             rename_preview::init(cx);
+            refactorings::init(cx);
             cargo_diagnostics::init(cx);
             go_diagnostics::init(cx);
             python_diagnostics::init(cx);

@@ -19,9 +19,9 @@ use crate::interrupt::{
 use crate::mysql_family::{self, NamedRow, RunningThread, Server, ServerSession};
 use crate::provider::DbProvider;
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo,
-    ProcedureKind, QueryResult, QueryTiming, SequenceInfo, TableInfo, TableKind, TriggerInfo,
-    UserInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, FkInfo, ForeignKey, IndexInfo,
+    ProcedureInfo, ProcedureKind, QueryResult, QueryTiming, SequenceInfo, TableInfo, TableKind,
+    TriggerInfo, UserInfo,
 };
 
 /// A transaction being held open, and the connection it lives on.
@@ -2610,6 +2610,29 @@ impl DbProvider for MySqlProvider {
                 to_column: bytes_to_string(to_col),
             })
             .collect())
+    }
+
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        const FAILURE: &str = "Failed to list the foreign keys of the database";
+
+        let _guard = self.op_lock.lock().await;
+        let rows: Vec<NamedRow> = if self.server == Server::TiDb {
+            let query = mysql_family::TIDB_KEYS_BETWEEN_TABLES_QUERY;
+            self.ask_the_catalog(query, &[database], FAILURE).await?
+        } else if self.server.has_a_catalog_of_its_own() {
+            // The others have none, or keep what is written of them and never look at it.
+            return Ok(Vec::new());
+        } else {
+            let pool = self.current_pool();
+            let query = sqlx::query(mysql_family::KEYS_BETWEEN_TABLES_QUERY)
+                .bind(database)
+                .fetch_all(&pool);
+            let rows = Self::bounded_metadata(query, FAILURE).await?;
+            rows.iter().map(named_row).collect()
+        };
+        Ok(ForeignKey::from_lines(
+            rows.iter().filter_map(mysql_family::key_between_tables),
+        ))
     }
 
     async fn list_check_constraints(

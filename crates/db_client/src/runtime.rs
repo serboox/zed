@@ -16,8 +16,8 @@ use crate::interrupt::{Interrupt, Interrupted};
 use crate::provider::{DbProvider, RowSink};
 use crate::read_only::NotARead;
 use crate::schema::{
-    CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, FkInfo, IndexInfo, ProcedureInfo,
-    QueryResult, SequenceInfo, TableInfo, TriggerInfo, UserInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseInfo, EventInfo, FkInfo, ForeignKey, IndexInfo,
+    ProcedureInfo, QueryResult, SequenceInfo, TableInfo, TriggerInfo, UserInfo,
 };
 
 fn runtime() -> Result<&'static Runtime> {
@@ -396,6 +396,12 @@ impl DbProvider for RuntimeProvider {
         on_runtime(async move { inner.list_foreign_keys(&database, &table).await }).await
     }
 
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        let inner = self.inner.clone();
+        let database = database.to_owned();
+        on_runtime(async move { inner.list_keys_between_tables(&database).await }).await
+    }
+
     async fn list_check_constraints(
         &self,
         database: &str,
@@ -681,6 +687,10 @@ impl DbProvider for ReadOnlyProvider {
 
     async fn list_foreign_keys(&self, database: &str, table: &str) -> Result<Vec<FkInfo>> {
         self.inner.list_foreign_keys(database, table).await
+    }
+
+    async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        self.inner.list_keys_between_tables(database).await
     }
 
     async fn list_check_constraints(
@@ -1007,6 +1017,10 @@ mod tests {
                 to_column: String::new(),
             }])
         }
+        async fn list_keys_between_tables(&self, database: &str) -> Result<Vec<ForeignKey>> {
+            let keys = self.list_foreign_keys(database, "t").await?;
+            Ok(ForeignKey::within(database, "t", keys))
+        }
         async fn list_check_constraints(
             &self,
             database: &str,
@@ -1040,6 +1054,15 @@ mod tests {
             assert_eq!(provider.list_views("db").await.expect("views"), ["db.view"]);
             let keys = provider.list_foreign_keys("db", "t").await.expect("keys");
             assert_eq!(keys[0].name, "db.t");
+            let guarded = ReadOnlyProvider::new(Arc::new(RuntimeProvider::new(Arc::new(
+                ListingProvider::streaming(0),
+            ))));
+            for keys in [
+                provider.list_keys_between_tables("db").await,
+                guarded.list_keys_between_tables("db").await,
+            ] {
+                assert_eq!(keys.expect("keys")[0].from_table, "t");
+            }
             let checks = provider
                 .list_check_constraints("db", "t")
                 .await
