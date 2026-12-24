@@ -40,6 +40,7 @@ pub mod symbol_completions;
 pub mod symbols_of_the_project;
 mod the_argument;
 mod the_import_line;
+pub mod unused_names;
 mod writing_a_test;
 
 #[cfg(test)]

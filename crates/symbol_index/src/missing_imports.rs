@@ -116,22 +116,22 @@ struct Missing {
 
 /// Everything it takes to find where the names that a file lacks come from, to be done away
 /// from the foreground thread: the file is parsed, and others are read.
-struct LookingForImports {
-    kept_at: PathBuf,
-    root: PathBuf,
-    go_modules: Option<Arc<GoModules>>,
-    includes: Option<Arc<IncludeGraph>>,
+pub(crate) struct LookingForImports {
+    pub(crate) kept_at: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) go_modules: Option<Arc<GoModules>>,
+    pub(crate) includes: Option<Arc<IncludeGraph>>,
     /// `None` for a project that is not trusted.
-    dependencies: Option<Arc<Dependencies>>,
-    asker: Asker,
+    pub(crate) dependencies: Option<Arc<Dependencies>>,
+    pub(crate) asker: Asker,
     /// Relative to the root.
-    path: String,
-    language: String,
-    is_the_index_ready: bool,
+    pub(crate) path: String,
+    pub(crate) language: String,
+    pub(crate) is_the_index_ready: bool,
 }
 
 impl LookingForImports {
-    fn for_buffer(buffer: &Entity<Buffer>, cx: &mut App) -> Result<Self, &'static str> {
+    pub(crate) fn for_buffer(buffer: &Entity<Buffer>, cx: &mut App) -> Result<Self, &'static str> {
         const NOT_OF_THE_PROJECT: &str = "Imports are added to the files of a project alone";
         let worktree_id = buffer.read(cx).file().map(|file| file.worktree_id(cx));
         let index = worktree_id
@@ -202,7 +202,9 @@ impl LookingForImports {
                 let Some(insertion) = import.insertion(&self.language, &text) else {
                     continue;
                 };
-                let Some(edit) = as_a_workspace_edit(&insertion, snapshot, abs_path) else {
+                let Insertion { at, text } = &insertion;
+                let edits = [(*at..*at, text.as_str())];
+                let Some(edit) = as_a_workspace_edit(edits, snapshot, abs_path) else {
                     continue;
                 };
                 offered.push(CodeAction {
@@ -224,7 +226,7 @@ impl LookingForImports {
     }
 
     /// Imports every name with one place to come from, and tells of the others.
-    fn all_added_to(&self, text: &str) -> Result<Added> {
+    pub(crate) fn all_added_to(&self, text: &str) -> Result<Added> {
         let mut added = Added::default();
         let mut after = text.to_string();
         let mut brought = HashSet::new();
@@ -258,11 +260,12 @@ impl LookingForImports {
             }
         }
         added.edits = text_diff(text, &after);
+        added.after = after;
         Ok(added)
     }
 }
 
-fn index_over(worktree_id: WorktreeId, cx: &App) -> Option<Entity<SymbolIndex>> {
+pub(crate) fn index_over(worktree_id: WorktreeId, cx: &App) -> Option<Entity<SymbolIndex>> {
     cx.try_global::<GlobalSymbolIndexes>()?
         .0
         .values()
@@ -286,27 +289,31 @@ fn title_of(name: &str, import: &Import) -> String {
     }
 }
 
-fn as_a_workspace_edit(
-    insertion: &Insertion,
+pub(crate) fn as_a_workspace_edit<'a>(
+    edits: impl IntoIterator<Item = (Range<usize>, &'a str)>,
     snapshot: &BufferSnapshot,
     abs_path: &Path,
 ) -> Option<lsp::WorkspaceEdit> {
-    let at = point_to_lsp(snapshot.offset_to_point_utf16(insertion.at));
-    let edit = lsp::TextEdit {
-        range: lsp::Range::new(at, at),
-        new_text: insertion.text.clone(),
-    };
+    let place = |at: usize| point_to_lsp(snapshot.offset_to_point_utf16(at));
+    let edits = edits
+        .into_iter()
+        .map(|(range, text)| lsp::TextEdit {
+            range: lsp::Range::new(place(range.start), place(range.end)),
+            new_text: text.to_string(),
+        })
+        .collect();
     let uri = lsp::Uri::from_file_path(abs_path).ok()?;
     Some(lsp::WorkspaceEdit {
-        changes: Some([(uri, vec![edit])].into_iter().collect()),
+        changes: Some([(uri, edits)].into_iter().collect()),
         ..Default::default()
     })
 }
 
 /// What a file got imported, and the names left for its reader.
 #[derive(Debug, Default)]
-struct Added {
+pub(crate) struct Added {
     edits: Vec<(Range<usize>, Arc<str>)>,
+    pub(crate) after: String,
     imported: BTreeSet<String>,
     unclear: BTreeSet<String>,
     nowhere: BTreeSet<String>,

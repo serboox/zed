@@ -349,20 +349,20 @@ fn names_in_a_pattern(pattern: Node, contents: &[u8], into: &mut HashSet<String>
 
 /// One named node of a tree, with what a question about it needs to know of the nodes
 /// around: asking the tree itself for a parent starts from the root each time.
-struct Step<'tree> {
-    node: Node<'tree>,
-    field: Option<&'tree str>,
-    parent: usize,
+pub(crate) struct Step<'tree> {
+    pub(crate) node: Node<'tree>,
+    pub(crate) field: Option<&'tree str>,
+    pub(crate) parent: usize,
 }
 
-struct Walk<'tree, 'text> {
-    steps: Vec<Step<'tree>>,
+pub(crate) struct Walk<'tree, 'text> {
+    pub(crate) steps: Vec<Step<'tree>>,
     contents: &'text [u8],
 }
 
 impl<'tree, 'text> Walk<'tree, 'text> {
     /// Every named node, each before what is inside it.
-    fn over(root: Node<'tree>, contents: &'text [u8]) -> Self {
+    pub(crate) fn over(root: Node<'tree>, contents: &'text [u8]) -> Self {
         let mut steps = vec![Step {
             node: root,
             field: None,
@@ -396,20 +396,24 @@ impl<'tree, 'text> Walk<'tree, 'text> {
         Self { steps, contents }
     }
 
-    fn text_of(&self, node: Node) -> &'text str {
+    pub(crate) fn text_of(&self, node: Node) -> &'text str {
         node.utf8_text(self.contents).unwrap_or_default()
     }
 
-    fn parent_of(&self, step: &Step<'tree>) -> &Step<'tree> {
+    pub(crate) fn parent_of(&self, step: &Step<'tree>) -> &Step<'tree> {
         // The root is its own parent, and is always there.
         self.steps.get(step.parent).unwrap_or(&self.steps[0])
     }
 
-    fn kind_around(&self, step: &Step<'tree>) -> &'tree str {
+    pub(crate) fn kind_around(&self, step: &Step<'tree>) -> &'tree str {
         self.parent_of(step).node.kind()
     }
 
-    fn is_inside(&self, step: &Step<'tree>, is_the_one: impl Fn(&Step<'tree>) -> bool) -> bool {
+    pub(crate) fn is_inside(
+        &self,
+        step: &Step<'tree>,
+        is_the_one: impl Fn(&Step<'tree>) -> bool,
+    ) -> bool {
         let mut current = step;
         while current.parent != 0 {
             current = self.parent_of(current);

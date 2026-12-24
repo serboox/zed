@@ -25,7 +25,7 @@ pub struct LocalName {
     pub seen_over: Range<usize>,
     pub is_a_type: bool,
     /// A field of an anonymous class. Not a local, and held because it hides one.
-    is_a_member: bool,
+    pub(crate) is_a_member: bool,
 }
 
 /// What a word written at one place of a file means to the scopes around it.
@@ -94,6 +94,10 @@ impl LocalNames {
         scoping_of(language)
             .map(|scoping| Self::read(scoping, tree.root_node(), contents))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn all(&self) -> &[LocalName] {
+        &self.names
     }
 
     /// What `name`, written from byte `start` on, means.

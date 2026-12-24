@@ -925,6 +925,17 @@ pub trait InProcessCodeActions: Send + Sync {
         range: Range<PointUtf16>,
         cx: &mut App,
     ) -> Task<Vec<CodeAction>>;
+
+    /// What a server is asked for by the kind alone, with no place in the
+    /// file: a key that organizes its imports is the one there is.
+    fn code_actions_of_kind(
+        &self,
+        _kind: &CodeActionKind,
+        _buffer: &Entity<Buffer>,
+        _cx: &mut App,
+    ) -> Task<Vec<CodeAction>> {
+        Task::ready(Vec::new())
+    }
 }
 
 #[derive(Default)]
@@ -5652,8 +5663,44 @@ impl Project {
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
-        self.lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.apply_code_action_kind(buffers, kind, push_to_history, cx)
+        let by_the_servers = self.lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store.apply_code_action_kind(buffers.clone(), kind.clone(), push_to_history, cx)
+        });
+        let sources = cx
+            .try_global::<InProcessCodeActionSources>()
+            .map_or_else(Vec::new, |sources| sources.0.clone());
+        if sources.is_empty() {
+            return by_the_servers;
+        }
+        cx.spawn(async move |project, cx| {
+            let (mut applied, trouble) = match by_the_servers.await {
+                Ok(applied) => (applied, None),
+                Err(trouble) => (ProjectTransaction::default(), Some(trouble)),
+            };
+            for buffer in buffers {
+                if applied.0.contains_key(&buffer) {
+                    continue;
+                }
+                let offered: Vec<_> = cx.update(|cx| {
+                    sources
+                        .iter()
+                        .map(|source| source.code_actions_of_kind(&kind, &buffer, cx))
+                        .collect()
+                });
+                for offered in offered {
+                    for action in offered.await {
+                        let applying = project.update(cx, |project, cx| {
+                            project.apply_code_action_without_a_server(action, push_to_history, cx)
+                        })?;
+                        applied.0.extend(applying.await?.0);
+                    }
+                }
+            }
+            // That the servers failed is told only where nobody else had an answer.
+            match trouble {
+                Some(trouble) if applied.0.is_empty() => Err(trouble),
+                _ => Ok(applied),
+            }
         })
     }
 

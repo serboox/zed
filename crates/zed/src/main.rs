@@ -804,6 +804,7 @@ fn main() {
         symbol_index::index_semantics::init(cx);
         symbol_index::symbol_completions::init(cx);
         symbol_index::missing_imports::init(cx);
+        symbol_index::unused_names::init(cx);
         symbol_index::go_to_test::init(cx);
         symbol_index::symbols_of_the_project::init(cx);
         // Python types, answered by `ty` in this process rather than by a
