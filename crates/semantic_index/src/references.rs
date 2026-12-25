@@ -595,6 +595,8 @@ pub struct FileResolution {
     pub bases: Vec<crate::written_types::Base>,
     /// What the file says it is a part of and what it uses.
     pub said: Vec<crate::said::Said>,
+    /// The addresses that the program answers.
+    pub routes: Vec<crate::routes::Route>,
 }
 
 /// Reads one file into what the store keeps about it.
@@ -670,6 +672,7 @@ fn resolution_in_tree(
         gated,
         bases: crate::written_types::bases_in(language, tree.root_node(), contents),
         said: crate::said::said_in(language, tree.root_node(), contents),
+        routes: crate::routes::routes_in(language, tree.root_node(), contents),
     }
 }
 

@@ -63,6 +63,11 @@ pub enum PreviewSource {
     /// Used by pickers (like the file finder) that only know the path of the
     /// match.
     Path(PathBuf),
+    /// The same, with the zero-based row to highlight.
+    ///
+    /// Used by pickers that know in which line the match is, but do not hold the
+    /// buffer that a [`MatchLocation`] needs.
+    Row(PathBuf, u32),
     /// The buffer is provided directly.
     ///
     /// Used by pickers (like the text picker) that already hold the matched
@@ -103,6 +108,14 @@ impl Update {
     pub fn from_path(abs_path: PathBuf) -> Self {
         Self {
             source: PreviewSource::Path(abs_path),
+            match_location: None,
+        }
+    }
+
+    /// Preview the buffer at `abs_path`, with a zero-based row of it highlighted.
+    pub fn from_row(abs_path: PathBuf, row: u32) -> Self {
+        Self {
+            source: PreviewSource::Row(abs_path, row),
             match_location: None,
         }
     }

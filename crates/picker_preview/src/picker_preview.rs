@@ -6,7 +6,9 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, Pixels, StyledText,
     Subscription, Task, Window, px,
 };
-use language::{Bias, Buffer, HighlightedText, HighlightedTextBuilder, ToPoint};
+use language::{
+    Bias, Buffer, HighlightedText, HighlightedTextBuilder, TextBufferSnapshot, ToPoint,
+};
 use picker::{MatchLocation, PreviewBackend, PreviewLayout, PreviewSource, PreviewUpdate};
 use project::{Project, ProjectPath, Symbol, Worktree};
 use rope::Point;
@@ -27,6 +29,18 @@ pub fn editor_preview(
     Arc::new(EditorPreviewHandle(
         cx.new(|cx| EditorPreview::new(project, window, cx)),
     ))
+}
+
+/// The whole row, or the last one of a file that has become shorter.
+fn location_of_row(row: u32, snapshot: &TextBufferSnapshot) -> MatchLocation {
+    let row = row.min(snapshot.max_point().row);
+    let start = Point::new(row, 0);
+    let end = Point::new(row, snapshot.line_len(row));
+    let offset = snapshot.point_to_offset(start);
+    MatchLocation {
+        anchor_range: snapshot.anchor_before(start)..snapshot.anchor_after(end),
+        range: offset..offset,
+    }
 }
 
 struct EditorPreviewHandle(Entity<EditorPreview>);
@@ -136,13 +150,21 @@ impl EditorPreview {
             source,
             match_location: highlight,
         } = update;
-        if !matches!(&source, PreviewSource::Path(_)) {
+        if !matches!(&source, PreviewSource::Path(_) | PreviewSource::Row(..)) {
             self._worktree = None;
         }
 
         match source {
             PreviewSource::Path(abs_path) => {
-                self.update_from_path(abs_path, highlight, window, cx);
+                self.update_from_path(abs_path, |_| highlight, window, cx);
+            }
+            PreviewSource::Row(abs_path, row) => {
+                self.update_from_path(
+                    abs_path,
+                    move |snapshot| Some(location_of_row(row, snapshot)),
+                    window,
+                    cx,
+                );
             }
             PreviewSource::Buffer(buffer) => {
                 self.update_from_buffer(buffer, highlight, window, cx);
@@ -161,7 +183,7 @@ impl EditorPreview {
     fn update_from_path(
         &mut self,
         abs_path: std::path::PathBuf,
-        highlight: Option<MatchLocation>,
+        highlight_in: impl FnOnce(&TextBufferSnapshot) -> Option<MatchLocation> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -193,7 +215,10 @@ impl EditorPreview {
             preview
                 .update_in(cx, |preview, window, cx| {
                     match result {
-                        Ok(buffer) => preview.update_from_buffer(buffer, highlight, window, cx),
+                        Ok(buffer) => {
+                            let highlight = highlight_in(&buffer.read(cx).text_snapshot());
+                            preview.update_from_buffer(buffer, highlight, window, cx)
+                        }
                         Err(error) => {
                             let mut message = HighlightedTextBuilder::default();
                             message.push_plain(error.root_cause().to_string());
@@ -525,6 +550,29 @@ mod tests {
             vec![DisplayRow(1)],
             "a match on the empty EOF row should highlight that row",
         );
+    }
+
+    #[gpui::test]
+    async fn test_preview_of_a_row_of_a_file(cx: &mut TestAppContext) {
+        let (preview, _, cx) = init_preview(cx).await;
+        let project = preview.read_with(cx, |preview, _| preview.project.clone());
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        let file = std::path::PathBuf::from(util::path!("/shop/notes.txt"));
+        fs.create_dir(std::path::Path::new(util::path!("/shop")))
+            .await
+            .expect("a directory");
+        fs.as_fake()
+            .insert_file(&file, b"one\ntwo\nthree\nfour".to_vec())
+            .await;
+        // The file may have become shorter since somebody has counted its rows.
+        for (row, highlighted) in [(2, 2), (90, 3)] {
+            preview.update_in(cx, |preview, window, cx| {
+                preview.update(PreviewUpdate::from_row(file.clone(), row), window, cx);
+            });
+            cx.run_until_parked();
+            let rows = highlighted_rows(&preview, cx);
+            assert_eq!(rows, vec![DisplayRow(highlighted)], "row {row}");
+        }
     }
 
     #[gpui::test]

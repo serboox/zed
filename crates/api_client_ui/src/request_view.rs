@@ -5,6 +5,7 @@ use crate::response_dock::{
     close_paired_tab, existing_response_tab, response_pane, reveal_response_tab,
 };
 use crate::response_view::{ResponseData, ResponseTab, SendState};
+use crate::routes;
 use crate::store::{ApiClientStore, HistoryExchangeDetail, HistoryExchangeOutcome};
 use crate::text_prompt_modal::TextPromptModal;
 use api_client::{
@@ -2421,6 +2422,22 @@ impl RequestView {
                 activate_response_tab(workspace, request_id, window, cx)
             });
         }
+    }
+
+    /// The method and the address that a send would go to.
+    pub(crate) fn asks_for(&self, cx: &App) -> (String, String) {
+        let store = self.store.read(cx);
+        let request = store.requests.iter().find(|one| one.id == self.request_id);
+        let method = request.map_or("GET", |request| request.method.as_str());
+        (method.to_string(), self.url_editor.read(cx).text(cx))
+    }
+
+    fn go_to_handler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (method, url) = self.asks_for(cx);
+        let going = self.workspace.update(cx, |workspace, cx| {
+            routes::go_to_handler(workspace, &method, &url, window, cx)
+        });
+        going.log_err();
     }
 
     fn reveal_response_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5073,6 +5090,26 @@ impl Render for RequestView {
                             .start_icon(Icon::new(IconName::Code).size(IconSize::Small))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.show_as_code(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("request-handler-hitbox")
+                    .debug_selector(|| "request-handler".to_string())
+                    .child(
+                        Button::new("request-handler", "Handler")
+                            .style(cyberpunk::Rank::Quiet.style())
+                            .start_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::Small))
+                            .tooltip(|_, cx| {
+                                Tooltip::for_action(
+                                    "Go to the Function That Answers This Request",
+                                    &routes::GoToHandler,
+                                    cx,
+                                )
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.go_to_handler(window, cx)),
                             ),
                     ),
             )

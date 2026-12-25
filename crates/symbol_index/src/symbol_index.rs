@@ -37,6 +37,7 @@ mod implement_interface;
 pub mod index_semantics;
 mod interface_picker;
 pub mod missing_imports;
+pub mod routes_of_the_project;
 pub mod symbol_completions;
 pub mod symbols_of_the_project;
 mod the_argument;

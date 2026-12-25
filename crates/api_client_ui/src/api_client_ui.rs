@@ -14,6 +14,7 @@ mod redirect_capture;
 mod request_view;
 mod response_dock;
 mod response_view;
+mod routes;
 mod runner;
 mod runner_view;
 mod saving;
@@ -31,4 +32,5 @@ use gpui::App;
 pub fn init(cx: &mut App) {
     panel::init(cx);
     search_source::init(cx);
+    routes::init(cx);
 }

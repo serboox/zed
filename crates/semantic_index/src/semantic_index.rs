@@ -19,6 +19,7 @@ pub mod references;
 pub mod refresh;
 pub mod relations;
 pub mod resolution;
+pub mod routes;
 pub mod said;
 pub mod scopes;
 pub mod structural;

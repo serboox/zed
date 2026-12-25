@@ -82,13 +82,15 @@ impl Among {
     fn asked_for(self) -> &'static str {
         match self {
             Among::Everything => {
-                "Search for a file, a symbol, a command, a table, a request, a setting, or text…"
+                "Search for a file, a symbol, a command, a table, an address, a setting, or text…"
             }
             Among::Files => "Find a file by its name…",
             Among::Commands => "Run a command…",
             Among::Text => "Find text anywhere in the project…",
             Among::Symbols => "Find a function, a type, or another symbol by its name…",
-            Among::Other => "Find a table, a saved request, a run configuration, or a setting…",
+            Among::Other => {
+                "Find a route by its address, a table, a saved request, a run configuration, or a setting…"
+            }
         }
     }
 }
@@ -168,28 +170,50 @@ pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
             workspace.register_action(|workspace, _: &Toggle, window, cx| {
-                let project = workspace.project().clone();
-                let handle = cx.entity().downgrade();
-                workspace.toggle_modal(window, cx, move |window, cx| {
-                    let delegate = SearchEverywhereDelegate::new(handle, project.clone(), cx);
-                    let preview = picker_preview::editor_preview(project, window, cx);
-                    // Wider than a plain picker: this window holds a tab strip, a
-                    // path along its foot and a preview beside the list, and all
-                    // three are there to be read at a glance.
-                    // Sized as a share of the window rather than in pixels: this
-                    // is the window a reader searches a whole project in, and on
-                    // a large screen a fixed 1040 points is a slot in the middle
-                    // of it. Two thirds across and two thirds down is what a
-                    // JetBrains editor gives the same job.
-                    Picker::uniform_list_with_preview(delegate, preview, window, cx)
-                        .show_scrollbar(true)
-                        .initial_width(picker::RelativeWidth::viewport(0.66))
-                        .max_height(picker::RelativeHeight::viewport(0.68))
-                });
+                toggle(workspace, None, window, cx);
             });
         },
     )
     .detach();
+}
+
+/// Opens the window with something typed already.
+pub fn search_for(
+    workspace: &mut Workspace,
+    query: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    toggle(workspace, Some(query), window, cx);
+}
+
+fn toggle(
+    workspace: &mut Workspace,
+    query: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let handle = cx.entity().downgrade();
+    workspace.toggle_modal(window, cx, move |window, cx| {
+        let delegate = SearchEverywhereDelegate::new(handle, project.clone(), cx);
+        let preview = picker_preview::editor_preview(project, window, cx);
+        // Wider than a plain picker: this window holds a tab strip, a
+        // path along its foot and a preview beside the list, and all
+        // three are there to be read at a glance.
+        // Sized as a share of the window rather than in pixels: this
+        // is the window a reader searches a whole project in, and on
+        // a large screen a fixed 1040 points is a slot in the middle
+        // of it.
+        let picker = Picker::uniform_list_with_preview(delegate, preview, window, cx)
+            .show_scrollbar(true)
+            .initial_width(picker::RelativeWidth::viewport(0.66))
+            .max_height(picker::RelativeHeight::viewport(0.68));
+        if let Some(query) = query {
+            picker.set_query(query, window, cx);
+        }
+        picker
+    });
 }
 
 pub struct SearchEverywhereDelegate {
@@ -591,9 +615,14 @@ impl PickerDelegate for SearchEverywhereDelegate {
     fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
         let found = self.found.get(self.selected)?;
         match found {
-            Found::File { absolute, .. }
-            | Found::Text { absolute, .. }
-            | Found::Symbol { absolute, .. } => Some(PreviewUpdate::from_path(absolute.clone()?)),
+            Found::File { absolute, .. } => Some(PreviewUpdate::from_path(absolute.clone()?)),
+            Found::Text { absolute, line, .. } | Found::Symbol { absolute, line, .. } => Some(
+                PreviewUpdate::from_row(absolute.clone()?, line.saturating_sub(1)),
+            ),
+            Found::Entry(SearchEntry {
+                line: Some((path, row)),
+                ..
+            }) => Some(PreviewUpdate::from_row(path.clone(), *row)),
             // There is no file to show, and the one chosen before must not stay.
             Found::Command { .. } | Found::Entry(_) => {
                 let mut message = HighlightedTextBuilder::default();
@@ -700,10 +729,10 @@ impl PickerDelegate for SearchEverywhereDelegate {
             return;
         };
         match found {
-            Found::File { path, .. } | Found::Text { path, .. } => {
+            Found::File { path, .. } => {
                 open_path_in_workspace(path.clone(), None, self.workspace.clone(), window, cx);
             }
-            Found::Symbol { path, line, .. } => {
+            Found::Symbol { path, line, .. } | Found::Text { path, line, .. } => {
                 open_path_in_workspace(
                     path.clone(),
                     Some(*line),
@@ -1002,6 +1031,7 @@ async fn text_of(
                 )
                 .collect();
             let path = file.path().as_std_path().to_path_buf();
+            let absolute = file.as_local().map(|file| file.abs_path(cx));
             Some((
                 ProjectPath {
                     worktree_id: file.worktree_id(cx),
@@ -1010,9 +1040,10 @@ async fn text_of(
                 path,
                 at.row + 1,
                 line.trim().to_string(),
+                absolute,
             ))
         });
-        let Some((project_path, path, line, excerpt)) = read else {
+        let Some((project_path, path, line, excerpt, absolute)) = read else {
             continue;
         };
         let name = path
@@ -1030,7 +1061,7 @@ async fn text_of(
             at,
             line,
             excerpt,
-            absolute: None,
+            absolute,
         });
     }
     drop(task_handle);
@@ -1264,6 +1295,44 @@ mod tests {
                 .expect("confirming the symbol should have opened an editor");
             assert_eq!(active.read(cx).title(cx), "lib.rs");
         });
+    }
+
+    #[gpui::test]
+    async fn a_line_of_text_is_shown_and_opened_where_it_is(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (on_disk, project) =
+            a_project_on_disk(&[("notes.txt", "one\ntwo\nthe third of them\nfour\n")], cx).await;
+        let (picker, workspace, cx) = build_picker(project, cx);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.look_among(Among::Text);
+            picker.refresh_placeholder(window, cx);
+        });
+        cx.simulate_input("third of");
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, cx| {
+            let shown = picker.delegate.try_get_preview_data_for_match(cx);
+            let source = shown.map(|shown| shown.source);
+            let expected = on_disk.path().join("notes.txt");
+            assert!(
+                matches!(&source, Some(picker::PreviewSource::Row(path, 2)) if *path == expected),
+                "the third line is beside the list"
+            );
+        });
+
+        cx.dispatch_action(Confirm);
+        cx.run_until_parked();
+        let row = workspace.update(cx, |workspace, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx).expect("an editor");
+            editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                editor
+                    .selections
+                    .newest::<language::Point>(&snapshot)
+                    .head()
+                    .row
+            })
+        });
+        assert_eq!(row, 2);
     }
 
     #[gpui::test]

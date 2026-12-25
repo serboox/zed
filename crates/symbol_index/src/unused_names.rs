@@ -806,7 +806,7 @@ mod tests {
         let (_held, editor, mut cx) = opened(GO, "till/till.go", cx).await;
         let cx = &mut cx;
         let compiler = LanguageServerId(7);
-        let mut tell = |told: bool, cx: &mut VisualTestContext| {
+        let tell = |told: bool, cx: &mut VisualTestContext| {
             editor.update(cx, |editor, cx| {
                 let buffer = editor.buffer().read(cx).as_singleton().expect("one file");
                 buffer.update(cx, |buffer, cx| {

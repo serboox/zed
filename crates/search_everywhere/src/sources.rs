@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -39,6 +40,8 @@ const LEAST_SCORE: f64 = 0.05;
 
 type Act = Arc<dyn Fn(&WeakEntity<Workspace>, &mut Window, &mut App) + Send + Sync>;
 
+type DistanceTo = Arc<dyn Fn(&str) -> Option<usize> + Send + Sync>;
+
 /// What a key does with an entry.
 #[derive(Clone)]
 pub struct EntryAction {
@@ -59,6 +62,11 @@ pub struct SearchEntry {
     pub icon: IconName,
     pub on_enter: EntryAction,
     pub on_secondary_enter: Option<EntryAction>,
+    /// The line to show beside the list: a file and a zero-based row.
+    pub line: Option<(PathBuf, u32)>,
+    /// How far it is from what was typed, for what is found by more than its names, as the
+    /// address `/users/42` finds `/users/{id}`.
+    pub distance_to: Option<DistanceTo>,
 }
 
 impl SearchEntry {
@@ -81,6 +89,8 @@ impl SearchEntry {
                 act: Arc::new(open),
             },
             on_secondary_enter: None,
+            line: None,
+            distance_to: None,
         }
     }
 
@@ -105,7 +115,11 @@ impl Named for SearchEntry {
             .other_name
             .as_ref()
             .map_or(Closeness::Loose, |name| Closeness::of(name, query));
-        Closeness::of(&self.name, query).min(of_the_other)
+        let distance = self.distance_to.as_ref().and_then(|to| to(query));
+        let by_more = distance.map_or(Closeness::Loose, |more| Closeness::Prefix { more });
+        Closeness::of(&self.name, query)
+            .min(of_the_other)
+            .min(by_more)
     }
 
     fn holds_every(&self, words: &[String]) -> bool {

@@ -18,6 +18,7 @@ use crate::measure;
 use crate::modules::{self, InOneFile};
 use crate::per_language;
 use crate::refresh;
+use crate::routes::Route;
 use crate::said::{Said, What};
 use crate::targets;
 use crate::walk;
@@ -104,6 +105,8 @@ pub struct FileFacts {
     /// What the file says it is a part of and what it uses, where the language
     /// says so in lines of its own.
     pub said: Vec<Said>,
+    /// The addresses that the program answers. Tests answer some too, which are not kept.
+    pub routes: Vec<Route>,
 }
 
 /// One place a name is written, and what the index resolved it to.
@@ -305,9 +308,9 @@ fn written_in_the_family() -> String {
 /// Which arrangement of tables this version reads. Raised whenever a column
 /// changes meaning or leaves, so a store written before the change is rebuilt
 /// from the files rather than read as though it agreed.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
-const EVERY_TABLE: [&str; 15] = [
+const EVERY_TABLE: [&str; 16] = [
     "symbols",
     "files",
     "kinds",
@@ -320,6 +323,7 @@ const EVERY_TABLE: [&str; 15] = [
     "members",
     "bases",
     "said",
+    "routes",
     "type_names",
     "fingerprints",
     "stock",
@@ -550,6 +554,16 @@ impl Symbols {
                  what INTEGER NOT NULL,
                  name TEXT NOT NULL,
                  means TEXT NOT NULL,
+                 PRIMARY KEY (file, place)
+             ) STRICT, WITHOUT ROWID;",
+            // The addresses that a program of the project answers.
+            "CREATE TABLE IF NOT EXISTS routes (
+                 file INTEGER NOT NULL,
+                 place INTEGER NOT NULL,
+                 method TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 handler TEXT NOT NULL,
+                 row INTEGER NOT NULL,
                  PRIMARY KEY (file, place)
              ) STRICT, WITHOUT ROWID;",
             // What the files of a dependency looked like when they were read,
@@ -1365,6 +1379,26 @@ impl Symbols {
         Ok(read.into_iter().flatten().collect())
     }
 
+    /// The addresses that the programs of the project answer, with the files that say so.
+    pub fn every_route(&self) -> Result<Vec<(String, Route)>> {
+        let mut statement = Statement::prepare(
+            &self.connection,
+            "SELECT files.path, routes.method, routes.path, routes.handler, routes.row
+             FROM routes
+             JOIN files ON files.id = routes.file
+             ORDER BY files.path, routes.place",
+        )?;
+        statement.map(|row| {
+            let route = Route {
+                method: row.column_text(1)?.to_string(),
+                path: row.column_text(2)?.to_string(),
+                handler: row.column_text(3)?.to_string(),
+                row: row.column_int64(4)? as u32,
+            };
+            Ok((row.column_text(0)?.to_string(), route))
+        })
+    }
+
     /// The files that are the module `path` of a crate.
     pub(crate) fn files_placed_at(&self, unit: &str, path: &str) -> Result<Vec<String>> {
         let mut statement = Statement::prepare(
@@ -1662,7 +1696,7 @@ fn read_type_name(row: &mut Statement, column: i32) -> Result<Option<String>> {
 }
 
 /// Every table that holds rows of a file, by the file's number.
-const TABLES_KEPT_PER_FILE: [&str; 9] = [
+const TABLES_KEPT_PER_FILE: [&str; 10] = [
     "symbols",
     "occurrences",
     "locals",
@@ -1672,6 +1706,7 @@ const TABLES_KEPT_PER_FILE: [&str; 9] = [
     "imports",
     "bases",
     "said",
+    "routes",
 ];
 
 /// The prepared statements one write needs, so nothing is looked up twice.
@@ -1799,6 +1834,8 @@ pub(crate) struct FactWriting<'a> {
     write_base: Statement<'a>,
     clear_said: Statement<'a>,
     write_said: Statement<'a>,
+    clear_routes: Statement<'a>,
+    write_route: Statement<'a>,
 }
 
 impl<'a> FactWriting<'a> {
@@ -1860,6 +1897,12 @@ impl<'a> FactWriting<'a> {
                 connection,
                 "INSERT INTO said (file, place, what, name, means) VALUES (?, ?, ?, ?, ?)",
             )?,
+            clear_routes: Statement::prepare(connection, "DELETE FROM routes WHERE file = ?")?,
+            write_route: Statement::prepare(
+                connection,
+                "INSERT INTO routes (file, place, method, path, handler, row)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )?,
         })
     }
 
@@ -1915,6 +1958,7 @@ impl<'a> FactWriting<'a> {
             &mut self.clear_imports,
             &mut self.clear_bases,
             &mut self.clear_said,
+            &mut self.clear_routes,
         ] {
             clearing.reset();
             clearing.bind_int64(1, file)?;
@@ -1995,6 +2039,17 @@ impl<'a> FactWriting<'a> {
             self.write_said.bind_text(4, &one.name)?;
             self.write_said.bind_text(5, &one.means)?;
             self.write_said.exec()?;
+        }
+
+        for (place, one) in facts.routes.iter().enumerate() {
+            self.write_route.reset();
+            self.write_route.bind_int64(1, file)?;
+            self.write_route.bind_int64(2, place as i64)?;
+            self.write_route.bind_text(3, &one.method)?;
+            self.write_route.bind_text(4, &one.path)?;
+            self.write_route.bind_text(5, &one.handler)?;
+            self.write_route.bind_int64(6, i64::from(one.row))?;
+            self.write_route.exec()?;
         }
         Ok(())
     }
@@ -2268,6 +2323,10 @@ pub(crate) fn read(named: &str, contents: &[u8], language: &Readable) -> Option<
             members: resolution.members,
             bases: resolution.bases,
             said: resolution.said,
+            routes: match crate::tests_of::is_a_test_file(&language.name, named) {
+                true => Vec::new(),
+                false => resolution.routes,
+            },
         },
     })
 }
@@ -2713,6 +2772,12 @@ mod tests {
                 name: String::new(),
                 means: "crate::definitions".to_string(),
             }],
+            routes: vec![Route {
+                method: "GET".to_string(),
+                path: "/things/{id}".to_string(),
+                handler: "things::read".to_string(),
+                row: 30,
+            }],
         }
     }
 
@@ -2748,6 +2813,10 @@ mod tests {
         let recorded = vec![("src/other.rs".to_string(), facts().bases[0].clone())];
         assert_eq!(store.bases_of("rust", "Thing").expect("bases"), recorded);
         assert_eq!(store.said_by("src/other.rs").expect("said"), facts().said);
+        assert_eq!(
+            store.every_route().expect("routes"),
+            [("src/other.rs".to_string(), facts().routes[0].clone())]
+        );
         assert_eq!(
             store.built_on("rust", "Doable").expect("types"),
             recorded,
@@ -2805,6 +2874,7 @@ mod tests {
         );
         assert!(store.bases_of("rust", "Thing").expect("bases").is_empty());
         assert!(store.said_by("src/other.rs").expect("said").is_empty());
+        assert!(store.every_route().expect("routes").is_empty());
     }
 
     // A store this version opened says so, so the next version can tell what it
