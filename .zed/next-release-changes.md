@@ -52,6 +52,13 @@
 **Search**
 - The window that searches everywhere also finds database tables, saved API requests, run
   configurations and settings. What begins with the typed text stands first.
+- It finds the HTTP routes of the project too, by a part of the path or by a whole address
+  as it stands in a log or a browser: `https://shop.example/api/users/42` finds
+  `/api/users/{id}`. `Enter` goes to the function that answers, past the code that a
+  generator wrote, and `Ctrl+Enter` opens a request for it in the API Client. Routes are
+  read in Go, Python, Java, TypeScript, JavaScript, Rust and `.proto` files.
+- Beside the list a found symbol, a line of text and a route are shown where they are, not
+  the beginning of their file. `Enter` on a line of text goes to that line.
 - `Recent Places` lists where you were and what you edited last with the line of code, and
   leads back there, also after the tab was closed.
 
@@ -77,6 +84,12 @@
 **Start screen**
 - Recent projects show their folder, the branch that is checked out and when they were
   last open.
+
+**API Client**
+- `Handler` beside the address of a request goes to the function of the open project that
+  answers it. Where several fit as well, it lists them.
+- The lightbulb on a line with a route opens the request for it, and writes one if there is
+  none yet, with the places of the path to fill in.
 
 **Database Explorer**
 - `Compare with Another Database…` in the View menu of a result runs the same statement on
