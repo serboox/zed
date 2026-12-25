@@ -1,0 +1,86 @@
+
+ RUN  v5.1.2 /w
+
+ ✓ till.test.js > till > adds up 3ms
+ × till.test.js > till > is wrong 8ms
+   → expected 3 to be 4 // Object.is equality
+ ↓ till.test.js > till > nested > is skipped
+ × till.test.js > till > nested > throws 1ms
+   → Cannot read properties of null (reading 'row')
+ ✓ shelf.test.js > till > adds up 3ms
+ × shelf.test.js > till > is wrong 7ms
+   → expected 3 to be 4 // Object.is equality
+ ↓ shelf.test.js > till > nested > is skipped
+ × shelf.test.js > till > nested > throws 1ms
+   → Cannot read properties of null (reading 'row')
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  shelf.test.js > till > is wrong
+AssertionError: expected 3 to be 4 // Object.is equality
+
+- Expected
++ Received
+
+- 4
++ 3
+
+ ❯ shelf.test.js:6:27
+      4|   it('adds up', () => { expect(total([1, 2])).toBe(3); });
+      5|   it('is wrong', () => {
+      6|     expect(total([1, 2])).toBe(4);
+       |                           ^
+      7|   });
+      8|   describe('nested', () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+
+ FAIL  shelf.test.js > till > nested > throws
+TypeError: Cannot read properties of null (reading 'row')
+ ❯ shelf.test.js:10:31
+      8|   describe('nested', () => {
+      9|     it.skip('is skipped', () => {});
+     10|     it('throws', () => { null.row; });
+       |                               ^
+     11|   });
+     12| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯
+
+ FAIL  till.test.js > till > is wrong
+AssertionError: expected 3 to be 4 // Object.is equality
+
+- Expected
++ Received
+
+- 4
++ 3
+
+ ❯ till.test.js:6:27
+      4|   it('adds up', () => { expect(total([1, 2])).toBe(3); });
+      5|   it('is wrong', () => {
+      6|     expect(total([1, 2])).toBe(4);
+       |                           ^
+      7|   });
+      8|   describe('nested', () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯
+
+ FAIL  till.test.js > till > nested > throws
+TypeError: Cannot read properties of null (reading 'row')
+ ❯ till.test.js:10:31
+      8|   describe('nested', () => {
+      9|     it.skip('is skipped', () => {});
+     10|     it('throws', () => { null.row; });
+       |                               ^
+     11|   });
+     12| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
+
+
+ Test Files  2 failed (2)
+      Tests  4 failed | 2 passed | 2 skipped (8)
+   Start at  21:23:42
+   Duration  355ms (tests 29%, import 26%, transform 26%, worker 19%)
+

@@ -26558,6 +26558,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_results"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "fs",
+ "gpui",
+ "language",
+ "lsp",
+ "picker",
+ "picker_preview",
+ "project",
+ "regex",
+ "release_channel",
+ "semver",
+ "serde_json",
+ "settings",
+ "symbol_index",
+ "task",
+ "terminal",
+ "terminal_view",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+ "worktree",
+ "zed_actions",
+]
+
+[[package]]
 name = "text"
 version = "0.1.0"
 dependencies = [
@@ -32436,6 +32467,7 @@ dependencies = [
  "tempfile",
  "terminal",
  "terminal_view",
+ "test_results",
  "theme",
  "theme_extension",
  "theme_selector",

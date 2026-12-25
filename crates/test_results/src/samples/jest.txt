@@ -1,0 +1,69 @@
+FAIL ./shelf.test.js
+  ● till › is wrong
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 4
+    Received: 3
+
+      4 |   it('adds up', () => { expect(total([1, 2])).toBe(3); });
+      5 |   it('is wrong', () => {
+    > 6 |     expect(total([1, 2])).toBe(4);
+        |                           ^
+      7 |   });
+      8 |   describe('nested', () => {
+      9 |     it.skip('is skipped', () => {});
+
+      at Object.toBe (shelf.test.js:6:27)
+
+  ● till › nested › throws
+
+    TypeError: Cannot read properties of null (reading 'row')
+
+       8 |   describe('nested', () => {
+       9 |     it.skip('is skipped', () => {});
+    > 10 |     it('throws', () => { null.row; });
+         |                               ^
+      11 |   });
+      12 | });
+      13 |
+
+      at Object.row (shelf.test.js:10:31)
+
+FAIL ./till.test.js
+  ● till › is wrong
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 4
+    Received: 3
+
+      4 |   it('adds up', () => { expect(total([1, 2])).toBe(3); });
+      5 |   it('is wrong', () => {
+    > 6 |     expect(total([1, 2])).toBe(4);
+        |                           ^
+      7 |   });
+      8 |   describe('nested', () => {
+      9 |     it.skip('is skipped', () => {});
+
+      at Object.toBe (till.test.js:6:27)
+
+  ● till › nested › throws
+
+    TypeError: Cannot read properties of null (reading 'row')
+
+       8 |   describe('nested', () => {
+       9 |     it.skip('is skipped', () => {});
+    > 10 |     it('throws', () => { null.row; });
+         |                               ^
+      11 |   });
+      12 | });
+      13 |
+
+      at Object.row (till.test.js:10:31)
+
+Test Suites: 2 failed, 2 total
+Tests:       4 failed, 2 skipped, 2 passed, 8 total
+Snapshots:   0 total
+Time:        0.853 s
+Ran all test suites.

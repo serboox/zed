@@ -843,6 +843,7 @@ fn main() {
         rename_preview::init(cx);
         refactorings::init(cx);
         search_everywhere::init(cx);
+        test_results::init(cx);
         project_panel::init(cx);
         outline_panel::init(cx);
         tasks_ui::init(cx);

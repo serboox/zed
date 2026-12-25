@@ -1529,6 +1529,9 @@ pub struct ContentFromRow {
     pub resume_row: usize,
     /// The place of `resume_row` in `text`.
     pub resume_offset: usize,
+    /// The place of the first line on the screen in `text`. What is above it
+    /// stays as it is.
+    pub screen_offset: usize,
 }
 
 pub struct Terminal {

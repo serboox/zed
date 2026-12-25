@@ -1,0 +1,88 @@
+
+ RUN  v5.1.2 /w
+
+ ❯ shelf.test.js (4 tests | 2 failed | 1 skipped) 24ms
+   ❯ till (4)
+     ✓ adds up 3ms
+     × is wrong 17ms
+     ❯ nested (2)
+       ↓ is skipped
+       × throws 1ms
+ ❯ till.test.js (4 tests | 2 failed | 1 skipped) 54ms
+   ❯ till (4)
+     ✓ adds up 3ms
+     × is wrong 47ms
+     ❯ nested (2)
+       ↓ is skipped
+       × throws 1ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  shelf.test.js > till > is wrong
+AssertionError: expected 3 to be 4 // Object.is equality
+
+- Expected
++ Received
+
+- 4
++ 3
+
+ ❯ shelf.test.js:6:27
+      4|   it('adds up', () => { expect(total([1, 2])).toBe(3); });
+      5|   it('is wrong', () => {
+      6|     expect(total([1, 2])).toBe(4);
+       |                           ^
+      7|   });
+      8|   describe('nested', () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+
+ FAIL  shelf.test.js > till > nested > throws
+TypeError: Cannot read properties of null (reading 'row')
+ ❯ shelf.test.js:10:31
+      8|   describe('nested', () => {
+      9|     it.skip('is skipped', () => {});
+     10|     it('throws', () => { null.row; });
+       |                               ^
+     11|   });
+     12| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯
+
+ FAIL  till.test.js > till > is wrong
+AssertionError: expected 3 to be 4 // Object.is equality
+
+- Expected
++ Received
+
+- 4
++ 3
+
+ ❯ till.test.js:6:27
+      4|   it('adds up', () => { expect(total([1, 2])).toBe(3); });
+      5|   it('is wrong', () => {
+      6|     expect(total([1, 2])).toBe(4);
+       |                           ^
+      7|   });
+      8|   describe('nested', () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯
+
+ FAIL  till.test.js > till > nested > throws
+TypeError: Cannot read properties of null (reading 'row')
+ ❯ till.test.js:10:31
+      8|   describe('nested', () => {
+      9|     it.skip('is skipped', () => {});
+     10|     it('throws', () => { null.row; });
+       |                               ^
+     11|   });
+     12| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
+
+
+ Test Files  2 failed (2)
+      Tests  4 failed | 2 passed | 2 skipped (8)
+   Start at  21:23:40
+   Duration  380ms (tests 38%, transform 31%, import 20%, worker 11%)
+

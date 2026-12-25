@@ -693,10 +693,15 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                 )
             })
         };
+        let test_results = {
+            let workspace_handle = cx.entity();
+            cx.new(|cx| test_results::TestResultsIndicator::new(&workspace_handle, cx))
+        };
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
             status_bar.add_left_item(diagnostic_summary, window, cx);
+            status_bar.add_left_item(test_results, window, cx);
             status_bar.add_left_item(active_file_name, window, cx);
             status_bar.add_left_item(git_blame_status, window, cx);
             status_bar.add_left_item(merge_conflict_indicator, window, cx);
@@ -7148,6 +7153,7 @@ mod tests {
                 "terminal",
                 "terminal_panel",
                 "text_finder",
+                "test_results", // fork: results of the tests run in terminals
                 "theme",
                 "theme_selector",
                 "toast",

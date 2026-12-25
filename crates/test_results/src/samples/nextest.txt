@@ -1,0 +1,28 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+------------
+ Nextest run ID 1f2e3d4c-5b6a-7980-0a1b-2c3d4e5f6071 with nextest profile: default
+    Starting 3 tests across 2 binaries (1 test skipped)
+        PASS [   0.004s] (1/3) shop till::tests::adds_up
+        FAIL [   0.005s] (2/3) shop till::tests::is_wrong
+  stdout ───
+
+    running 1 test
+    test till::tests::is_wrong ... FAILED
+
+    failures:
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'till::tests::is_wrong' (4172) panicked at src/till.rs:21:9:
+    assertion `left == right` failed: the sum is wrong
+      left: 3
+     right: 4
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.004s] (3/3) shop::opening it_opens
+------------
+     Summary [   0.006s] 3 tests run: 2 passed, 1 failed, 1 skipped
+        FAIL [   0.005s] (2/3) shop till::tests::is_wrong
+error: test run failed

@@ -290,6 +290,10 @@ fn grid(text: &str, screen_rows: usize) -> impl FnMut(usize) -> ContentFromRow {
                 .iter()
                 .map(|row| row.len() + 1)
                 .sum(),
+            screen_offset: rows[first_row..screen.max(first_row)]
+                .iter()
+                .map(|row| row.len() + 1)
+                .sum(),
         }
     }
 }

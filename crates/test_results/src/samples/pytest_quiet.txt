@@ -1,0 +1,49 @@
+.F.FsFE                                                                  [100%]
+==================================== ERRORS ====================================
+_____________________ ERROR at setup of test_with_fixture ______________________
+file /w/tests/test_till.py, line 33
+  def test_with_fixture(missing_fixture):
+E       fixture 'missing_fixture' not found
+>       available fixtures: cache, capfd, capfdbinary, caplog, capsys, capsysbinary, capteesys, doctest_namespace, monkeypatch, pytestconfig, record_property, record_testsuite_property, record_xml_attribute, recwarn, subtests, tmp_path, tmp_path_factory, tmpdir, tmpdir_factory
+>       use 'pytest --fixtures [testpath]' for help on them.
+
+/w/tests/test_till.py:33
+=================================== FAILURES ===================================
+__________________________________ test_wrong __________________________________
+
+    def test_wrong():
+        print("about to fail")
+>       assert total([1, 2]) == 4, "the sum is wrong"
+E       AssertionError: the sum is wrong
+E       assert 3 == 4
+E        +  where 3 = total([1, 2])
+
+tests/test_till.py:15: AssertionError
+----------------------------- Captured stdout call -----------------------------
+about to fail
+____________________________ test_table[prices1-2] _____________________________
+
+prices = [1], want = 2
+
+    @pytest.mark.parametrize("prices, want", [([], 0), ([1], 2)])
+    def test_table(prices, want):
+>       assert total(prices) == want
+E       assert 1 == 2
+E        +  where 1 = total([1])
+
+tests/test_till.py:20: AssertionError
+____________________________ TestShelf.test_raises _____________________________
+
+self = <test_till.TestShelf object at 0x7fb2eb066490>
+
+    def test_raises(self):
+>       {}["row"]
+E       KeyError: 'row'
+
+tests/test_till.py:30: KeyError
+=========================== short test summary info ============================
+FAILED tests/test_till.py::test_wrong - AssertionError: the sum is wrong
+FAILED tests/test_till.py::test_table[prices1-2] - assert 1 == 2
+FAILED tests/test_till.py::TestShelf::test_raises - KeyError: 'row'
+ERROR tests/test_till.py::test_with_fixture
+3 failed, 2 passed, 1 skipped, 1 error in 0.03s

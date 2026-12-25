@@ -1,0 +1,101 @@
+Initialized native services in: /gradle/.gradle/native
+Initialized jansi services in: /gradle/.gradle/native
+The client will now receive all logging from the daemon (pid: 39). The daemon log file: /gradle/.gradle/daemon/8.14.9/daemon-39.out.log
+Starting 2nd build in daemon [uptime: 15.815 secs, performance: 99%, GC rate: 0.00/s, heap usage: 0% of 512 MiB, non-heap usage: 14% of 384 MiB]
+Using 3 worker leases.
+Not watching /w since the file system is not supported
+Watching the file system is configured to be enabled if available
+File system watching is active
+Starting Build
+Settings evaluated using settings file '/w/settings.gradle'.
+Projects loaded. Root project using build file '/w/build.gradle'.
+Included projects: [root project 'till']
+
+> Configure project :
+Evaluating root project 'till' using build file '/w/build.gradle'.
+Resolved plugin [id: 'java']
+All projects evaluated.
+Task name matched 'test'
+Selected primary task 'test' from project :
+Tasks to be executed: [task ':compileJava', task ':processResources', task ':classes', task ':compileTestJava', task ':processTestResources', task ':testClasses', task ':test']
+Tasks that were excluded: []
+Resolve mutations for :compileJava (Thread[#89,Execution worker,5,main]) started.
+:compileJava (Thread[#89,Execution worker,5,main]) started.
+
+> Task :compileJava NO-SOURCE
+Skipping task ':compileJava' as it has no source files and no previous output files.
+Resolve mutations for :processResources (Thread[#89,Execution worker,5,main]) started.
+:processResources (Thread[#89,Execution worker,5,main]) started.
+
+> Task :processResources NO-SOURCE
+Skipping task ':processResources' as it has no source files and no previous output files.
+Resolve mutations for :classes (Thread[#89,Execution worker,5,main]) started.
+:classes (Thread[#89,Execution worker,5,main]) started.
+
+> Task :classes UP-TO-DATE
+Skipping task ':classes' as it has no actions.
+Resolve mutations for :compileTestJava (Thread[#89,Execution worker,5,main]) started.
+:compileTestJava (Thread[#89,Execution worker,5,main]) started.
+
+> Task :compileTestJava UP-TO-DATE
+Caching disabled for task ':compileTestJava' because:
+  Build cache is disabled
+Skipping task ':compileTestJava' as it is up-to-date.
+Resolve mutations for :processTestResources (Thread[#88,included builds,5,main]) started.
+:processTestResources (Thread[#88,included builds,5,main]) started.
+
+> Task :processTestResources NO-SOURCE
+Skipping task ':processTestResources' as it has no source files and no previous output files.
+Resolve mutations for :testClasses (Thread[#88,included builds,5,main]) started.
+:testClasses (Thread[#88,included builds,5,main]) started.
+
+> Task :testClasses UP-TO-DATE
+Skipping task ':testClasses' as it has no actions.
+Resolve mutations for :test (Thread[#88,included builds,5,main]) started.
+:test (Thread[#89,Execution worker,5,main]) started.
+Gradle Test Executor 2 started executing tests.
+Gradle Test Executor 2 finished executing tests.
+
+> Task :test FAILED
+Caching disabled for task ':test' because:
+  Build cache is disabled
+Task ':test' is not up-to-date because:
+  Task has failed previously.
+Starting process 'Gradle Test Executor 2'. Working directory: /w Command: /opt/java/openjdk/bin/java -Dorg.gradle.internal.worker.tmpdir=/w/build/tmp/test/work @/gradle/.gradle/.tmp/gradle-worker-classpath6285566556021538876txt -Xmx512m -Dfile.encoding=UTF-8 -Duser.country=US -Duser.language=en -Duser.variant -ea worker.org.gradle.process.internal.worker.GradleWorkerMain 'Gradle Test Executor 2'
+Successfully started process 'Gradle Test Executor 2'
+
+TillTest > addsUp() STANDARD_OUT
+    adding up
+
+TillTest > throwsIt() FAILED
+    java.lang.NullPointerException: Cannot invoke "Object.toString()" because "row" is null
+        at shop.TillTest.throwsIt(TillTest.java:23)
+
+TillTest > isSkipped() SKIPPED
+
+TillTest > isWrong() FAILED
+    org.opentest4j.AssertionFailedError: the sum is wrong ==> expected: <4> but was: <3>
+        at app//org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+        at app//org.junit.jupiter.api.AssertionFailureBuilder.buildAndThrow(AssertionFailureBuilder.java:132)
+        at app//org.junit.jupiter.api.AssertEquals.failNotEqual(AssertEquals.java:197)
+        at app//org.junit.jupiter.api.AssertEquals.assertEquals(AssertEquals.java:150)
+        at app//org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:563)
+        at app//shop.TillTest.isWrong(TillTest.java:17)
+
+4 tests completed, 2 failed, 1 skipped
+Finished generating test XML results (0.004 secs) into: /w/build/test-results/test
+Generating HTML test report...
+Finished generating test html results (0.013 secs) into: /w/build/reports/tests/test
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///w/build/reports/tests/test/index.html
+
+* Try:
+> Run with --scan to get full insights.
+
+BUILD FAILED in 3s
+2 actionable tasks: 1 executed, 1 up-to-date
+Some of the file system contents retained in the virtual file system are on file systems that Gradle doesn't support watching. The relevant state was discarded to ensure changes to these locations are properly detected. You can override this by explicitly enabling file system watching.

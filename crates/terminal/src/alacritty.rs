@@ -1025,20 +1025,27 @@ pub(super) fn content_text_from_row(term: &Term<ZedListener>, row: usize) -> Con
             AlacPoint::new(Line(last), term.last_column()),
         )
     };
-    let (text, resume_offset, resume) = if start < resume_at {
-        let mut text = text_between(start, resume_at - 1);
-        text.push('\n');
-        let resume_offset = text.len();
-        text.push_str(&text_between(resume_at, bottommost));
-        (text, resume_offset, resume_at)
-    } else {
-        (text_between(start, bottommost), 0, start)
-    };
+    let resume = resume_at.max(start);
+    let screen = find_logical_line_start(grid, 0, topmost).max(resume);
+    let mut text = String::new();
+    let mut offsets = [0, 0];
+    let mut from = start;
+    for (offset, until) in offsets.iter_mut().zip([resume, screen]) {
+        if from < until {
+            text.push_str(&text_between(from, until - 1));
+            text.push('\n');
+        }
+        *offset = text.len();
+        from = until;
+    }
+    text.push_str(&text_between(from, bottommost));
+    let [resume_offset, screen_offset] = offsets;
     ContentFromRow {
         text,
         first_row: (start - topmost) as usize,
         resume_row: (resume - topmost) as usize,
         resume_offset,
+        screen_offset,
     }
 }
 

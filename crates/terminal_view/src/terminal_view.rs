@@ -997,6 +997,10 @@ impl TerminalView {
         &self.terminal
     }
 
+    pub fn workspace(&self) -> &WeakEntity<Workspace> {
+        &self.workspace
+    }
+
     ///Attempt to paste the clipboard into the terminal
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         self.terminal.update(cx, |term, _| term.copy(None));
@@ -1198,7 +1202,7 @@ impl TerminalView {
         dispatch_context
     }
 
-    fn set_terminal(
+    pub fn set_terminal(
         &mut self,
         terminal: Entity<Terminal>,
         window: &mut Window,
@@ -1208,6 +1212,7 @@ impl TerminalView {
             subscribe_for_terminal_events(&terminal, self.workspace.clone(), window, cx);
         self.task_was_running = task_is_running(terminal.read(cx));
         self.terminal = terminal;
+        cx.notify();
     }
 
     fn rerun_button(&self, task: &TaskState) -> Option<IconButton> {

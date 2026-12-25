@@ -1,0 +1,54 @@
+EEEsF.F
+======================================================================
+ERROR: test_broken (unittest.loader._FailedTest.test_broken)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: test_broken
+Traceback (most recent call last):
+  File "/usr/lib/python3.11/unittest/loader.py", line 407, in _find_test_path
+    module = self._get_module_from_name(name)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.11/unittest/loader.py", line 350, in _get_module_from_name
+    __import__(name)
+  File "/w/test_broken.py", line 1, in <module>
+    import missing
+ModuleNotFoundError: No module named 'missing'
+
+
+======================================================================
+ERROR: setUpClass (test_till.ShelfTest)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/w/test_till.py", line 32, in setUpClass
+    raise RuntimeError("no shelf")
+RuntimeError: no shelf
+
+======================================================================
+ERROR: test_raises (test_till.TillTest.test_raises)
+Has a line about itself.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/w/test_till.py", line 17, in test_raises
+    {}["row"]
+    ~~^^^^^^^
+KeyError: 'row'
+
+======================================================================
+FAIL: test_table (test_till.TillTest.test_table) (want=1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/w/test_till.py", line 26, in test_table
+    self.assertEqual(total([]), want)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_wrong (test_till.TillTest.test_wrong)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/w/test_till.py", line 13, in test_wrong
+    self.assertEqual(total([1, 2]), 4, "the sum is wrong")
+AssertionError: 3 != 4 : the sum is wrong
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.001s
+
+FAILED (failures=2, errors=3, skipped=1)
