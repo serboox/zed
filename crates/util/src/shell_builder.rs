@@ -405,6 +405,50 @@ mod test {
         );
     }
 
+    /// Tasks that come with a language write their arguments for the shell, as in
+    /// `-run \^TestTill\$` and `"$ZED_FILE"`, and so may anybody in `tasks.json`.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test may block")]
+    fn an_argument_that_is_written_for_the_shell_is_not_quoted_twice() {
+        for (written, read) in [
+            (r"\^TestTill\$", "^TestTill$"),
+            (r"\^TestTill\$/\^a_b\$", "^TestTill$/^a_b$"),
+            ("\"/a b/c.py\"", "/a b/c.py"),
+            ("'one two'", "one two"),
+            ("--name=\"one two\"", "--name=one two"),
+            (r"one\ two", "one two"),
+            // And those that are not.
+            ("-v", "-v"),
+            ("", ""),
+            ("one two", "one two"),
+            ("^TestTill$", "^TestTill$"),
+            ("say \"hi\" there", "say \"hi\" there"),
+            (r"a\.b\d", r"a\.b\d"),
+            ("it's", "it's"),
+            ("a;b|c&d", "a;b|c&d"),
+            ("*.go", "*.go"),
+            ("=ls", "=ls"),
+            ("trailing\\", "trailing\\"),
+            ("$FORK_TEST_VARIABLE/x", "a  b/x"),
+        ] {
+            let shell = Shell::Program("sh".to_owned());
+            let (program, args) = ShellBuilder::new(&shell, false)
+                .non_interactive()
+                .build_no_quote(Some("printf '[%s]'".into()), &[written.to_string()]);
+            let output = std::process::Command::new(program)
+                .args(&args)
+                .env("FORK_TEST_VARIABLE", "a  b")
+                .output()
+                .expect("the shell runs");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("[{read}]"),
+                "{written} is run as {args:?}"
+            );
+        }
+    }
+
     #[test]
     fn does_not_quote_sole_command_only() {
         let shell = Shell::Program("fish".to_owned());

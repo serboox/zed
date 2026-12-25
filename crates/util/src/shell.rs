@@ -193,6 +193,32 @@ impl fmt::Display for ShellKind {
     }
 }
 
+/// Whether an argument is one word for the shell as it stands, quoted or escaped where that is
+/// needed. The tasks of a language are written so: `-run \^TestTill\$`, `"$ZED_FILE"`.
+fn is_written_for_the_shell(argument: &str) -> bool {
+    const SPECIAL: &str = " \t\n|&;<>()$`\\\"'*?[]{}#~=%!^";
+    let mut letters = argument.chars();
+    while let Some(letter) = letters.next() {
+        match letter {
+            // Before any other letter it is meant for the program, as in a regular expression.
+            '\\' if letters.next().is_some_and(|next| SPECIAL.contains(next)) => {}
+            '\'' if letters.any(|letter| letter == '\'') => {}
+            '"' => loop {
+                match letters.next() {
+                    Some('"') => break,
+                    Some('\\') if letters.next().is_some() => {}
+                    Some('`' | '\\') | None => return false,
+                    Some(_) => {}
+                }
+            },
+            '=' if !argument.starts_with('=') => {}
+            letter if SPECIAL.contains(letter) => return false,
+            _ => {}
+        }
+    }
+    !argument.is_empty()
+}
+
 impl ShellKind {
     pub fn system() -> Self {
         Self::new(&get_system_shell(), cfg!(windows))
@@ -282,6 +308,9 @@ impl ShellKind {
     pub fn one_argument(self, input: &str) -> String {
         match self {
             Self::Posix | Self::Fish | Self::Csh | Self::Tcsh | Self::Rc | Self::Elvish => {
+                if is_written_for_the_shell(input) {
+                    return input.to_owned();
+                }
                 let escaped = input
                     .replace('\\', "\\\\")
                     .replace('"', "\\\"")
