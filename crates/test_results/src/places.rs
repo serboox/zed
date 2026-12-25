@@ -1,10 +1,13 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fs::Fs;
+use fs::{Fs, MTime, RemoveOptions};
 use gpui::App;
+
 use project::Project;
+use util::ResultExt as _;
 use util::paths::normalize_lexically;
 use worktree::Snapshot;
 
@@ -48,6 +51,14 @@ impl Wanted {
             ways,
             directory: directory.map(Path::to_path_buf),
         })
+    }
+
+    /// A source file by its path, as a tool that was run in a directory writes it.
+    pub(crate) fn source(path: &str, directory: Option<&Path>) -> Self {
+        Self {
+            ways: vec![PathBuf::from(path)],
+            directory: directory.map(Path::to_path_buf),
+        }
     }
 
     fn file_meant<'a>(&self, roots: &[&Path], files: &'a [PathBuf]) -> Option<&'a PathBuf> {
@@ -104,6 +115,47 @@ impl Wanted {
     }
 }
 
+/// `example.com/shop`, and where it lies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModuleOfGo {
+    pub(crate) name: String,
+    pub(crate) directory: PathBuf,
+}
+
+fn name_of_a_module(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim);
+    let name = lines.find_map(|line| line.strip_prefix("module "))?;
+    let name = name.split("//").next()?.trim();
+    Some(name.trim_matches('"').to_string())
+}
+
+/// Where a file lies that Go calls `example.com/shop/till/till.go`. A project may have several
+/// copies of a module, and the one that is nearest to where the tests were run is meant.
+pub(crate) fn file_of_a_module(
+    name: &str,
+    modules: &[ModuleOfGo],
+    directory: Option<&Path>,
+) -> Option<PathBuf> {
+    let in_common = |other: &Path| {
+        let directory = directory.into_iter().flat_map(Path::components);
+        let both = other.components().zip(directory);
+        both.take_while(|(one, other)| one == other).count()
+    };
+    let known = modules.iter().filter_map(|module| {
+        let rest = name.strip_prefix(&module.name)?.strip_prefix('/')?;
+        Some((module, rest))
+    });
+    let (module, rest) = known.max_by_key(|(module, _)| {
+        let depth = module.directory.components().count();
+        (
+            module.name.len(),
+            in_common(&module.directory),
+            Reverse(depth),
+        )
+    })?;
+    Some(module.directory.join(rest))
+}
+
 /// The files of a project, to be found by what a test tool calls them.
 pub(crate) struct Places {
     worktrees: Vec<Snapshot>,
@@ -125,6 +177,9 @@ impl Places {
 
     /// Goes through the project once, however many are looked for.
     pub(crate) async fn find(&self, wanted: HashSet<Wanted>) -> HashMap<Wanted, PathBuf> {
+        if wanted.is_empty() {
+            return HashMap::new();
+        }
         let names: HashSet<&str> = wanted
             .iter()
             .flat_map(|wanted| &wanted.ways)
@@ -177,6 +232,57 @@ impl Places {
 
     pub(crate) async fn text_of(&self, path: &Path) -> anyhow::Result<String> {
         self.fs.load(path).await
+    }
+
+    pub(crate) async fn written(&self, path: &Path) -> Option<MTime> {
+        let metadata = self.fs.metadata(path).await.log_err()??;
+        Some(metadata.mtime)
+    }
+
+    /// What the project calls a directory, which a shell may name by another path: the project
+    /// may have been opened by a symbolic link.
+    pub(crate) async fn as_in_the_project(&self, directory: &Path) -> Option<PathBuf> {
+        if self.has(directory) {
+            return Some(directory.to_path_buf());
+        }
+        for worktree in &self.worktrees {
+            let root = worktree.abs_path();
+            if let Ok(real) = self.fs.canonicalize(root).await
+                && let Ok(rest) = directory.strip_prefix(&real)
+            {
+                return Some(root.join(rest));
+            }
+        }
+        None
+    }
+
+    /// The modules of Go in the project, and the one around a directory, which the project may
+    /// ignore.
+    pub(crate) async fn modules_of_go(&self, directory: Option<&Path>) -> Vec<ModuleOfGo> {
+        let around = directory.into_iter().flat_map(Path::ancestors);
+        let mut directories: HashSet<PathBuf> = around.map(Path::to_path_buf).collect();
+        for worktree in &self.worktrees {
+            for entry in worktree.files(true, 0) {
+                if entry.path.file_name() == Some("go.mod") {
+                    let path = worktree.absolutize(&entry.path);
+                    directories.extend(path.parent().map(Path::to_path_buf));
+                }
+            }
+        }
+        let mut modules = Vec::new();
+        for directory in directories {
+            // Most directories above are not those of a module.
+            if let Ok(text) = self.fs.load(&directory.join("go.mod")).await
+                && let Some(name) = name_of_a_module(&text)
+            {
+                modules.push(ModuleOfGo { name, directory });
+            }
+        }
+        modules
+    }
+
+    pub(crate) async fn remove(&self, path: &Path) -> anyhow::Result<()> {
+        self.fs.remove_file(path, RemoveOptions::default()).await
     }
 }
 
@@ -250,6 +356,53 @@ mod tests {
             meant(&broken, &["/shop/a/a.go"]).as_deref(),
             Some("/shop/a/a.go")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_go_is_found_by_its_module() {
+        let module = |name: &str, directory: &str| ModuleOfGo {
+            name: name.to_string(),
+            directory: PathBuf::from(directory),
+        };
+        let modules = [
+            module("example.com/shop", "/shop/worktrees/fix"),
+            module("example.com/shop", "/shop"),
+            module("example.com/shop/tools", "/shop/tools"),
+            module("example.com/shop/tools", "/shop/worktrees/fix/tools"),
+        ];
+        let found = |name: &str, from: &str| {
+            let from = Some(from).filter(|from| !from.is_empty());
+            let path = file_of_a_module(name, &modules, from.map(Path::new))?;
+            Some(path.to_string_lossy().into_owned())
+        };
+        for (name, from, path) in [
+            ("till/till.go", "/shop/till", "/shop/till/till.go"),
+            ("main.go", "", "/shop/main.go"),
+            // A branch that is checked out inside of the project has a copy of each file.
+            (
+                "till/till.go",
+                "/shop/worktrees/fix/till",
+                "/shop/worktrees/fix/till/till.go",
+            ),
+            ("tools/a.go", "/shop", "/shop/tools/a.go"),
+            (
+                "tools/a.go",
+                "/shop/worktrees/fix",
+                "/shop/worktrees/fix/tools/a.go",
+            ),
+        ] {
+            let name = format!("example.com/shop/{name}");
+            assert_eq!(found(&name, from).as_deref(), Some(path), "{name}, {from}");
+        }
+        assert_eq!(found("example.com/shopping/a.go", "/shop"), None);
+        assert_eq!(found("example.org/other/a.go", "/shop"), None);
+
+        let text = "// The shop.\nmodule example.com/shop // Deprecated: closed\n\ngo 1.27\n";
+        assert_eq!(name_of_a_module(text).as_deref(), Some("example.com/shop"));
+        let quoted = name_of_a_module("module \"example.com/shop\"\r\n");
+        assert_eq!(quoted.as_deref(), Some("example.com/shop"));
+        assert_eq!(name_of_a_module("go 1.27\n"), None);
     }
 
     #[cfg(unix)]

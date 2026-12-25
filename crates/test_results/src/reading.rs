@@ -239,7 +239,7 @@ fn beginning_of_a_run(line: &str) -> Option<(Tool, bool)> {
             false,
         ),
         (
-            r"^running \d+ tests?$|^\s+Running \S.* \(.*-[0-9a-f]{16}(\.exe)?\)$",
+            r"^running \d+ tests?$|^\s+Running \S.* \(.*-[0-9a-f]{16}(\.exe)?\)$|^\s+Doc-tests \S+$",
             Tool::Cargo,
             false,
         ),
@@ -845,17 +845,32 @@ fn say_where_rust_panicked(test: &mut Test) {
         let found = PANICKED.captures(line)?;
         Some((at, place(group(&found, "file"), group(&found, "line"))))
     });
-    let Some((at, place)) = found else {
-        return;
-    };
-    let said: Vec<&str> = test.output[at + 1..]
-        .iter()
-        .map(|line| line.trim())
-        .take_while(|line| !line.starts_with("note: ") && !line.is_empty())
-        .take(4)
-        .collect();
-    test.message = said.join(" ");
-    test.place = place;
+    if let Some((at, place)) = found {
+        let said: Vec<&str> = test.output[at + 1..]
+            .iter()
+            .map(|line| line.trim())
+            .take_while(|line| !line.starts_with("note: ") && !line.is_empty())
+            .take(4)
+            .collect();
+        test.message = said.join(" ");
+        test.place = place;
+    }
+    // The file that it panics in is a temporary one.
+    if let Some((file, line)) = example_of_rust(&test.name) {
+        test.place = place(file, line);
+        if test.message.is_empty() {
+            let error = test.output.iter().find(|line| line.starts_with("error"));
+            test.message = error.cloned().unwrap_or_default();
+        }
+    }
+}
+
+/// The file and the line of `src/lib.rs - shop::total (line 5)`, which is an example in the
+/// documentation.
+pub(crate) fn example_of_rust(name: &str) -> Option<(&str, &str)> {
+    let (file, rest) = name.split_once(" - ")?;
+    let (_, line) = rest.split_once("(line ")?;
+    Some((file, line.split_once(')')?.0))
 }
 
 #[derive(Default, Clone)]
@@ -1533,10 +1548,17 @@ mod tests {
                     "till::tests::panics",
                     "index out of bounds: the len is 0 but the index is 3",
                     "src/till.rs:27".to_string()
+                ),
+                (
+                    "shop (examples)",
+                    "src/lib.rs - documented (line 5)",
+                    "assertion `left == right` failed left: 1 right: 2",
+                    "src/lib.rs:5".to_string()
                 )
             ]
         );
-        assert_eq!(report.counts, counts(2, 1, 2));
+        assert_eq!(report.counts, counts(3, 1, 2));
+
         assert!(
             report
                 .tests()
@@ -1546,14 +1568,37 @@ mod tests {
         let report = read(include_str!("samples/nextest.txt"));
         assert_eq!(
             failures(&report),
+            [
+                (
+                    "shop",
+                    "till::tests::panics",
+                    "index out of bounds: the len is 0 but the index is 3",
+                    "src/till.rs:27".to_string()
+                ),
+                (
+                    "shop",
+                    "till::tests::is_wrong",
+                    message,
+                    "src/till.rs:21".to_string()
+                )
+            ]
+        );
+        assert_eq!(report.counts, counts(2, 1, 2));
+
+        // An example that does not even compile.
+        let report = read(
+            "   Doc-tests shop\n\nrunning 1 test\ntest src/lib.rs - (line 3) ... FAILED\n\nfailures:\n\n---- src/lib.rs - (line 3) stdout ----\nerror[E0425]: cannot find function `total` in this scope\n --> src/lib.rs:4:1\n  |\nerror: aborting due to 1 previous error\n\nCouldn't compile the test.\n\nfailures:\n    src/lib.rs - (line 3)\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s\n",
+        );
+        let message = "error[E0425]: cannot find function `total` in this scope";
+        assert_eq!(
+            failures(&report),
             [(
-                "shop",
-                "till::tests::is_wrong",
+                "shop (examples)",
+                "src/lib.rs - (line 3)",
                 message,
-                "src/till.rs:21".to_string()
+                "src/lib.rs:3".to_string()
             )]
         );
-        assert_eq!(report.counts, counts(1, 1, 2));
     }
 
     #[test]
@@ -1774,7 +1819,8 @@ mod tests {
         assert_eq!(number(&output), 1);
         for run in 2..4 {
             output.read(include_str!("samples/cargo.txt"));
-            assert_eq!(told(&output), (Tool::Cargo, counts(2, 1, 2)));
+            assert_eq!(told(&output), (Tool::Cargo, counts(3, 1, 2)));
+
             assert_eq!(number(&output), run);
         }
         let mut output = output.anew(Some(7));

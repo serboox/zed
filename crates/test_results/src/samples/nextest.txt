@@ -1,28 +1,52 @@
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
-------------
- Nextest run ID 1f2e3d4c-5b6a-7980-0a1b-2c3d4e5f6071 with nextest profile: default
-    Starting 3 tests across 2 binaries (1 test skipped)
-        PASS [   0.004s] (1/3) shop till::tests::adds_up
-        FAIL [   0.005s] (2/3) shop till::tests::is_wrong
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+────────────
+ Nextest run ID f6d4befa-f755-47e4-85dd-a6565e9c7703 with nextest profile: default
+    Starting 4 tests across 2 binaries (1 test skipped)
+        PASS [   0.006s] (1/4) shop till::tests::adds_up
+        PASS [   0.006s] (2/4) shop::opening it_opens
+        FAIL [   0.006s] (3/4) shop till::tests::panics
   stdout ───
 
     running 1 test
-    test till::tests::is_wrong ... FAILED
+    test till::tests::panics ... FAILED
 
     failures:
+
+    failures:
+        till::tests::panics
 
     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
 
   stderr ───
 
-    thread 'till::tests::is_wrong' (4172) panicked at src/till.rs:21:9:
+    thread 'till::tests::panics' (1496) panicked at src/till.rs:27:21:
+    index out of bounds: the len is 0 but the index is 3
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.006s] (4/4) shop till::tests::is_wrong
+  stdout ───
+
+    running 1 test
+    about to fail
+    test till::tests::is_wrong ... FAILED
+
+    failures:
+
+    failures:
+        till::tests::is_wrong
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'till::tests::is_wrong' (1495) panicked at src/till.rs:21:9:
     assertion `left == right` failed: the sum is wrong
       left: 3
      right: 4
     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
-        PASS [   0.004s] (3/3) shop::opening it_opens
-------------
-     Summary [   0.006s] 3 tests run: 2 passed, 1 failed, 1 skipped
-        FAIL [   0.005s] (2/3) shop till::tests::is_wrong
+────────────
+     Summary [   0.007s] 4 tests run: 2 passed, 2 failed, 1 skipped
+        FAIL [   0.006s] (3/4) shop till::tests::panics
+        FAIL [   0.006s] (4/4) shop till::tests::is_wrong
 error: test run failed

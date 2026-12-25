@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 
 use gpui::{App, Context, Window};
 use project::{Project, TaskSourceKind};
-use task::{ShellKind, TaskContext, TaskId, TaskTemplate};
+use task::{ResolvedTask, ShellKind, TaskContext, TaskId, TaskTemplate};
 use workspace::Workspace;
+use workspace::notifications::NotifyResultExt as _;
 
-use crate::RerunFailed;
 use crate::command_line::{CommandLine, Word};
-use crate::reading::{is_about_no_test, without_the_row};
+use crate::reading::{example_of_rust, is_about_no_test, without_the_row};
 use crate::report::{Test, Tool};
-use crate::runs::{Results, runs_of};
+use crate::results_picker::{NOTHING_WAS_RUN, tell};
+use crate::runs::{AwaitedReport, Results, runs_of};
+use crate::{RerunFailed, RunWithCoverage};
 
 pub(crate) fn rerun_failed(
     workspace: &mut Workspace,
@@ -23,12 +25,58 @@ pub(crate) fn rerun_failed(
     let Some(results) = runs.read(cx).latest().cloned() else {
         return;
     };
-    let Some(line) = line_for(&results, shell_of(workspace.project().read(cx), cx)) else {
+    let line = line_for(&results, shell_of(workspace.project().read(cx), cx));
+    let Some(task) = line.and_then(|line| task_for(&results, "Failed tests", line)) else {
         return;
     };
+    runs.update(cx, |runs, _| {
+        runs.will_run_again(task.id.clone(), results.summary.clone())
+    });
+    workspace.schedule_resolved_task(TaskSourceKind::UserInput, task, false, window, cx);
+}
+
+pub(crate) fn run_with_coverage(
+    workspace: &mut Workspace,
+    _: &RunWithCoverage,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let runs = runs_of(&cx.entity(), cx);
+    let Some(results) = runs.read(cx).latest().cloned() else {
+        tell::<RunWithCoverage>(workspace, NOTHING_WAS_RUN, cx);
+        return;
+    };
+    let project = workspace.project().read(cx);
+    if !can_be_covered(&results, project) {
+        let told = "How to take the coverage of these tests is not known";
+        tell::<RunWithCoverage>(workspace, told, cx);
+        return;
+    }
+    let shell = shell_of(project, cx);
+    let directory = runs.update(cx, |runs, _| runs.directory_for_a_report());
+    let Some(directory) = directory.notify_err(workspace, cx) else {
+        return;
+    };
+    let Some((line, file)) = line_with_coverage(&results, shell, &directory) else {
+        return;
+    };
+    let Some(task) = task_for(&results, "Tests with coverage", line) else {
+        return;
+    };
+    let report = AwaitedReport {
+        task: task.id.clone(),
+        file,
+        instead_of: results.instead_of.or(results.task),
+    };
+    runs.update(cx, |runs, _| runs.wait_for_a_report(report));
+    workspace.schedule_resolved_task(TaskSourceKind::UserInput, task, false, window, cx);
+}
+
+/// A task that runs a line where the tests were run, with the same environment.
+fn task_for(results: &Results, label: &str, line: String) -> Option<ResolvedTask> {
     let task = results.task.as_deref();
     let template = TaskTemplate {
-        label: "Failed tests".to_string(),
+        label: label.to_string(),
         command: "test".to_string(),
         env: task.map(|task| task.env.clone()).unwrap_or_default(),
         env_file: task
@@ -44,9 +92,7 @@ pub(crate) fn rerun_failed(
         cwd: results.directory.clone(),
         ..TaskContext::default()
     };
-    let Some(mut resolved) = template.resolve_task("test_results", &context) else {
-        return;
-    };
+    let mut resolved = template.resolve_task("test_results", &context)?;
     // By the last part of its id a task is told from others of its template, which run in the
     // same tab.
     if let Some((template, _)) = resolved.id.0.rsplit_once('_') {
@@ -56,10 +102,7 @@ pub(crate) fn rerun_failed(
     }
     // Not through the template, where a name with `$ZED_FILE` in it would be filled in.
     resolved.resolved.command = Some(line);
-    runs.update(cx, |runs, _| {
-        runs.will_run_again(resolved.id.clone(), results.summary.clone())
-    });
-    workspace.schedule_resolved_task(TaskSourceKind::UserInput, resolved, false, window, cx);
+    Some(resolved)
 }
 
 fn hash_of(line: &str) -> u64 {
@@ -90,19 +133,8 @@ pub(crate) fn line_for(results: &Results, shell: ShellKind) -> Option<String> {
         return None;
     }
     let tool = results.summary.report.tool;
-    let task = results.task.as_deref();
-    let line = task.and_then(CommandLine::of);
-    if line.as_ref().is_some_and(|line| {
-        let mut words = line.commands().flatten();
-        words.any(|word| word.program() == "ssh")
-    }) {
-        // The tests are on another machine, and how they are run there is not to be told
-        // from here.
-        return None;
-    }
-    let original = line
-        .as_ref()
-        .and_then(|line| Original::found_in(line, tool));
+    // The tests of another machine are run there, and how is not to be told from here.
+    let original = original_of(results, &["ssh"])?;
     let modules_of_python = match (&original, tool) {
         (None, Tool::Unittest) => directory_of_the_modules(results, &failed),
         _ => None,
@@ -147,8 +179,22 @@ pub(crate) fn line_for(results: &Results, shell: ShellKind) -> Option<String> {
             again.add("--");
             let kept = options_in(of_the_tests, &["--test-threads", "--skip", "--format"]);
             again.keep(without(kept, &["exact"], &[]));
-            again.add("--exact");
-            failed.iter().for_each(|test| again.add_name(&test.name));
+            // The name of an example in the documentation is cut where it has a space, so all
+            // examples of the file are run.
+            let has_examples = failed
+                .iter()
+                .any(|test| example_of_rust(&test.name).is_some());
+            if !has_examples {
+                again.add("--exact");
+            }
+            let mut names: Vec<&str> = Vec::new();
+            for test in &failed {
+                let name = example_of_rust(&test.name).map_or(test.name.as_str(), |(file, _)| file);
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            names.iter().for_each(|name| again.add_name(name));
         }
         Tool::Nextest => {
             let kept = options_in(&original.args, NEXTEST_TAKES_A_VALUE);
@@ -161,13 +207,8 @@ pub(crate) fn line_for(results: &Results, shell: ShellKind) -> Option<String> {
             if is_the_bare_tool {
                 again.add("run");
             }
-            let args = match original.args.as_slice() {
-                [first, rest @ ..] if matches!(first.read.as_str(), "watch" | "dev") => rest,
-                args => args,
-            };
-            let options = options_in(args, SCRIPT_TAKES_A_VALUE);
-            let choice = &["t", "testNamePattern"];
-            again.keep(without(options, &["w", "watch", "changed"], choice));
+            let options = options_in(&original.args, SCRIPT_TAKES_A_VALUE);
+            again.keep(without(options, WATCHES, &["t", "testNamePattern"]));
             again.script(&failed);
         }
         Tool::Jest => {
@@ -227,6 +268,173 @@ pub(crate) fn line_for(results: &Results, shell: ShellKind) -> Option<String> {
         }
     }
     again.is_quoted.then(|| again.words.join(" "))
+}
+
+/// The command of a task that ran the tests, if the tool is found in it. Nothing at all where
+/// it runs them through one of some programs.
+fn original_of(results: &Results, elsewhere: &[&str]) -> Option<Option<Original>> {
+    let task = results.instead_of.as_deref().or(results.task.as_deref());
+    let Some(line) = task.and_then(CommandLine::of) else {
+        return Some(None);
+    };
+    let mut words = line.commands().flatten();
+    if words.any(|word| elsewhere.contains(&word.program())) {
+        return None;
+    }
+    Some(Original::found_in(&line, results.summary.report.tool))
+}
+
+pub(crate) fn can_be_covered(results: &Results, project: &Project) -> bool {
+    // Whatever the shell, there is a line for it or there is none.
+    let line = line_with_coverage(results, ShellKind::Posix, Path::new(""));
+    project.is_local() && line.is_some()
+}
+
+/// The line that runs the tests of a run once more, all of them, and has the tool write which
+/// lines they have run; with the file that it writes.
+fn line_with_coverage(
+    results: &Results,
+    shell: ShellKind,
+    directory: &Path,
+) -> Option<(String, PathBuf)> {
+    // What is written inside of a container is not to be read here.
+    let elsewhere = &["ssh", "docker", "podman", "nerdctl", "kubectl"];
+    let tool = results.summary.report.tool;
+    let original = original_of(results, elsewhere)?;
+    let is_known = original.is_some();
+    let original = original.or_else(|| Original::usual(tool))?;
+    let is_the_bare_tool = original.head.ends_with("vitest");
+    let head = match tool {
+        Tool::Cargo | Tool::Nextest => counted_by_llvm(&original.head, tool)?,
+        _ => original.head,
+    };
+    let mut again = Again {
+        words: vec![head],
+        shell,
+        is_quoted: true,
+    };
+    let (profile, report) = (directory.join("cover.out"), directory.join("lcov.info"));
+    let to_the_profile = format!("-coverprofile={}", profile.display());
+    let file = match tool {
+        Tool::Go => {
+            again.add(&to_the_profile);
+            let args = original.args.iter().collect();
+            again.keep(without(args, &[], &["coverprofile"]));
+            if !is_known {
+                again.add("./...");
+            }
+            profile
+        }
+        Tool::Gotestsum => {
+            let (own, of_go) = parted(&original.args);
+            again.keep(own.iter().collect());
+            again.add("--");
+            again.add(&to_the_profile);
+            again.keep(without(of_go.iter().collect(), &[], &["coverprofile"]));
+            // It runs all packages only as long as nothing is said behind the dashes.
+            let names_packages = own.iter().any(|arg| arg.read.starts_with("--packages"));
+            if of_go.is_empty() && !names_packages {
+                again.add("./...");
+            }
+            profile
+        }
+        Tool::Pytest => {
+            let names_the_source =
+                |arg: &Word| arg.read.starts_with("--cov=") || arg.read == "--cov";
+            if !original.args.iter().any(names_the_source) {
+                again.add("--cov");
+            }
+            again.add(&format!("--cov-report=lcov:{}", report.display()));
+            let args = original.args.iter().collect();
+            again.keep(without(args, &["no-cov"], &["cov-report"]));
+            report
+        }
+        Tool::Vitest => {
+            if is_the_bare_tool {
+                again.add("run");
+            }
+            again.add("--coverage.enabled");
+            again.add("--coverage.reportOnFailure");
+            again.add("--coverage.reporter=lcovonly");
+            again.add(&format!(
+                "--coverage.reportsDirectory={}",
+                directory.display()
+            ));
+            let of_the_coverage = &[
+                "coverage",
+                "no-coverage",
+                "coverage.enabled",
+                "coverage.reportOnFailure",
+            ];
+            let flags = [WATCHES, of_the_coverage].concat();
+            let where_to = &["coverage.reporter", "coverage.reportsDirectory"];
+            again.keep(without(without_watching(&original.args), &flags, where_to));
+            report
+        }
+        Tool::Jest => {
+            again.add("--coverage");
+            again.add("--coverageReporters=lcovonly");
+            again.add(&format!("--coverageDirectory={}", directory.display()));
+            let args = original.args.iter().collect();
+            let flags = &["watch", "watchAll", "coverage", "no-coverage"];
+            let where_to = &["coverageReporters", "coverageDirectory"];
+            again.keep(without(args, flags, where_to));
+            report
+        }
+        Tool::Cargo | Tool::Nextest => {
+            // Without it there is no report when a test has failed.
+            again.add("--ignore-run-fail");
+            again.add("--lcov");
+            again.add("--output-path");
+            again.add(&report.to_string_lossy());
+            let args = original.args.iter().collect();
+            let not_known_there = &["target-dir", "message-format"];
+            again.keep(without(args, &["no-fail-fast"], not_known_there));
+            report
+        }
+        Tool::Unittest | Tool::Django | Tool::Gradle | Tool::Maven | Tool::GoogleTest => {
+            return None;
+        }
+    };
+    let line = again.is_quoted.then(|| again.words.join(" "))?;
+    Some((line, file))
+}
+
+/// `cargo +nightly llvm-cov test` instead of `cargo +nightly test`.
+fn counted_by_llvm(head: &str, tool: Tool) -> Option<String> {
+    let (words_of_the_tool, command) = match tool {
+        Tool::Nextest => (2, "nextest"),
+        _ => (1, "test"),
+    };
+    let mut cargo = head.trim_end();
+    for _ in 0..words_of_the_tool {
+        cargo = cargo.rsplit_once(char::is_whitespace)?.0.trim_end();
+    }
+    Some(format!("{cargo} llvm-cov {command}"))
+}
+
+/// What has to be installed for the coverage, which the tool itself says when it is not.
+pub(crate) fn needed_for_the_coverage(tool: Tool) -> Option<&'static str> {
+    match tool {
+        Tool::Pytest => Some("Needs pytest-cov"),
+        Tool::Vitest => Some("Needs @vitest/coverage-v8 or @vitest/coverage-istanbul"),
+        Tool::Cargo | Tool::Nextest => {
+            Some("Needs cargo-llvm-cov, which builds everything once more for itself")
+        }
+        _ => None,
+    }
+}
+
+/// The options that keep Vitest running.
+const WATCHES: &[&str] = &["w", "watch", "changed"];
+
+/// `vitest watch` and `vitest dev` do not end.
+fn without_watching(args: &[Word]) -> Vec<&Word> {
+    let args = match args {
+        [first, rest @ ..] if matches!(first.read.as_str(), "watch" | "dev") => rest,
+        args => args,
+    };
+    args.iter().collect()
 }
 
 /// A command that runs tests, parted behind the name of the tool.
@@ -379,11 +587,9 @@ impl Again {
 
     fn go(&mut self, args: &[Word], failed: &[&Test], packages: Vec<String>) {
         let options = options_in(args, GO_TAKES_A_VALUE);
-        self.keep(without(
-            options,
-            &[],
-            &["run", "skip", "bench", "list", "fuzz"],
-        ));
+        // A profile of the failed tests alone would take the place of a whole one.
+        let left_out = ["run", "skip", "bench", "list", "fuzz", "coverprofile"];
+        self.keep(without(options, &[], &left_out));
         let mut names: Vec<&str> = Vec::new();
         for test in failed {
             // Rows of several tables cannot be named together, but the tests that have them
@@ -714,6 +920,10 @@ mod tests {
     }
 
     fn again_in(directory: &str, text: &str, original: Option<&str>) -> Option<String> {
+        line_for(&results_in(directory, text, original), ShellKind::Posix)
+    }
+
+    fn results_in(directory: &str, text: &str, original: Option<&str>) -> Results {
         let mut output = TestOutput::default();
         output.read(text);
         // As the terminal keeps it.
@@ -724,13 +934,13 @@ mod tests {
                 ..SpawnInTerminal::default()
             })
         });
-        let results = Results {
+        Results {
             summary: Arc::new(output.into_report().expect("a run of tests").summed_up()),
             directory: Some(PathBuf::from(directory)),
             again_of: None,
+            instead_of: None,
             task,
-        };
-        line_for(&results, ShellKind::Posix)
+        }
     }
 
     #[track_caller]
@@ -754,8 +964,8 @@ mod tests {
             ),
             ("go -C backend test ./...", "go -C backend test"),
             (
-                "cd backend && RACE=1 $HOME/.envs/with-env go test -coverprofile \"$HOME/a b\" ./...",
-                "cd backend && RACE=1 $HOME/.envs/with-env go test -coverprofile \"$HOME/a b\"",
+                "cd backend && RACE=1 $HOME/.envs/with-env go test -coverprofile a -o \"$HOME/a b\" ./...",
+                "cd backend && RACE=1 $HOME/.envs/with-env go test -o \"$HOME/a b\"",
             ),
         ] {
             check(text, original, &format!("{head} {chosen}"));
@@ -839,17 +1049,19 @@ mod tests {
     #[test]
     fn only_the_failed_tests_of_rust_are_run_again() {
         let cargo = include_str!("samples/cargo.txt");
-        let chosen = "--exact till::tests::is_wrong till::tests::panics";
+        // One of them is an example in the documentation.
+        let chosen = "till::tests::is_wrong till::tests::panics src/lib.rs";
         assert_eq!(again(cargo, None), Some(format!("cargo test -- {chosen}")));
+        let (without_the_examples, _) = cargo.split_once("   Doc-tests").expect("the examples");
         check(
-            cargo,
+            without_the_examples,
             "cargo +nightly test -p shop --lib old_name -- --nocapture --exact old",
-            &format!("cargo +nightly test -p shop --lib -- --nocapture {chosen}"),
+            "cargo +nightly test -p shop --lib -- --nocapture --exact till::tests::is_wrong till::tests::panics",
         );
         check(
             include_str!("samples/nextest.txt"),
             "cargo nextest run -p shop -E 'test(old)' old",
-            "cargo nextest run -p shop -E 'test(=till::tests::is_wrong)'",
+            "cargo nextest run -p shop -E 'test(=till::tests::panics) + test(=till::tests::is_wrong)'",
         );
     }
 
@@ -912,6 +1124,109 @@ mod tests {
         );
         assert_eq!(again(google, None), None);
         assert_eq!(again(google, Some("make test")), None);
+    }
+
+    #[test]
+    fn all_tests_are_run_once_more_for_the_coverage() {
+        let covered = |text: &str, original: Option<&str>| {
+            let results = results_in("/w", text, original);
+            let directory = Path::new("/tmp/a b");
+            let line = line_with_coverage(&results, ShellKind::Posix, directory);
+            line.map(|(line, file)| (line, file.to_string_lossy().into_owned()))
+        };
+        let go = include_str!("samples/go.txt");
+        let profile = "'-coverprofile=/tmp/a b/cover.out'";
+        for (original, line) in [
+            (None, format!("go test {profile} ./...")),
+            (
+                Some("RACE=1 go test -v -coverprofile old.out -run A ./till"),
+                format!("RACE=1 go test {profile} -v -run A ./till"),
+            ),
+            // This one package, as before.
+            (Some("go test"), format!("go test {profile}")),
+        ] {
+            let file = "/tmp/a b/cover.out".to_string();
+            assert_eq!(covered(go, original), Some((line, file)));
+        }
+        for original in ["ssh far go test", "docker compose exec app go test ./..."] {
+            assert_eq!(covered(go, Some(original)), None, "{original}");
+        }
+        let gotestsum = "FAIL till.TestWrong (0.00s)\n\nDONE 1 tests, 1 failures in 0.1s\n";
+        for (original, expected) in [
+            ("make test", format!("gotestsum -- {profile} ./...")),
+            (
+                "gotestsum -f dots -- -race ./till",
+                format!("gotestsum -f dots -- {profile} -race ./till"),
+            ),
+            (
+                "gotestsum --packages=./till",
+                format!("gotestsum --packages=./till -- {profile}"),
+            ),
+        ] {
+            let (line, _) = covered(gotestsum, Some(original)).expect("a line");
+            assert_eq!(line, expected);
+        }
+        let line = |text: &str, original: &str| {
+            let (line, file) = covered(text, Some(original)).expect("a line");
+            assert_eq!(file, "/tmp/a b/lcov.info");
+            line
+        };
+        assert_eq!(
+            line(include_str!("samples/pytest.txt"), "uv run pytest -q tests"),
+            "uv run pytest --cov '--cov-report=lcov:/tmp/a b/lcov.info' -q tests"
+        );
+        assert_eq!(
+            line(
+                include_str!("samples/pytest.txt"),
+                "pytest --cov=shop --no-cov --cov-report=lcov:/tmp/old --cov-report term"
+            ),
+            "pytest '--cov-report=lcov:/tmp/a b/lcov.info' --cov=shop"
+        );
+        assert_eq!(
+            line(
+                include_str!("samples/vitest.txt"),
+                "npx vitest watch -c a.ts"
+            ),
+            "npx vitest run --coverage.enabled --coverage.reportOnFailure '--coverage.reporter=lcovonly' '--coverage.reportsDirectory=/tmp/a b' -c a.ts"
+        );
+        assert_eq!(
+            line(
+                include_str!("samples/jest.txt"),
+                "npx jest --watch --coverageDirectory out --coverage=false src"
+            ),
+            "npx jest --coverage '--coverageReporters=lcovonly' '--coverageDirectory=/tmp/a b' src"
+        );
+        let options = "--ignore-run-fail --lcov --output-path '/tmp/a b/lcov.info'";
+        let cargo = include_str!("samples/cargo.txt");
+        for (original, expected) in [
+            ("make test", format!("cargo llvm-cov test {options}")),
+            (
+                "RUST_LOG=info cargo +nightly t --no-fail-fast -p shop -- --nocapture",
+                format!(
+                    "RUST_LOG=info cargo +nightly llvm-cov test {options} -p shop -- --nocapture"
+                ),
+            ),
+        ] {
+            assert_eq!(line(cargo, original), expected);
+        }
+        assert_eq!(
+            line(
+                include_str!("samples/nextest.txt"),
+                "cargo nextest run -p shop"
+            ),
+            format!("cargo llvm-cov nextest {options} -p shop")
+        );
+        assert_eq!(covered(include_str!("samples/unittest.txt"), None), None);
+
+        // The next run is made of what was run at first, whatever it is with the coverage.
+        let mut results = results_in("/w", cargo, Some("cargo llvm-cov test --lcov"));
+        let first = results_in("/w", cargo, Some("cargo test -p shop"));
+        results.instead_of = first.task;
+        let (line, _) =
+            line_with_coverage(&results, ShellKind::Posix, Path::new("/tmp/a b")).expect("a line");
+        assert_eq!(line, format!("cargo llvm-cov test {options} -p shop"));
+        let line = line_for(&results, ShellKind::Posix).expect("a line");
+        assert!(line.starts_with("cargo test -p shop -- till::"), "{line}");
     }
 
     #[test]

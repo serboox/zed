@@ -19,9 +19,10 @@ use workspace::{OpenOptions, Workspace};
 use crate::again;
 use crate::places::{Places, Wanted};
 use crate::report::{Outcome, Test, Tool};
-use crate::runs::{Results, TestRuns, runs_of};
+use crate::runs::{Results, TestRuns, marked_row, runs_of};
+
 use crate::status_item::in_words;
-use crate::{ForgetResults, RerunFailed, Show};
+use crate::{ForgetResults, RerunFailed, RunWithCoverage, Show};
 
 pub(crate) fn show(
     workspace: &mut Workspace,
@@ -31,14 +32,7 @@ pub(crate) fn show(
 ) {
     let runs = runs_of(&cx.entity(), cx);
     let Some(results) = runs.read(cx).latest().cloned() else {
-        workspace.show_notification(NotificationId::unique::<Show>(), cx, |cx| {
-            cx.new(|cx| {
-                MessageNotification::new(
-                    "No tests have been run in the terminals of this window yet",
-                    cx,
-                )
-            })
-        });
+        tell::<Show>(workspace, NOTHING_WAS_RUN, cx);
         return;
     };
     let project = workspace.project().clone();
@@ -70,6 +64,20 @@ pub(crate) fn show(
         Picker::uniform_list_with_preview(delegate, preview, window, cx)
             .show_scrollbar(true)
             .reopenable(false, cx)
+    });
+}
+
+pub(crate) const NOTHING_WAS_RUN: &str =
+    "No tests have been run in the terminals of this window yet";
+
+/// Says why an action does nothing.
+pub(crate) fn tell<Action: 'static>(
+    workspace: &mut Workspace,
+    text: &'static str,
+    cx: &mut Context<Workspace>,
+) {
+    workspace.show_notification(NotificationId::unique::<Action>(), cx, |cx| {
+        cx.new(|cx| MessageNotification::new(text, cx))
     });
 }
 
@@ -217,11 +225,11 @@ fn time_of(test: &Test) -> Option<String> {
     }
 }
 
-/// Goes to a line of a file, whether it is open or not.
-fn go_to(
+/// Goes to a row of a file, whether it is open or not.
+pub(crate) fn go_to(
     workspace: WeakEntity<Workspace>,
     path: PathBuf,
-    line: u32,
+    row_in: impl FnOnce(&Buffer, &App) -> u32 + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
@@ -236,8 +244,13 @@ fn go_to(
         let item = opening.await?;
         if let Some(editor) = item.downcast::<Editor>() {
             editor.update_in(cx, |editor, window, cx| {
-                let row = line.saturating_sub(1);
-                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let buffer = editor.buffer().read(cx);
+                let row = buffer
+                    .as_singleton()
+                    .map(|buffer| row_in(buffer.read(cx), cx));
+                let row = row.unwrap_or_default();
+                let snapshot = buffer.snapshot(cx);
+
                 let start = snapshot.clip_point(Point::new(row, 0), language::Bias::Left);
                 editor.go_to_singleton_buffer_point(start, window, cx);
             })?;
@@ -319,7 +332,11 @@ impl PickerDelegate for ResultsDelegate {
             let Some((path, line)) = stopped.await.or(declared) else {
                 anyhow::bail!("The line of {name} was not found in this project");
             };
-            cx.update(|window, cx| go_to(workspace, path, line, window, cx))?
+            // The file may have been edited since.
+            let row_in = move |buffer: &Buffer, _: &App| {
+                marked_row(buffer, &name).unwrap_or(line.saturating_sub(1))
+            };
+            cx.update(|window, cx| go_to(workspace, path, row_in, window, cx))?
                 .await
         })
         .detach_and_prompt_err("Failed to go to the test", window, cx, |error, _, _| {
@@ -436,6 +453,25 @@ impl PickerDelegate for ResultsDelegate {
                 cx.emit(DismissEvent);
                 runs.update(cx, |runs, cx| runs.forget_the_results(cx));
             }));
+        let can_be_covered = again::can_be_covered(&self.results, self.project.read(cx));
+        let needed = again::needed_for_the_coverage(self.results.summary.report.tool);
+        let with_coverage = can_be_covered.then(|| {
+            Button::new("run-with-coverage", "With Coverage")
+                .style(cyberpunk::Rank::Neutral.style())
+                .tooltip(move |_, cx| {
+                    let title = "Run the Tests and Mark the Lines They Run";
+                    match needed {
+                        Some(needed) => {
+                            ui::Tooltip::with_meta(title, Some(&RunWithCoverage), needed, cx)
+                        }
+                        None => ui::Tooltip::for_action(title, &RunWithCoverage, cx),
+                    }
+                })
+                .on_click(cx.listener(|_, _, window, cx| {
+                    cx.emit(DismissEvent);
+                    window.dispatch_action(Box::new(RunWithCoverage), cx);
+                }))
+        });
         // Whatever the shell, there is a line for it or there is none.
         let rerun_failed = again::line_for(&self.results, ShellKind::Posix).map(|_| {
             Button::new("rerun-failed-tests", "Rerun Failed")
@@ -465,6 +501,7 @@ impl PickerDelegate for ResultsDelegate {
                         .flex_none()
                         .gap_1()
                         .child(forget)
+                        .children(with_coverage)
                         .children(rerun_all)
                         .children(rerun_failed),
                 )

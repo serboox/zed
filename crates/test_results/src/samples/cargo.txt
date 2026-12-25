@@ -1,10 +1,10 @@
    Compiling shop v0.1.0 (/w)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.52s
-     Running unittests src/lib.rs (target/debug/deps/shop-1f2e3d4c5b6a7980)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.25s
+     Running unittests src/lib.rs (target/debug/build/shop/8be36ca021b9a03c/out/shop-8be36ca021b9a03c)
 
 running 4 tests
-test till::tests::adds_up ... ok
 test till::tests::is_skipped ... ignored, not today
+test till::tests::adds_up ... ok
 test till::tests::is_wrong ... FAILED
 test till::tests::panics ... FAILED
 
@@ -13,7 +13,7 @@ failures:
 ---- till::tests::is_wrong stdout ----
 about to fail
 
-thread 'till::tests::is_wrong' (4172) panicked at src/till.rs:21:9:
+thread 'till::tests::is_wrong' (1407) panicked at src/till.rs:21:9:
 assertion `left == right` failed: the sum is wrong
   left: 3
  right: 4
@@ -21,7 +21,7 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 ---- till::tests::panics stdout ----
 
-thread 'till::tests::panics' (4173) panicked at src/till.rs:27:23:
+thread 'till::tests::panics' (1408) panicked at src/till.rs:27:21:
 index out of bounds: the len is 0 but the index is 3
 
 
@@ -32,7 +32,7 @@ failures:
 test result: FAILED. 1 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 error: test failed, to rerun pass `--lib`
-     Running tests/opening.rs (target/debug/deps/opening-0a1b2c3d4e5f6071)
+     Running tests/opening.rs (target/debug/build/shop/9b05fd7b1f41977f/out/opening-9b05fd7b1f41977f)
 
 running 1 test
 test it_opens ... ok
@@ -41,6 +41,31 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
    Doc-tests shop
 
-running 0 tests
+running 1 test
+test src/lib.rs - documented (line 5) ... FAILED
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+failures:
+
+---- src/lib.rs - documented (line 5) stdout ----
+Test executable failed (exit status: 101).
+
+stderr:
+
+thread 'main' (1446) panicked at /tmp/rustdoctestPr3CMV/doctest_bundle_2024.rs:6:1:
+assertion `left == right` failed
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+
+failures:
+    src/lib.rs - documented (line 5)
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.20s; merged doctests compilation took 0.19s
+error: doctest failed, to rerun pass `--doc`
+error: 2 targets failed:
+    `--lib`
+    `--doc`

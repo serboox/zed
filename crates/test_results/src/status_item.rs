@@ -2,9 +2,9 @@ use gpui::{App, Context, Empty, Entity, IntoElement, Render, Subscription, Windo
 use ui::{ButtonLike, Tooltip, prelude::*};
 use workspace::{HideStatusItem, StatusItemView, Workspace, item::ItemHandle};
 
-use crate::Show;
 use crate::report::Counts;
 use crate::runs::{TestRuns, runs_of};
+use crate::{Show, ShowCoverage};
 
 /// How many tests of the last run failed and passed, in the status bar. A click lists them.
 pub struct TestResultsIndicator {
@@ -61,7 +61,25 @@ fn in_short(counts: Counts, is_running: bool) -> String {
 
 impl Render for TestResultsIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(results) = self.runs.read(cx).latest() else {
+        let runs = self.runs.read(cx);
+        let covered = runs.coverage().map(|coverage| {
+            let files = coverage.files.len();
+            ButtonLike::new("coverage")
+                .child(
+                    Label::new(format!("{}% covered", coverage.percent())).size(LabelSize::Small),
+                )
+                .tooltip(move |_, cx| {
+                    let told = match files {
+                        1 => "What the tests have run of 1 file".to_string(),
+                        files => format!("What the tests have run of {files} files"),
+                    };
+                    Tooltip::with_meta("Coverage", Some(&ShowCoverage), told, cx)
+                })
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(ShowCoverage), cx);
+                })
+        });
+        let Some(results) = runs.latest() else {
             return Empty.into_any_element();
         };
         let is_running = results.is_running();
@@ -86,9 +104,18 @@ impl Render for TestResultsIndicator {
                 Tooltip::with_meta("Results of the Tests", Some(&Show), in_words(counts), cx)
             })
             .on_click(|_, window, cx| window.dispatch_action(Box::new(Show), cx));
-        div()
-            .debug_selector(|| "test-results-indicator".to_string())
-            .child(button)
+        h_flex()
+            .gap_1()
+            .child(
+                div()
+                    .debug_selector(|| "test-results-indicator".to_string())
+                    .child(button),
+            )
+            .children(covered.map(|covered| {
+                div()
+                    .debug_selector(|| "coverage-indicator".to_string())
+                    .child(covered)
+            }))
             .into_any_element()
     }
 }

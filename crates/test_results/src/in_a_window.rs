@@ -1,8 +1,11 @@
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use editor::Editor;
+use fs::Fs as _;
 use gpui::{
     App, AppContext as _, Bounds, Entity, Modifiers, Pixels, Point as GpuiPoint, Size, Task,
     TestAppContext, VisualTestContext, Window, px,
@@ -13,17 +16,21 @@ use project::{FakeFs, Project, ProjectItem as _, ProjectPath};
 use settings::SettingsStore;
 use task::SpawnInTerminal;
 use terminal::terminal_settings::{AlternateScroll, CursorShape};
-use terminal::{Terminal, TerminalBounds, TerminalBuilder};
+use terminal::{TaskStatus, Terminal, TerminalBounds, TerminalBuilder};
 use terminal_view::TerminalView;
+use ui::ActiveTheme as _;
 use util::path;
 use util::paths::PathStyle;
 use util::rel_path::rel_path;
-use workspace::{MultiWorkspace, TerminalProvider, Workspace};
+use workspace::{Item as _, MultiWorkspace, OpenOptions, TerminalProvider, Workspace};
 
+use crate::places::Places;
 use crate::report::Outcome;
 use crate::results_picker::ResultsDelegate;
-use crate::runs::{READ_AT_MOST_EVERY, TESTS_SERVER_ID, runs_of};
-use crate::{ForgetResults, RerunFailed, Show, TestResultsIndicator};
+use crate::runs::{READ_AT_MOST_EVERY, TESTS_SERVER_ID, covered_files, runs_of};
+use crate::{
+    ForgetResults, RerunFailed, RunWithCoverage, Show, ShowCoverage, TestResultsIndicator,
+};
 
 const TILL: &str = "package till\n\nimport \"testing\"\n\nfunc TestWrong(t *testing.T) {\n\tif got := Add(1, 2); got != 4 {\n\t\tt.Errorf(\"got %d, want 4\", got)\n\t}\n}\n\nfunc TestRight(t *testing.T) {\n}\n";
 
@@ -33,6 +40,7 @@ const PASSED: &str =
     "=== RUN   TestWrong\n--- PASS: TestWrong (0.00s)\nPASS\nok  \texample.com/shop/till\t0.002s\n";
 
 struct Shop {
+    fs: Arc<FakeFs>,
     workspace: Entity<Workspace>,
     project: Entity<Project>,
     view: Entity<TerminalView>,
@@ -73,13 +81,17 @@ async fn a_shop(cx: &mut TestAppContext) -> (Shop, VisualTestContext) {
         path!("/shop"),
         serde_json::json!({
             "go.mod": "module example.com/shop\n",
+            "main.go": "package main\n",
             "till": { "till_test.go": TILL },
             // Another file of the same name, which the package does not name.
-            "shelf": { "till_test.go": "package shelf\n\n\n\n\n\n// not this one\n" },
+            "shelf": {
+                "shelf.go": "package shelf\n",
+                "till_test.go": "package shelf\n\n\n\n\n\n// not this one\n",
+            },
         }),
     )
     .await;
-    let project = Project::test(fs, [path!("/shop").as_ref()], cx).await;
+    let project = Project::test(fs.clone(), [path!("/shop").as_ref()], cx).await;
     let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let workspace = window
         .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
@@ -108,6 +120,7 @@ async fn a_shop(cx: &mut TestAppContext) -> (Shop, VisualTestContext) {
     cx.run_until_parked();
     (
         Shop {
+            fs,
             workspace,
             project,
             view,
@@ -177,6 +190,16 @@ impl Shop {
         let buffer = opened.await.expect("the file opens");
         cx.run_until_parked();
         buffer
+    }
+
+    async fn edit(&self, path: &str, cx: &mut VisualTestContext) -> Entity<Editor> {
+        let path = Path::new(path!("/shop")).join(path);
+        let opening = self.workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(path, OpenOptions::default(), window, cx)
+        });
+        let item = opening.await.expect("the file opens");
+        cx.run_until_parked();
+        item.downcast::<Editor>().expect("in an editor")
     }
 
     /// Puts another terminal into the same tab, as a task does that is run again.
@@ -333,6 +356,11 @@ async fn a_mark_moves_with_the_line_it_stands_on(cx: &mut TestAppContext) {
     // Another test of the file fails later. The first mark has moved, and stays there.
     above("// two\n// three\n", cx);
     assert_eq!(marks_in(&buffer, cx), [(10, wrong)]);
+    cx.dispatch_action(Show);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(shop.cursor(cx), Some(("till/till_test.go".to_string(), 10)));
     shop.print("$ go test -v -run TestRight ./till\n=== RUN   TestRight\n    till_test.go:12: not right\n--- FAIL: TestRight (0.00s)\nFAIL\nFAIL\texample.com/shop/till\t0.002s\n", cx);
     assert_eq!(
         marks_in(&buffer, cx),
@@ -460,6 +488,288 @@ async fn what_a_terminal_said_last_is_read_when_it_closes(cx: &mut TestAppContex
             ("TestRight".to_string(), Outcome::Passed)
         ]
     );
+}
+
+/// The rows with a bar beside the text, counted from one, by its color.
+fn bars_of(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<(u32, u32, &'static str)> {
+    editor.update(cx, |editor, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        let all = editor::Anchor::Min..editor::Anchor::Max;
+        let status = cx.theme().status();
+        let (run, not_run) = (status.success, status.error);
+        let bars = editor.gutter_edge_highlights_in_range(all, &snapshot, cx);
+        let mut bars: Vec<_> = bars
+            .into_iter()
+            .map(|(rows, color)| {
+                let what = match color {
+                    color if color == run => "run",
+                    color if color == not_run => "not run",
+                    _ => "partly",
+                };
+                (rows.start.row().0 + 1, rows.end.row().0 + 1, what)
+            })
+            .collect();
+        bars.sort();
+        bars
+    })
+}
+
+/// Asks for the coverage, and gives the terminal that the tests run in and the file that the
+/// tool is to write.
+async fn run_with_coverage(shop: &Shop, cx: &mut VisualTestContext) -> (Entity<Terminal>, PathBuf) {
+    let asked = Asked::default();
+    shop.workspace.update(cx, |workspace, _| {
+        workspace.set_terminal_provider(asked.clone())
+    });
+    cx.dispatch_action(RunWithCoverage);
+    cx.run_until_parked();
+    let task = asked.0.lock().expect("the list").pop();
+    let mut task = task.expect("a task");
+    task.cwd = Some(path!("/shop/till").into());
+    let line = task.command.clone().expect("a line");
+    let file = line
+        .split("-coverprofile=")
+        .nth(1)
+        .and_then(|rest| rest.split([' ', '\'']).next())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("a file in {line}"));
+    let directory = file.parent().expect("a directory");
+    assert!(directory.is_dir(), "the tool does not make it");
+    shop.fs.create_dir(directory).await.expect("another one");
+    let terminal = cx.update(|_, cx| {
+        let terminal = a_terminal(cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.set_task(task, TaskStatus::Running, cx)
+        });
+        terminal
+    });
+    shop.take(terminal.clone(), cx);
+    (terminal, file)
+}
+
+fn end(terminal: &Entity<Terminal>, cx: &mut VisualTestContext) {
+    terminal.update(cx, |terminal, cx| {
+        let task = terminal.task().expect("a task").spawned_task.clone();
+        terminal.set_task(task, TaskStatus::Completed { success: true }, cx);
+    });
+    cx.executor().advance_clock(READ_AT_MOST_EVERY * 40);
+    cx.run_until_parked();
+}
+
+const PROFILE: &str = "mode: set
+example.com/shop/till/till_test.go:6.2,6.40 1 1
+example.com/shop/till/till_test.go:7.3,8.1 1 0
+example.com/shop/till/till_test.go:11.1,13.1 1 1
+example.com/shop/main.go:1.1,1.5 1 1
+example.com/shop/shelf/till_test.go:1.1,1.5 1 1
+example.com/shop/shelf/shelf.go:1.1,1.5 1 1
+example.org/other/main.go:1.1,1.5 1 0
+";
+
+#[gpui::test]
+async fn the_lines_that_the_tests_run_are_marked_beside_the_text(cx: &mut TestAppContext) {
+    let (shop, mut cx) = a_shop(cx).await;
+    let cx = &mut cx;
+    shop.print(PASSED, cx);
+    let editor = shop.edit("till/till_test.go", cx).await;
+    let write = |text: &str, cx: &mut VisualTestContext| {
+        editor.update_in(cx, |editor, window, cx| editor.insert(text, window, cx));
+        cx.run_until_parked();
+    };
+    // This is not on the disk, so the tests do not read it.
+    write("// one\n", cx);
+    let (terminal, file) = run_with_coverage(&shop, cx).await;
+    write("// two\n", cx);
+    let buffer = editor.read_with(cx, |editor, cx| editor.buffer().read(cx).as_singleton());
+    let saving = shop.project.update(cx, |project, cx| {
+        project.save_buffer(buffer.expect("one file"), cx)
+    });
+    saving.await.expect("it is saved");
+    // Another program writes a file, which may be before the tests read it or after.
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    shop.fs.set_next_mtime(later);
+    let written = Path::new(path!("/shop/shelf/shelf.go"));
+    shop.fs
+        .insert_file(written, "\npackage shelf\n".into())
+        .await;
+    shop.fs.insert_file(&file, PROFILE.into()).await;
+    shop.print("ok  \texample.com/shop/till\t0.002s\n", cx);
+    assert!(shop.fs.is_file(&file).await, "it may be not all there yet");
+    assert_eq!(bars_of(&editor, cx), []);
+
+    end(&terminal, cx);
+    assert!(!shop.fs.is_file(&file).await, "it is of no more use");
+    draw(cx);
+    assert!(cx.debug_bounds("coverage-indicator").is_some());
+    let bars = [(8, 8, "run"), (9, 9, "not run"), (13, 14, "run")];
+    assert_eq!(bars_of(&editor, cx), bars);
+    let (run, not_run) = painted_bars(cx);
+    assert_eq!(
+        (run.len(), not_run.len()),
+        (2, 1),
+        "one of them for two lines"
+    );
+    assert_eq!(run[0].bottom(), not_run[0].top(), "one stands on the other");
+    assert_eq!(
+        (run[0].left(), run[0].size),
+        (not_run[0].left(), not_run[0].size)
+    );
+    assert!(run[1].size.height > run[0].size.height * 1.5);
+    // The cursor is at the beginning of a line.
+    let text = editor.read_with(cx, |editor, cx| editor.pixel_position_of_cursor(cx));
+    let text = text.expect("the cursor is seen").x;
+    let right = run[0].right();
+    assert!(
+        right <= text && right > text - px(20.),
+        "{right:?}, {text:?}"
+    );
+    write("// three\n", cx);
+    let bars = [(9, 9, "run"), (10, 10, "not run"), (14, 15, "run")];
+    assert_eq!(bars_of(&editor, cx), bars);
+
+    // The list leads to the first line that no test has run.
+    cx.dispatch_action(ShowCoverage);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("COVERED-FILE till_test.go 66%").is_some());
+    // Of the same name as one of a library, which is left out.
+    assert!(cx.debug_bounds("COVERED-FILE main.go 100%").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let place = |row: u32| Some(("till/till_test.go".to_string(), row));
+    assert_eq!(shop.cursor(cx), place(10));
+
+    // No test has run the lines that come between others.
+    cx.simulate_keystrokes("up end");
+    write("\n// four", cx);
+    let buffer = editor.read_with(cx, |editor, cx| editor.buffer().read(cx).as_singleton());
+    buffer.expect("one file").update(cx, |buffer, cx| {
+        let between = Point::new(15, 0);
+        buffer.edit([(between..between, "// five\n")], None, cx);
+    });
+    let bars = [
+        (9, 9, "run"),
+        (11, 11, "not run"),
+        (15, 15, "run"),
+        (17, 17, "run"),
+    ];
+    assert_eq!(bars_of(&editor, cx), bars);
+    cx.dispatch_action(ShowCoverage);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(shop.cursor(cx), place(11));
+    // The line goes, and the next one does not take its color over.
+    editor.update_in(cx, |editor, window, cx| {
+        editor.delete_line(&editor::actions::DeleteLine, window, cx)
+    });
+    let bars = [(9, 9, "run"), (14, 14, "run"), (16, 16, "run")];
+    assert_eq!(bars_of(&editor, cx), bars);
+
+    // Of the files that are opened later, one was written by another program meanwhile.
+    let other = Path::new(path!("/shop/shelf/till_test.go"));
+    shop.fs
+        .insert_file(other, "\n\npackage shelf\n".into())
+        .await;
+    cx.run_until_parked();
+    let main = shop.edit("main.go", cx).await;
+    assert_eq!(bars_of(&main, cx), [(1, 1, "run")]);
+    for changed in ["shelf/till_test.go", "shelf/shelf.go"] {
+        let shelf = shop.edit(changed, cx).await;
+        assert_eq!(bars_of(&shelf, cx), [], "{changed}");
+    }
+
+    cx.dispatch_action(ForgetResults);
+    cx.run_until_parked();
+    assert_eq!(bars_of(&main, cx), []);
+    assert_eq!(bars_of(&editor, cx), []);
+    draw(cx);
+    assert!(cx.debug_bounds("coverage-indicator").is_none());
+}
+
+/// Where the bars of what is run are painted, and those of what is not.
+fn painted_bars(cx: &mut VisualTestContext) -> (Vec<Bounds<Pixels>>, Vec<Bounds<Pixels>>) {
+    cx.update(|window, cx| {
+        let status = cx.theme().status();
+        let quads = window.painted_quads();
+        let scale = window.scale_factor();
+        let bars_in = |color: gpui::Hsla| {
+            let quads = quads
+                .iter()
+                .filter(|quad| quad.background.as_solid() == Some(color));
+            let mut bars: Vec<_> = quads
+                .map(|quad| quad.bounds.map(|length| px(length.as_f32() / scale)))
+                .collect();
+            bars.sort_by_key(|bar| bar.top());
+            // One with round corners is painted in parts, which all have the bounds of the whole.
+            bars.dedup();
+            bars
+        };
+        (bars_in(status.success), bars_in(status.error))
+    })
+}
+
+#[gpui::test]
+async fn the_coverage_of_a_run_that_is_forgotten_is_not_shown(cx: &mut TestAppContext) {
+    let (shop, mut cx) = a_shop(cx).await;
+    let cx = &mut cx;
+    let editor = shop.edit("main.go", cx).await;
+    shop.print(PASSED, cx);
+    let (terminal, file) = run_with_coverage(&shop, cx).await;
+    shop.fs.insert_file(&file, PROFILE.into()).await;
+    cx.dispatch_action(ForgetResults);
+    end(&terminal, cx);
+    assert_eq!(bars_of(&editor, cx), []);
+
+    // The same task is run again, by the button of its tab.
+    let task = terminal.read_with(cx, |terminal, _| {
+        terminal.task().expect("a task").spawned_task.clone()
+    });
+    let again = cx.update(|_, cx| a_terminal(cx));
+    again.update(cx, |terminal, cx| {
+        terminal.set_task(task, TaskStatus::Running, cx)
+    });
+    shop.take(again.clone(), cx);
+    end(&again, cx);
+    assert_eq!(bars_of(&editor, cx), [(1, 1, "run")]);
+
+    // The next run cannot write a report, and that of the last one is of older tests.
+    let next = cx.update(|_, cx| a_terminal(cx));
+    shop.take(next, cx);
+    shop.print(PASSED, cx);
+    let (terminal, _) = run_with_coverage(&shop, cx).await;
+    end(&terminal, cx);
+    assert_eq!(bars_of(&editor, cx), []);
+}
+
+/// A shell names the directory by the path that it really has.
+#[gpui::test]
+async fn a_project_that_is_opened_by_a_link_has_the_same_files(cx: &mut TestAppContext) {
+    let (shop, mut cx) = a_shop(cx).await;
+    let cx = &mut cx;
+    let link = PathBuf::from(path!("/link"));
+    let made = shop.fs.create_symlink(&link, path!("/shop").into());
+    made.await.expect("the link is made");
+    let project = Project::test(shop.fs.clone(), [link.as_path()], cx).await;
+    cx.run_until_parked();
+    let places = cx.update(|_, cx| Places::of(project.read(cx), cx));
+    let files = async |directory: &str| {
+        let covered = covered_files(PROFILE, &places, Some(Path::new(directory))).await;
+        let mut paths: Vec<_> = covered.into_iter().map(|file| file.path).collect();
+        paths.sort();
+        paths
+    };
+    let expected = [
+        "main.go",
+        "shelf/shelf.go",
+        "shelf/till_test.go",
+        "till/till_test.go",
+    ];
+    let expected: Vec<_> = expected.iter().map(|file| link.join(file)).collect();
+    assert_eq!(files(path!("/shop/till")).await, expected);
+    assert_eq!(files(path!("/link/till")).await, expected);
+    // The tests of another copy of the module say nothing of this one.
+    assert_eq!(files(path!("/copy/till")).await, Vec::<PathBuf>::new());
 }
 
 #[gpui::test]

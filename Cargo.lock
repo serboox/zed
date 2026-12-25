@@ -26562,6 +26562,7 @@ name = "test_results"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clock",
  "editor",
  "fs",
  "gpui",
@@ -26577,6 +26578,7 @@ dependencies = [
  "settings",
  "symbol_index",
  "task",
+ "tempfile",
  "terminal",
  "terminal_view",
  "theme",

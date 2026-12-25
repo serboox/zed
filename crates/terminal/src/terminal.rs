@@ -2358,6 +2358,23 @@ impl Terminal {
         self.write_to_pty(input);
     }
 
+    /// Makes this the terminal of a task that has got so far.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_task(
+        &mut self,
+        spawned_task: SpawnInTerminal,
+        status: TaskStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, completion_rx) = async_channel::bounded(1);
+        self.task = Some(TaskState {
+            status,
+            completion_rx,
+            spawned_task,
+        });
+        cx.notify();
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn take_input_log(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.input_log)

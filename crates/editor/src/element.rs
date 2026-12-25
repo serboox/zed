@@ -5835,9 +5835,16 @@ impl EditorElement {
         }
 
         let highlight_width = 0.275 * layout.position_map.line_height;
+        let edge_width = 0.125 * layout.position_map.line_height;
         let highlight_corner_radii = Corners::all(0.05 * layout.position_map.line_height);
+        let at_the_left = (layout.gutter_hitbox.left(), highlight_width);
+        let beside_the_text = (layout.gutter_hitbox.right() - edge_width, edge_width);
+        let highlights = layout.highlighted_gutter_ranges.iter();
+        let highlights = highlights.map(|highlight| (highlight, at_the_left));
+        let edges = layout.highlighted_gutter_edges.iter();
+        let edges = edges.map(|highlight| (highlight, beside_the_text));
         window.paint_layer(|window| {
-            for (range, color) in &layout.highlighted_gutter_ranges {
+            for ((range, color), (left, width)) in highlights.chain(edges) {
                 let start_row = if range.start.row() < layout.visible_display_row_range.start {
                     layout.visible_display_row_range.start - DisplayRow(1)
                 } else {
@@ -5861,10 +5868,7 @@ impl EditorElement {
                             * ScrollPixelOffset::from(layout.position_map.line_height)
                             - layout.position_map.scroll_pixel_position.y,
                     );
-                let bounds = Bounds::from_corners(
-                    point(layout.gutter_hitbox.left(), start_y),
-                    point(layout.gutter_hitbox.left() + highlight_width, end_y),
-                );
+                let bounds = Bounds::from_corners(point(left, start_y), point(left + width, end_y));
                 window.paint_quad(fill(bounds, *color).corner_radii(highlight_corner_radii));
             }
         });
@@ -9263,6 +9267,13 @@ impl Element for EditorElement {
                             cx,
                         );
 
+                    let highlighted_gutter_edges =
+                        self.editor.read(cx).gutter_edge_highlights_in_range(
+                            start_anchor..end_anchor,
+                            &snapshot.display_snapshot,
+                            cx,
+                        );
+
                     let document_colors = self
                         .editor
                         .read(cx)
@@ -10410,6 +10421,7 @@ impl Element for EditorElement {
                         highlighted_rows,
                         highlighted_ranges,
                         highlighted_gutter_ranges,
+                        highlighted_gutter_edges,
                         redacted_ranges,
                         document_colors,
                         line_elements,
@@ -10631,6 +10643,7 @@ pub struct EditorLayout {
     spacer_blocks: Vec<BlockLayout>,
     highlighted_ranges: Vec<(Range<DisplayPoint>, Hsla)>,
     highlighted_gutter_ranges: Vec<(Range<DisplayPoint>, Hsla)>,
+    highlighted_gutter_edges: Vec<(Range<DisplayPoint>, Hsla)>,
     redacted_ranges: Vec<Range<DisplayPoint>>,
     visible_cursors: Vec<CursorLayout>,
     navigation_overlay_paint_commands: Vec<NavigationOverlayPaintCommand>,

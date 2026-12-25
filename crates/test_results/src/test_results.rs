@@ -1,5 +1,8 @@
 mod again;
 mod command_line;
+mod coverage;
+mod coverage_marks;
+mod coverage_picker;
 mod places;
 mod reading;
 mod report;
@@ -25,7 +28,12 @@ actions!(
         Show,
         /// Runs those tests again that failed in the last run.
         RerunFailed,
-        /// Clears the results of all runs so far, and the marks of the failures in the code.
+        /// Runs the tests of the last run once more, all of them, and marks beside the code
+        /// which lines they have run and which they have not.
+        RunWithCoverage,
+        /// Lists the files that the tests have covered, those with the most left first.
+        ShowCoverage,
+        /// Clears the results of all runs so far, and their marks in the code.
         ForgetResults,
     ]
 );
@@ -36,6 +44,8 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(results_picker::show);
         workspace.register_action(again::rerun_failed);
+        workspace.register_action(again::run_with_coverage);
+        workspace.register_action(coverage_picker::show);
         workspace.register_action(|_, _: &ForgetResults, _, cx| {
             let runs = runs::runs_of(&cx.entity(), cx);
             runs.update(cx, |runs, cx| runs.forget_the_results(cx));
@@ -44,4 +54,5 @@ pub fn init(cx: &mut App) {
     .detach();
     cx.observe_new(|view: &mut TerminalView, _, cx| runs::follow_the_terminal_of(view, cx))
         .detach();
+    coverage_marks::init(cx);
 }

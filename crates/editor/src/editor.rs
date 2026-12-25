@@ -1075,6 +1075,8 @@ pub struct Editor {
     background_highlights: HashMap<HighlightKey, BackgroundHighlight>,
     navigation_overlays: HashMap<NavigationOverlayKey, Arc<[NavigationTargetOverlay]>>,
     gutter_highlights: TypeIdHashMap<GutterHighlight>,
+    /// Drawn beside the text, away from the marks of git and of breakpoints.
+    gutter_edge_highlights: Vec<GutterHighlight>,
     allow_git_diff_scrollbar_markers: bool,
     scrollbar_marker_state: ScrollbarMarkerState,
     active_indent_guides_state: ActiveIndentGuidesState,
@@ -2484,6 +2486,7 @@ impl Editor {
             background_highlights: HashMap::default(),
             navigation_overlays: HashMap::default(),
             gutter_highlights: Default::default(),
+            gutter_edge_highlights: Vec::new(),
             allow_git_diff_scrollbar_markers: false,
             scrollbar_marker_state: ScrollbarMarkerState::default(),
             active_indent_guides_state: ActiveIndentGuidesState::default(),
@@ -9754,6 +9757,18 @@ impl Editor {
         Some(text_highlights)
     }
 
+    /// Marks lines by a thin bar between the gutter and the text, in place of those that were
+    /// marked before. The ranges of each color are sorted, one goes when its text does, and
+    /// those of lines that follow each other have one bar.
+    pub fn set_gutter_edge_highlights(
+        &mut self,
+        highlights: Vec<GutterHighlight>,
+        cx: &mut Context<Self>,
+    ) {
+        self.gutter_edge_highlights = highlights;
+        cx.notify();
+    }
+
     pub fn clear_gutter_highlights<T: 'static>(
         &mut self,
         cx: &mut Context<Self>,
@@ -9946,8 +9961,47 @@ impl Editor {
         display_snapshot: &DisplaySnapshot,
         cx: &App,
     ) -> Vec<(Range<DisplayPoint>, Hsla)> {
+        let highlights = self.gutter_highlights.values();
+        Self::highlights_in_range(highlights, |_| true, search_range, display_snapshot, cx)
+    }
+
+    pub fn gutter_edge_highlights_in_range(
+        &self,
+        search_range: Range<Anchor>,
+        display_snapshot: &DisplaySnapshot,
+        cx: &App,
+    ) -> Vec<(Range<DisplayPoint>, Hsla)> {
+        let highlights = self.gutter_edge_highlights.iter();
+        let buffer = display_snapshot.buffer_snapshot();
+        let has_text = |range: &Range<Anchor>| {
+            let is_of_an_empty_line = range.start == range.end;
+            is_of_an_empty_line || range.start.to_offset(buffer) < range.end.to_offset(buffer)
+        };
+        let highlights =
+            Self::highlights_in_range(highlights, has_text, search_range, display_snapshot, cx);
+        let mut bars: Vec<(Range<DisplayPoint>, Hsla)> = Vec::new();
+        for (range, color) in highlights {
+            match bars.last_mut() {
+                Some((bar, its_color))
+                    if *its_color == color && bar.end.row().next_row() >= range.start.row() =>
+                {
+                    bar.end = bar.end.max(range.end);
+                }
+                _ => bars.push((range, color)),
+            }
+        }
+        bars
+    }
+
+    fn highlights_in_range<'a>(
+        highlights: impl Iterator<Item = &'a GutterHighlight>,
+        is_shown: impl Fn(&Range<Anchor>) -> bool,
+        search_range: Range<Anchor>,
+        display_snapshot: &DisplaySnapshot,
+        cx: &App,
+    ) -> Vec<(Range<DisplayPoint>, Hsla)> {
         let mut results = Vec::new();
-        for (color_fetcher, ranges) in self.gutter_highlights.values() {
+        for (color_fetcher, ranges) in highlights {
             let color = color_fetcher(cx);
             let start_ix = match ranges.binary_search_by(|probe| {
                 let cmp = probe
@@ -9968,6 +10022,9 @@ impl Editor {
                     .is_ge()
                 {
                     break;
+                }
+                if !is_shown(range) {
+                    continue;
                 }
 
                 let start = range.start.to_display_point(display_snapshot);

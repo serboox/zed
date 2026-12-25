@@ -2,22 +2,26 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use fs::MTime;
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task, WeakEntity,
 };
-use language::{Diagnostic, DiagnosticSourceKind, LanguageServerId};
+use language::{Buffer, Diagnostic, DiagnosticSourceKind, LanguageServerId, Point};
 use project::Project;
 use project::lsp_store::DocumentDiagnosticsUpdate;
 use task::{SpawnInTerminal, TaskId};
+use tempfile::TempDir;
 use terminal::{Modes, TaskStatus, Terminal};
 use terminal_view::TerminalView;
 use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::command_line::CommandLine;
-use crate::places::{Places, Wanted};
+use crate::coverage::{self, Coverage, CoveredFile, FileCoverage, Texts};
+use crate::coverage_marks;
+use crate::places::{Places, Wanted, file_of_a_module};
 use crate::reading::TestOutput;
 use crate::report::{Outcome, Report, Summary, Test, Tool};
 use crate::tail::{Lines, Tail};
@@ -50,6 +54,13 @@ pub struct TestRuns {
     marked: HashMap<PathBuf, Vec<Mark>>,
     /// The runs whose failed tests were run again, by the task that did it.
     run_again: Vec<(TaskId, Arc<Summary>)>,
+    coverage: Option<Arc<Coverage>>,
+    reports: Vec<AwaitedReport>,
+    /// Goes with the window, and what the tools have left there does too.
+    directory_of_the_reports: Option<TempDir>,
+    reports_asked: usize,
+    /// How many times the coverage was read or forgotten: only the last answer is shown.
+    coverage_asked: usize,
     /// The files of the failed tests, or that there is none, since the last run began.
     found: Found,
     runs_begun: usize,
@@ -73,9 +84,18 @@ struct Run {
     directory: Option<PathBuf>,
     task: Option<Arc<SpawnInTerminal>>,
     results: Option<Results>,
+    report_of_coverage: Option<ReportOfCoverage>,
     /// The results that the reader wants to see no more, though the terminal still shows them.
     forgotten: Option<Arc<Summary>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What a tool writes when it has run the tests.
+struct ReportOfCoverage {
+    file: PathBuf,
+    /// The lines of the report are those of the files as they are when the run begins.
+    texts: Texts,
+    began: SystemTime,
 }
 
 /// What came of a run, and how it was started.
@@ -86,6 +106,16 @@ pub(crate) struct Results {
     pub(crate) task: Option<Arc<SpawnInTerminal>>,
     /// The run whose failed tests are run again here. Most tools do not name those that pass.
     pub(crate) again_of: Option<Arc<Summary>>,
+    /// The task whose tests are run here for the coverage.
+    pub(crate) instead_of: Option<Arc<SpawnInTerminal>>,
+}
+
+/// What a tool will write about the coverage.
+#[derive(Clone)]
+pub(crate) struct AwaitedReport {
+    pub(crate) task: TaskId,
+    pub(crate) file: PathBuf,
+    pub(crate) instead_of: Option<Arc<SpawnInTerminal>>,
 }
 
 impl Results {
@@ -154,6 +184,11 @@ pub(crate) fn runs_of(workspace: &Entity<Workspace>, cx: &mut App) -> Entity<Tes
         runs: Vec::new(),
         marked: HashMap::new(),
         run_again: Vec::new(),
+        coverage: None,
+        reports: Vec::new(),
+        directory_of_the_reports: None,
+        reports_asked: 0,
+        coverage_asked: 0,
         found: Found::default(),
         runs_begun: 0,
         marks_are_stale: false,
@@ -162,8 +197,9 @@ pub(crate) fn runs_of(workspace: &Entity<Workspace>, cx: &mut App) -> Entity<Tes
     cx.default_global::<RunsOfWindows>()
         .0
         .insert(id, runs.clone());
-    cx.observe_release(workspace, move |_, cx| {
+    cx.observe_release(workspace, move |workspace, cx| {
         cx.default_global::<RunsOfWindows>().0.remove(&id);
+        coverage_marks::forget(workspace.project().entity_id(), cx);
     })
     .detach();
     runs
@@ -243,13 +279,93 @@ impl TestRuns {
         self.run_again.drain(..too_many);
     }
 
+    /// A new directory for what a tool writes about the coverage.
+    pub(crate) fn directory_for_a_report(&mut self) -> anyhow::Result<PathBuf> {
+        let all = match self.directory_of_the_reports.take() {
+            Some(directory) => directory,
+            None => tempfile::Builder::new().prefix("coverage-").tempdir()?,
+        };
+        self.reports_asked += 1;
+        let directory = all.path().join(self.reports_asked.to_string());
+        self.directory_of_the_reports = Some(all);
+        std::fs::create_dir(&directory)?;
+        Ok(directory)
+    }
+
+    /// Reads what the tests cover from a file each time that a task has written it.
+    pub(crate) fn wait_for_a_report(&mut self, report: AwaitedReport) {
+        self.reports.push(report);
+    }
+
+    fn report_of(&self, task: Option<&SpawnInTerminal>) -> Option<&AwaitedReport> {
+        let task = &task?.id;
+        self.reports.iter().find(|report| report.task == *task)
+    }
+
+    pub(crate) fn coverage(&self) -> Option<Arc<Coverage>> {
+        self.coverage.clone()
+    }
+
+    fn show_the_coverage(&mut self, coverage: Option<Arc<Coverage>>, cx: &mut Context<Self>) {
+        self.coverage = coverage.clone();
+        cx.notify();
+        let workspace = self.workspace.clone();
+        // The window itself may be the one that asks.
+        cx.defer(move |cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                coverage_marks::show(&workspace, coverage, cx);
+            }
+        });
+    }
+
+    fn read_the_coverage(
+        &mut self,
+        report: ReportOfCoverage,
+        directory: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project(cx) else {
+            return;
+        };
+        self.coverage_asked += 1;
+        let asked = self.coverage_asked;
+        let places = Places::of(project.read(cx), cx);
+        let ReportOfCoverage { file, texts, began } = report;
+
+        cx.spawn(async move |runs, cx| {
+            let reading = cx.background_spawn(async move {
+                let text = places.text_of(&file).await?;
+                places.remove(&file).await.log_err();
+                let mut files = covered_files(&text, &places, directory.as_deref()).await;
+                for file in &mut files {
+                    let is_older = |written: &MTime| written.timestamp_for_user() <= began;
+                    file.written = file.written.filter(is_older);
+                }
+                anyhow::Ok(Coverage::new(files, texts))
+            });
+            // The tool says in its terminal what has kept it from writing a report.
+            let coverage = reading.await.log_err();
+            runs.update(cx, |runs, cx| {
+                if runs.coverage_asked == asked {
+                    let coverage = coverage.filter(|coverage| !coverage.files.is_empty());
+                    runs.show_the_coverage(coverage.map(Arc::new), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn forget_the_results(&mut self, cx: &mut Context<Self>) {
         self.runs.retain(|run| run.terminal.is_upgradable());
         for run in &mut self.runs {
             if let Some(results) = run.results.take() {
                 run.forgotten = Some(results.summary);
             }
+            run.report_of_coverage = None;
         }
+        self.coverage_asked += 1;
+        self.show_the_coverage(None, cx);
         self.mark_the_failures(cx);
         cx.notify();
     }
@@ -285,10 +401,36 @@ impl TestRuns {
                 directory: None,
                 task: None,
                 results: None,
+                report_of_coverage: None,
                 forgotten: None,
                 _subscriptions: subscriptions,
             },
         );
+        let task = terminal.read(cx).task().map(|task| &task.spawned_task);
+        if let Some(file) = self.report_of(task).map(|report| report.file.clone()) {
+            let runs = cx.weak_entity();
+            // The window itself may be the one that asks.
+            cx.defer(move |cx| {
+                runs.update(cx, |runs, cx| runs.tests_begin_to_read(id, file, cx))
+                    .ok();
+            });
+        }
+    }
+
+    /// Remembers the texts of the files, whose lines the report will tell of.
+    fn tests_begin_to_read(&mut self, id: EntityId, file: PathBuf, cx: &mut Context<Self>) {
+        let project = self.project(cx);
+        let buffers = project.map(|project| project.read(cx).opened_buffers(cx));
+        let buffers = buffers.into_iter().flatten();
+        let texts = buffers.map(|buffer| {
+            let buffer = buffer.read(cx);
+            (buffer.remote_id(), buffer.saved_version().clone())
+        });
+        let texts = texts.collect();
+        if let Some(run) = self.run_mut(id) {
+            let began = SystemTime::now();
+            run.report_of_coverage = Some(ReportOfCoverage { file, texts, began });
+        }
     }
 
     fn run_mut(&mut self, id: EntityId) -> Option<&mut Run> {
@@ -350,18 +492,27 @@ impl TestRuns {
             return;
         };
         let news = std::mem::take(&mut run.news);
+        let has_ended = news.iter().any(|news| news.unfinished.is_some());
+
         let shown = run.results.as_ref().map(|results| results.summary.clone());
         let before = shown.or_else(|| run.forgotten.clone());
         cx.spawn(async move |runs, cx| {
             let reading = cx.background_spawn(async move { read(settled, news, before) });
             let (settled, summary) = reading.await;
             runs.update(cx, |runs, cx| {
-                if let Some(run) = runs.run_mut(id) {
+                let report = runs.run_mut(id).and_then(|run| {
                     run.settled = Some(settled);
-                }
+                    // Some tools write it after all that they print.
+                    let report = run.report_of_coverage.take_if(|_| has_ended)?;
+                    Some((report, run.directory.clone()))
+                });
                 if let Some(summary) = summary {
                     runs.take_in(id, summary, cx);
                 }
+                if let Some((report, directory)) = report {
+                    runs.read_the_coverage(report, directory, cx);
+                }
+
                 runs.read_the_news_of(id, cx);
                 runs.forget_the_oldest_closed();
             })
@@ -374,6 +525,8 @@ impl TestRuns {
         let Some(at) = self.runs.iter().position(|run| run.id == id) else {
             return;
         };
+        let instead_of = self.report_of(self.runs[at].task.as_deref());
+        let instead_of = instead_of.and_then(|report| report.instead_of.clone());
         let run = &mut self.runs[at];
         let number = summary.report.number;
         let forgotten = run.forgotten.as_ref();
@@ -384,12 +537,15 @@ impl TestRuns {
             let known = self.run_again.iter().find(|(known, _)| *known == task.id);
             known.map(|(_, summary)| summary.clone())
         });
+
         let before = run.results.replace(Results {
             summary,
             directory: run.directory.clone(),
             task: run.task.clone(),
             again_of: run_again,
+            instead_of,
         });
+
         if before.is_none_or(|before| before.summary.report.number != number) {
             let run = self.runs.remove(at);
             self.runs.push(run);
@@ -544,7 +700,7 @@ impl Mark {
     }
 
     fn source(&self) -> String {
-        format!("test {}", self.test)
+        source_of_marks(&self.test)
     }
 
     fn is_told_by(&self, diagnostic: &Diagnostic) -> bool {
@@ -680,6 +836,68 @@ fn is_the_same_group((tool, group): (Tool, &str), (other_tool, other): (Tool, &s
     }
 }
 
+/// The files of a project that a tool tells of. Those of libraries are left out, and all of them
+/// if the tests are of another project.
+pub(crate) async fn covered_files(
+    text: &str,
+    places: &Places,
+    directory: Option<&Path>,
+) -> Vec<CoveredFile> {
+    let directory = match directory {
+        Some(directory) => match places.as_in_the_project(directory).await {
+            Some(directory) => Some(directory),
+            None => return Vec::new(),
+        },
+        None => None,
+    };
+    let directory = directory.as_deref();
+    let modules = match coverage::is_of_go(text) {
+        true => places.modules_of_go(directory).await,
+        false => Vec::new(),
+    };
+    let mut files: Vec<(PathBuf, FileCoverage)> = Vec::new();
+    let mut wanted: HashMap<Wanted, FileCoverage> = HashMap::new();
+    let told = coverage::read(text).into_iter();
+    for (name, coverage) in told.filter(|(_, coverage)| coverage.all > 0) {
+        match file_of_a_module(&name, &modules, directory) {
+            Some(path) => files.push((path, coverage)),
+            None => {
+                wanted.insert(Wanted::source(&name, directory), coverage);
+            }
+        }
+    }
+    for (source, path) in places.find(wanted.keys().cloned().collect()).await {
+        files.extend(wanted.remove(&source).map(|coverage| (path, coverage)));
+    }
+    let mut covered = Vec::new();
+    for (path, coverage) in files {
+        if places.has(&path)
+            && let Some(written) = places.written(&path).await
+        {
+            covered.push(CoveredFile {
+                path,
+                coverage,
+                written: Some(written),
+            });
+        }
+    }
+    covered
+}
+
+/// The row that a failed test has stopped at, where it is marked. It moves with the text.
+pub(crate) fn marked_row(buffer: &Buffer, test: &str) -> Option<u32> {
+    let source = source_of_marks(test);
+    let snapshot = buffer.snapshot();
+    let whole = Point::zero()..snapshot.max_point();
+    let mut marks = snapshot.diagnostics_in_range::<_, Point>(whole, false);
+    let mark = marks.find(|mark| mark.diagnostic.source.as_ref() == Some(&source))?;
+    Some(mark.range.start.row)
+}
+
+fn source_of_marks(test: &str) -> String {
+    format!("test {test}")
+}
+
 /// The line that a test stopped at, from its first letter to its last.
 fn mark_on(text: &str, test: &Test) -> Option<Mark> {
     let line = test.place.as_ref()?.line;
@@ -767,6 +985,7 @@ mod tests {
             summary: Arc::new(report.summed_up()),
             directory: None,
             again_of: None,
+            instead_of: None,
             task: line.map(|line| {
                 Arc::new(SpawnInTerminal {
                     command: Some(line.to_string()),
