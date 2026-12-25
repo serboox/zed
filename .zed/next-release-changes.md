@@ -74,6 +74,10 @@
   last open.
 
 **Database Explorer**
+- `Compare with Another Database…` in the View menu of a result runs the same statement on
+  another database, of this server or of another one, and shows what is only here, only
+  there, and different. The rows are paired by the first column that tells them apart; any
+  other can be picked. A statement that changes something is not offered.
 - The menu of a row lists the tables that refer to it and opens their matching rows. A cell
   of a foreign key leads to the row it points at, in a tab of its own.
 - Queries of a console can be saved under a name and stand under their connection. They
