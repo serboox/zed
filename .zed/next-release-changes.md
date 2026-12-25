@@ -1,5 +1,21 @@
 ## What changed since `fork-2026.12.24-05c0696`
 
+**Tests**
+- The tests that run in a terminal are followed, whoever started them: a command, the
+  gutter, a run configuration or an agent. The status bar tells how many have failed,
+  already while the others run. It reads what `go test`, `gotestsum`, `pytest`, `unittest`
+  (Django too), `cargo test`, `cargo nextest`, Vitest, Jest, Gradle, Maven and GoogleTest
+  print by themselves, so nothing has to be set up.
+- A click there, or `test results: show`, lists the tests, those that failed first, with
+  what each of them printed beside the list. `Enter` goes to the line where it stopped.
+- That line is underlined with the message. The mark moves with the line while the file is
+  edited, and goes away when the test passes.
+- `Rerun Failed` runs the failed tests alone, with the options, the directory and the
+  environment they were run with.
+- Tests and files that are started from the gutter run again. Since September the editor
+  put the arguments of these tasks in quotes twice: Go answered `ok … [no tests to run]`,
+  Jest, Vitest, Mocha and Bun found no test of that name, and Python no such file.
+
 **Writing code without a language server**
 - The missing methods of an interface, an abstract class or a trait are written from the
   lightbulb in Java and Rust. In Go `Implement Interface…` offers the interfaces of the
