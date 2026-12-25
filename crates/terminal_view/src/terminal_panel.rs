@@ -3921,6 +3921,58 @@ mod tests {
         end_them_all(&over, cx);
     }
 
+    /// The command of a task is killed before its shell, which may exit by itself between the
+    /// two, with the code that says so.
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn a_run_that_is_stopped_is_not_told_about_whatever_its_shell_says(
+        cx: &mut TestAppContext,
+    ) {
+        let over = a_panel_over_tasks(cx).await;
+        for (is_stopped, said) in [
+            (true, vec![]),
+            (false, vec!["watcher exited with code 137".to_string()]),
+        ] {
+            let terminal = cx.new(|cx| {
+                terminal::TerminalBuilder::new_display_only(
+                    terminal::terminal_settings::CursorShape::default(),
+                    terminal::terminal_settings::AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    util::paths::PathStyle::local(),
+                )
+                .subscribe(cx)
+            });
+            terminal.update(cx, |terminal, cx| {
+                let task = a_long_task("watcher", "watch", true, true);
+                terminal.set_task(task, terminal::TaskStatus::Running, cx);
+            });
+            let _out_of_sight = over
+                .window
+                .update(cx, |multi_workspace, window, cx| {
+                    let workspace = multi_workspace.workspace().clone();
+                    let project = workspace.read(cx).project().downgrade();
+                    let workspace = workspace.downgrade();
+                    cx.new(|cx| {
+                        TerminalView::new(terminal.clone(), workspace, None, project, window, cx)
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            terminal.update(cx, |terminal, cx| {
+                cx.notify();
+                if is_stopped {
+                    terminal.kill_active_task();
+                }
+            });
+            cx.run_until_parked();
+            terminal.update(cx, |terminal, cx| terminal.end_task(137, cx));
+            cx.run_until_parked();
+            assert_eq!(what_was_said(&over, cx), said, "stopped: {is_stopped}");
+        }
+    }
+
     /// A terminal that holds a task is not saved with the window, and a plain
     /// shell is.
     #[gpui::test]

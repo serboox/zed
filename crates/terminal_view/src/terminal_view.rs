@@ -732,7 +732,7 @@ impl TerminalView {
     /// A task that ends with a failing code while its tab is out of sight is told
     /// to the reader in a notification: with several runs going, the one that
     /// died would otherwise be found only by going through the tabs. A run
-    /// the reader ended, which ends by a signal and not by exiting, is not one.
+    /// the reader ended is not one.
     fn watch_the_task_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let terminal = self.terminal.read(cx);
         let Some(task) = terminal.task() else {
@@ -742,7 +742,10 @@ impl TerminalView {
             TaskStatus::Running => self.task_was_running = true,
             TaskStatus::Completed { success: false } if self.task_was_running => {
                 self.task_was_running = false;
-                let Some(code) = terminal.exit_code() else {
+                let code = terminal
+                    .exit_code()
+                    .filter(|_| !terminal.task_was_stopped());
+                let Some(code) = code else {
                     return;
                 };
                 let label = task.spawned_task.label.clone();

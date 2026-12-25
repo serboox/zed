@@ -1065,6 +1065,7 @@ impl TerminalBuilder {
                 window_id,
             },
             child_exited: None,
+            task_was_stopped: false,
             exit_guard: None,
             keyboard_input_sent: false,
             init_command_startup_marker: None,
@@ -1356,6 +1357,7 @@ impl TerminalBuilder {
                     window_id,
                 },
                 child_exited: None,
+                task_was_stopped: false,
                 exit_guard: None,
                 keyboard_input_sent: false,
                 init_command_startup_marker: None,
@@ -1572,6 +1574,8 @@ pub struct Terminal {
     template: CopyTemplate,
     activation_script: Vec<String>,
     child_exited: Option<ExitStatus>,
+    /// Somebody has ended the task before it was over.
+    task_was_stopped: bool,
     exit_guard: Option<Box<dyn Any + Send>>,
     keyboard_input_sent: bool,
     init_command_startup_marker: Option<String>,
@@ -2373,6 +2377,13 @@ impl Terminal {
             spawned_task,
         });
         cx.notify();
+    }
+
+    /// Ends the task as if its shell had exited with a code.
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    pub fn end_task(&mut self, code: i32, cx: &mut Context<Self>) {
+        let status = std::os::unix::process::ExitStatusExt::from_raw(code << 8);
+        self.register_task_finished(Some(status), cx);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3187,7 +3198,14 @@ impl Terminal {
                     }
                 }
             }
+            self.task_was_stopped = true;
         }
+    }
+
+    /// Whether the task has ended because somebody wanted it to. The code it ends with does not
+    /// tell: a shell whose command is killed may be quick enough to exit by itself.
+    pub fn task_was_stopped(&self) -> bool {
+        self.task_was_stopped
     }
 
     /// Returns whether this terminal still owns its live PTY sender.
