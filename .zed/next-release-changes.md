@@ -12,6 +12,11 @@
   edited, and goes away when the test passes.
 - `Rerun Failed` runs the failed tests alone, with the options, the directory and the
   environment they were run with.
+- `With Coverage` runs the tests once more and marks beside the code which lines they have
+  run: green, or red where no test comes by. The status bar tells the percentage, and a
+  click there lists the files, those with the most left first. The marks stay with their
+  lines when a file is edited. Go, `gotestsum` and Jest need nothing else for it; pytest
+  needs `pytest-cov`, Rust `cargo-llvm-cov`, and Vitest its coverage package.
 - Tests and files that are started from the gutter run again. Since September the editor
   put the arguments of these tasks in quotes twice: Go answered `ok … [no tests to run]`,
   Jest, Vitest, Mocha and Bun found no test of that name, and Python no such file.
