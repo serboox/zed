@@ -81,6 +81,9 @@
   save, the first reading of a project, the reading of the tables of a database, exports,
   dumps and copies of tables. A check, an export, a dump and a copy can be stopped there.
 
+**Runs**
+- A run that you stop is no longer reported as failed (`exited with code 137`).
+
 **Start screen**
 - Recent projects show their folder, the branch that is checked out and when they were
   last open.
