@@ -1940,6 +1940,17 @@ impl DatabaseStore {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_databases_for_test(
+        &mut self,
+        id: ConnectionId,
+        databases: Option<Vec<DatabaseInfo>>,
+    ) {
+        if let Some(connection) = self.connections.iter_mut().find(|c| c.config.id == id) {
+            connection.databases = databases;
+        }
+    }
+
     /// Says a connection is holding a transaction opened at `at`, or none.
     ///
     /// The real value is taken from the provider after every statement, which

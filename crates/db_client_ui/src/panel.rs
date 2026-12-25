@@ -3190,7 +3190,7 @@ fn write_export_bundle(
     .detach();
 }
 
-fn show_db_toast<C: gpui::AppContext>(
+pub(crate) fn show_db_toast<C: gpui::AppContext>(
     workspace: &WeakEntity<Workspace>,
     id: &'static str,
     message: &str,
@@ -3806,7 +3806,7 @@ pub(crate) fn open_table_data(
         return;
     };
     let rows = store.update(cx, |store, cx| {
-        store.execute_query(connection_id, database.clone(), query, cx)
+        store.execute_query(connection_id, database.clone(), query.clone(), cx)
     });
     let env_color = connection_env_color(&store_weak, connection_id, cx);
     let result_view = cx.new(|cx| {
@@ -3822,7 +3822,7 @@ pub(crate) fn open_table_data(
         .spawn(cx, async move |cx| {
             let outcome = rows.await;
             result_view.update(cx, |view, cx| match outcome {
-                Ok(result) => view.set_result(result, cx),
+                Ok(result) => view.set_answer(result, query, cx),
                 Err(error) => view.set_error(format_query_error(&error), cx),
             });
             workspace
@@ -8737,7 +8737,7 @@ impl DatabasePanel {
             return;
         };
         let workspace = self.workspace.clone();
-        let title: SharedString = format!("Compare: {left_table} vs {right_table}").into();
+        let names = [&left_table, &right_table].map(|table| SharedString::from(table.clone()));
         let whole_table = |table: &str| {
             let table = driver.quote_table(TableName::new(&database, table));
             if driver == DatabaseDriver::Couchbase {
@@ -8771,7 +8771,7 @@ impl DatabasePanel {
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     let comparison = Comparison {
-                        title,
+                        names,
                         left_rows: LoadedRows::of(&left),
                         right_rows: LoadedRows::of(&right),
                         left: Arc::new(left),
@@ -24268,6 +24268,281 @@ mod tests {
         ] {
             assert!(console.cx.debug_bounds(row).is_some(), "{row} is not drawn");
         }
+    }
+
+    /// Answers whatever it is asked with the same rows, or with an error where it has none.
+    struct OneAnswer {
+        rows: Option<Vec<[&'static str; 2]>>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        /// It answers when this is closed.
+        busy: Option<smol::channel::Receiver<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl db_client::DbProvider for OneAnswer {
+        async fn ping(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_databases(&self) -> anyhow::Result<Vec<db_client::DatabaseInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_tables(&self, _database: &str) -> anyhow::Result<Vec<db_client::TableInfo>> {
+            Ok(Vec::new())
+        }
+        async fn describe_table(
+            &self,
+            _database: &str,
+            _table: &str,
+        ) -> anyhow::Result<Vec<db_client::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn execute_query(
+            &self,
+            database: &str,
+            sql: &str,
+        ) -> anyhow::Result<db_client::schema::QueryResult> {
+            let asked = (database.to_string(), sql.to_string());
+            self.asked.lock().expect("the list").push(asked);
+            if let Some(busy) = &self.busy {
+                busy.recv().await.ok();
+            }
+            let rows = self.rows.as_ref().context("there is no such table")?;
+            Ok(db_client::schema::QueryResult {
+                columns: ["id", "name"].map(str::to_string).to_vec(),
+                rows: rows
+                    .iter()
+                    .map(|row| row.map(|cell| Some(cell.to_string())).to_vec())
+                    .collect(),
+                rows_affected: 0,
+                execution_time_ms: 0,
+                timing: None,
+                raw_documents: None,
+            })
+        }
+        async fn get_table_ddl(&self, _database: &str, _table: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// A console with one answer on the screen, and two more servers to ask the same.
+    async fn a_console_among_servers(
+        cx: &mut TestAppContext,
+        sql: &str,
+    ) -> (ChooserConsole, Asked) {
+        a_console_among_busy_servers(cx, sql, None).await
+    }
+
+    async fn a_console_among_busy_servers(
+        cx: &mut TestAppContext,
+        sql: &str,
+        busy: Option<smol::channel::Receiver<()>>,
+    ) -> (ChooserConsole, Asked) {
+        let here = OneAnswer {
+            rows: Some(vec![["1", "ann"], ["2", "bob"], ["3", "cid"]]),
+            asked: Default::default(),
+            busy: None,
+        };
+        let mut console =
+            ChooserConsole::open_on(cx, sql, 0..0, Some(std::sync::Arc::new(here))).await;
+        let asked = Asked::default();
+        for (label, driver, databases, rows) in [
+            (
+                "stage",
+                db_client::DatabaseDriver::MariaDb,
+                Some(vec!["shop", "shop-qa"]),
+                Some(vec![["1", "ann"], ["2", "BOB"], ["4", "dan"]]),
+            ),
+            ("empty", db_client::DatabaseDriver::MySQL, None, None),
+            ("other", db_client::DatabaseDriver::PostgreSQL, None, None),
+        ] {
+            let provider = std::sync::Arc::new(OneAnswer {
+                rows,
+                asked: asked.clone(),
+                busy: busy.clone(),
+            });
+            let config = db_client::ConnectionConfig {
+                label: label.to_string(),
+                driver,
+                auto_connect: false,
+                ..Default::default()
+            };
+            console.store.update(&mut console.cx, |store, cx| {
+                let id = config.id;
+                store.add_connected_for_test(config, provider, cx);
+                let databases = databases.map(|names| {
+                    let named = |name: &str| db_client::DatabaseInfo {
+                        name: name.to_string(),
+                    };
+                    names.into_iter().map(named).collect()
+                });
+                store.set_databases_for_test(id, databases);
+            });
+        }
+        console.store.update(&mut console.cx, |store, _| {
+            let own = store.connections().first().map(|own| own.config.id);
+            let databases = vec![db_client::DatabaseInfo {
+                name: "own".to_string(),
+            }];
+            store.set_databases_for_test(own.expect("the first one"), Some(databases));
+        });
+        // The list of databases has a field to search in.
+        console.cx.update(|_, cx| editor::init(cx));
+        console.cx.run_until_parked();
+        console.focus_editor();
+        console.press("ctrl-enter");
+        (console, asked)
+    }
+
+    fn offer_other_databases(console: &mut ChooserConsole) {
+        console.click("BUTTON-View");
+        console.cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        console.click("MENU_ITEM-Compare with Another Database…");
+        console.cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_statement_is_run_on_another_database_and_compared(cx: &mut TestAppContext) {
+        let sql = "SELECT id, name FROM names";
+        let (mut console, asked) = a_console_among_servers(cx, sql).await;
+        let left = console.result_view().expect("the result is open");
+        offer_other_databases(&mut console);
+        for (row, is_offered) in [
+            ("ANOTHER-DATABASE stage shop", true),
+            ("ANOTHER-DATABASE stage shop-qa", true),
+            ("ANOTHER-DATABASE empty own", true),
+            // It speaks another language.
+            ("ANOTHER-DATABASE other own", false),
+            // It is the one that was asked.
+            ("ANOTHER-DATABASE chooser own", false),
+        ] {
+            assert_eq!(console.cx.debug_bounds(row).is_some(), is_offered, "{row}");
+        }
+        console.cx.simulate_input("qa");
+        console.press("enter");
+        {
+            let asked = asked.lock().expect("the list");
+            let [(database, statement)] = asked.as_slice() else {
+                panic!("it is asked once, got {asked:?}");
+            };
+            assert_eq!(database, "shop-qa");
+            assert!(statement.contains(sql), "{statement}");
+        }
+
+        let comparison = opened_comparison(&console).expect("the comparison opens as a tab");
+        comparison.read_with(&console.cx, |view, _| {
+            assert_eq!(view.key_for_test(), ["id"], "the rows are paired by it");
+            assert_eq!(view.counts_for_test(), Some([1, 1, 1, 1]));
+        });
+        assert_eq!(
+            console.shown_result(),
+            left,
+            "what was read stays where it is"
+        );
+    }
+
+    fn opened_comparison(console: &ChooserConsole) -> Option<Entity<CompareDataView>> {
+        console.workspace.read_with(&console.cx, |workspace, cx| {
+            workspace.items_of_type::<CompareDataView>(cx).next()
+        })
+    }
+
+    #[gpui::test]
+    async fn an_answer_that_comes_late_is_compared_with_what_was_on_the_screen(
+        cx: &mut TestAppContext,
+    ) {
+        let (ready, busy) = smol::channel::bounded(1);
+        let sql = "SELECT id, name FROM names";
+        let (mut console, _) = a_console_among_busy_servers(cx, sql, Some(busy)).await;
+        let left = console.result_view().expect("the result is open");
+        offer_other_databases(&mut console);
+        console.cx.simulate_input("stage qa");
+        console.press("enter");
+        assert!(
+            opened_comparison(&console).is_none(),
+            "there is no answer yet"
+        );
+        // The tab goes on to something else in the meantime.
+        left.update(&mut console.cx, |view, cx| {
+            let other = db_client::schema::QueryResult {
+                columns: vec!["total".to_string()],
+                rows: vec![vec![Some("7".to_string())]],
+                rows_affected: 0,
+                execution_time_ms: 0,
+                timing: None,
+                raw_documents: None,
+            };
+            view.set_result(other, cx);
+        });
+        drop(ready);
+        console.cx.run_until_parked();
+        let comparison = opened_comparison(&console).expect("the comparison opens as a tab");
+        comparison.read_with(&console.cx, |view, _| {
+            assert_eq!(view.counts_for_test(), Some([1, 1, 1, 1]));
+        });
+    }
+
+    #[gpui::test]
+    async fn a_run_that_is_stopped_is_compared_with_nothing(cx: &mut TestAppContext) {
+        let (ready, busy) = smol::channel::bounded(1);
+        let sql = "SELECT id, name FROM names";
+        let (mut console, _) = a_console_among_busy_servers(cx, sql, Some(busy)).await;
+        let left = console.result_view().expect("the result is open");
+        offer_other_databases(&mut console);
+        console.cx.simulate_input("stage qa");
+        console.press("enter");
+        let pane = console.workspace.read_with(&console.cx, |workspace, cx| {
+            let panel = workspace.panel::<TerminalPanel>(cx).expect("the dock");
+            panel.read(cx).pane().expect("its pane")
+        });
+        let right = pane.read_with(&console.cx, |pane, _| {
+            let mut results = pane.items_of_type::<crate::result_view::ResultView>();
+            results.find(|view| *view != left).expect("the other tab")
+        });
+        right.update(&mut console.cx, |view, cx| view.stop_fill(cx));
+        drop(ready);
+        console.cx.run_until_parked();
+        assert!(opened_comparison(&console).is_none());
+    }
+
+    #[gpui::test]
+    async fn a_database_that_cannot_answer_says_why(cx: &mut TestAppContext) {
+        let sql = "SELECT id, name FROM names";
+        let (mut console, asked) = a_console_among_servers(cx, sql).await;
+        let left = console.result_view().expect("the result is open");
+        offer_other_databases(&mut console);
+        console.cx.simulate_input("empty");
+        console.press("enter");
+        assert_eq!(asked.lock().expect("the list").len(), 1);
+        assert!(opened_comparison(&console).is_none());
+        let shown = console.shown_result();
+        assert_ne!(shown, left);
+        let error = shown.read_with(&console.cx, |view, _| view.error.clone());
+        assert!(error.is_some_and(|error| error.contains("there is no such table")));
+    }
+
+    #[gpui::test]
+    async fn a_statement_that_changes_something_is_not_run_elsewhere(cx: &mut TestAppContext) {
+        let sql = "INSERT INTO names VALUES (5, 'eve')";
+        let (mut console, asked) = a_console_among_servers(cx, sql).await;
+        console
+            .cx
+            .dispatch_action(crate::result_view::CompareWithAnotherDatabase);
+        console.cx.run_until_parked();
+        let has_modal = console
+            .workspace
+            .update_in(&mut console.cx, |workspace, window, cx| {
+                workspace.has_active_modal(window, cx)
+            });
+        assert!(!has_modal, "nothing is offered");
+        assert!(asked.lock().expect("the list").is_empty());
     }
 
     fn foreign_key(

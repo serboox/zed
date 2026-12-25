@@ -1,4 +1,5 @@
 mod aerospike_view;
+mod another_database;
 mod compare_data;
 mod connection_view;
 mod console_statements;

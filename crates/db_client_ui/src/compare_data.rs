@@ -502,7 +502,8 @@ fn key_positions(columns: &[String], key: &[String]) -> HashSet<usize> {
 }
 
 pub(crate) struct Comparison {
-    pub(crate) title: SharedString,
+    /// What the two sides are called: a table, or the tab of a result.
+    pub(crate) names: [SharedString; 2],
     pub(crate) left: Arc<QueryResult>,
     pub(crate) right: Arc<QueryResult>,
     pub(crate) left_rows: LoadedRows,
@@ -513,7 +514,7 @@ pub(crate) struct Comparison {
 
 pub struct CompareDataView {
     focus_handle: FocusHandle,
-    title: SharedString,
+    names: [SharedString; 2],
     left: Arc<QueryResult>,
     right: Arc<QueryResult>,
     columns: AlignedColumns,
@@ -538,7 +539,7 @@ impl CompareDataView {
         });
         let mut this = Self {
             focus_handle: cx.focus_handle(),
-            title: comparison.title,
+            names: comparison.names,
             left: comparison.left,
             right: comparison.right,
             partial_rows_note: partial_rows_note(comparison.left_rows, comparison.right_rows)
@@ -611,6 +612,33 @@ impl CompareDataView {
     fn right_cell(&self, row: &RowDiff, column: usize) -> Option<&str> {
         let index = *self.columns.right_index.get(column)?;
         self.right.rows.get(row.right_row?)?.get(index)?.as_deref()
+    }
+
+    /// Which of the two a row is in that the other one lacks.
+    fn render_legend(&self) -> impl IntoElement {
+        let [left, right] = &self.names;
+        let side = |marker: &str, color: Color, name: &SharedString| {
+            h_flex()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    Label::new(marker.to_string())
+                        .size(LabelSize::Small)
+                        .color(color),
+                )
+                .child(
+                    Label::new(format!("only in {name}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+        };
+        h_flex()
+            .debug_selector(|| "COMPARE_LEGEND".to_string())
+            .min_w_0()
+            .gap_3()
+            .child(side("-", Color::Deleted, left))
+            .child(side("+", Color::Created, right))
     }
 
     fn render_rows(&self, range: Range<usize>, cx: &App) -> Vec<AnyElement> {
@@ -726,7 +754,8 @@ impl Item for CompareDataView {
     type Event = DismissEvent;
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        self.title.clone()
+        let [left, right] = &self.names;
+        format!("Compare: {left} vs {right}").into()
     }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
@@ -896,8 +925,10 @@ impl Render for CompareDataView {
                         h_flex()
                             .gap_3()
                             .items_center()
+                            .min_w_0()
                             .child(Label::new("Compare Data").size(LabelSize::Large))
                             .children(counts)
+                            .child(self.render_legend())
                             .when(self.is_comparing, |row| {
                                 row.child(
                                     Label::new("Comparing…")
@@ -1220,7 +1251,7 @@ mod tests {
         });
         let window = cx.add_window(|window, cx| {
             let comparison = Comparison {
-                title: "wide".into(),
+                names: ["left".into(), "right".into()],
                 left_rows: LoadedRows::of(&result),
                 right_rows: LoadedRows::of(&result),
                 left: result.clone(),

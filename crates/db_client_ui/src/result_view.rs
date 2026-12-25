@@ -1,3 +1,4 @@
+use crate::another_database::choose_another_database;
 use crate::compare_data::{CompareDataView, Comparison, LoadedRows};
 use crate::panel::{ComparePickCallback, ComparePickerView};
 use crate::store::{ConnectionStatus, DatabaseStore, ForeignKeysRead};
@@ -134,6 +135,9 @@ actions!(
         CopyAggregation,
         /// Compares the loaded rows of this result with those of another open result.
         CompareWithResult,
+        /// Runs the statement of this result on another database, of this connection or of
+        /// another one, and shows the two answers next to each other.
+        CompareWithAnotherDatabase,
         /// Toggles whether find hides rows without a match.
         ToggleFindFilterRows,
         /// Toggles the transposed view (columns become rows, records become columns).
@@ -1601,6 +1605,9 @@ pub struct ResultView {
     is_loading: bool,
     // The user's statement, kept so the grid can fetch further pages.
     base_sql: Option<String>,
+    // The statement that gave the rows that are shown. A filter or an order of the grid
+    // gives others than the statement above.
+    answered_sql: Option<String>,
     // Whether running that statement again could change something again.
     base_sql_may_write: bool,
     // Rows to load before pausing; chosen via the page-size selector.
@@ -1612,6 +1619,8 @@ pub struct ResultView {
     fill_cancel: Arc<AtomicBool>,
     // The running fill task; dropping it also cancels the fill.
     fill_task: Option<Task<()>>,
+    // Kept until this answer is there to be compared with another one.
+    waiting_comparison: Option<Subscription>,
     // Vertical scroll of the virtualized row list.
     scroll_handle: UniformListScrollHandle,
     // Horizontal scroll of the grid; bounds+offset map a click x to a column and
@@ -2119,12 +2128,14 @@ impl ResultView {
             workspace: None,
             is_loading: false,
             base_sql: None,
+            answered_sql: None,
             base_sql_may_write: false,
             fetch_target: DEFAULT_FETCH_TARGET,
             copy_format: CopyFormat::Tsv,
             loaded_rows: 0,
             fill_cancel: Arc::new(AtomicBool::new(false)),
             fill_task: None,
+            waiting_comparison: None,
             scroll_handle: UniformListScrollHandle::new(),
             h_scroll: gpui::ScrollHandle::new(),
             order: Vec::new(),
@@ -3235,6 +3246,53 @@ impl ResultView {
         self
     }
 
+    pub(crate) fn database_store(&self) -> Option<Entity<DatabaseStore>> {
+        self.store.as_ref()?.upgrade()
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.is_loading
+    }
+
+    /// What this result answers, unless asking it once more could change something.
+    pub(crate) fn statement_to_repeat(&self, cx: &App) -> Option<RepeatedStatement> {
+        let sql = self.answered_sql.clone()?;
+        if crate::store::may_change_something(self.driver(cx), &sql) {
+            return None;
+        }
+        Some(RepeatedStatement {
+            store: self.store.clone()?,
+            database: self.database.clone().unwrap_or_default(),
+            fetch_target: self.fetch_target,
+            sql,
+        })
+    }
+
+    /// Asks another database the same, for as many rows.
+    pub(crate) fn repeat(
+        &mut self,
+        statement: RepeatedStatement,
+        connection_id: ConnectionId,
+        database: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.store = Some(statement.store);
+        self.connection_id = Some(connection_id);
+        self.database = Some(database);
+        self.pending_history = self.record_history(statement.sql.trim(), QueryOutcome::Running);
+        self.set_base_sql(statement.sql, cx);
+        self.fetch_target = statement.fetch_target;
+        self.start_fill(cx);
+    }
+
+    pub(crate) fn wait_for_the_answer(&mut self, watching: Subscription) {
+        self.waiting_comparison = Some(watching);
+    }
+
+    pub(crate) fn stop_waiting(&mut self) -> Option<Subscription> {
+        self.waiting_comparison.take()
+    }
+
     pub fn connection_id(&self) -> Option<ConnectionId> {
         self.connection_id
     }
@@ -3244,7 +3302,7 @@ impl ResultView {
     }
 
     /// The loaded rows, when there are any columns to compare them by.
-    fn compared_side(&self, cx: &App) -> Option<ComparedSide> {
+    pub(crate) fn compared_side(&self, cx: &App) -> Option<ComparedSide> {
         let result = self
             .result
             .clone()
@@ -3412,7 +3470,7 @@ impl ResultView {
 
         let task = store.upgrade().map(|s| {
             s.update(cx, |store, cx| {
-                store.execute_query(conn_id, db.clone(), sql, cx)
+                store.execute_query(conn_id, db.clone(), sql.clone(), cx)
             })
         });
 
@@ -3431,7 +3489,7 @@ impl ResultView {
                 this.is_loading = false;
                 match outcome {
                     Ok(result) => {
-                        this.set_result(result, cx);
+                        this.set_answer(result, sql, cx);
                         this.show_notes(&notes, cx);
                     }
                     Err(err) => this.set_error(format_query_error(&err), cx),
@@ -3473,7 +3531,15 @@ impl ResultView {
         self.active_request == token
     }
 
+    /// Shows the rows with the statement that they answer.
+    pub(crate) fn set_answer(&mut self, result: QueryResult, sql: String, cx: &mut Context<Self>) {
+        self.set_result(result, cx);
+        self.answered_sql = Some(sql);
+    }
+
     pub fn set_result(&mut self, result: QueryResult, cx: &mut Context<Self>) {
+        self.waiting_comparison = None;
+        self.answered_sql = None;
         self.result = Some(Arc::new(result));
         self.reset_special_view();
         // A result that did not come from running a statement carries no
@@ -3909,6 +3975,7 @@ impl ResultView {
         // After `set_result`, which clears it: this result did come from
         // running a statement, and that statement's edge is the one to keep.
         self.statement_edge = edge;
+        self.answered_sql = self.base_sql.clone();
     }
 
     /// Shows beside the number of rows what the driver said about them.
@@ -3954,6 +4021,8 @@ impl ResultView {
         let may_write = self.base_sql_may_write;
 
         self.result = None;
+        self.answered_sql = Some(base_sql.clone());
+        self.waiting_comparison = None;
         self.reset_special_view();
         self.error = None;
         self.cancelled = None;
@@ -4059,8 +4128,10 @@ impl ResultView {
         }
     }
 
-    fn stop_fill(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_fill(&mut self, cx: &mut Context<Self>) {
         self.fill_cancel.store(true, Ordering::SeqCst);
+        // A part of the answer is not what was to be compared.
+        self.waiting_comparison = None;
         self.fill_task = None;
         self.lay_out_appended_rows();
         self.is_loading = false;
@@ -9098,8 +9169,12 @@ impl ResultView {
                                         .action("Go to Row", Box::new(GoToRow))
                                         .action("Copy Aggregation", Box::new(CopyAggregation))
                                         .action("Preview Pending Changes", Box::new(PreviewPendingChanges))
-                                        .entry("Compare with…", Some(Box::new(CompareWithResult)), move |window, cx| {
-                                            choose_result_to_compare_with(&compared, window, cx);
+                                        .entry("Compare with…", Some(Box::new(CompareWithResult)), {
+                                            let compared = compared.clone();
+                                            move |window, cx| choose_result_to_compare_with(&compared, window, cx)
+                                        })
+                                        .entry("Compare with Another Database…", Some(Box::new(CompareWithAnotherDatabase)), move |window, cx| {
+                                            choose_another_database(&compared, window, cx);
                                         })
                                         .separator()
                                         .action_checked("Pin Tab", Box::new(TogglePinResult), pinned)
@@ -12580,11 +12655,20 @@ const SCROLLBAR_THUMB_INSET: f32 = 3.0;
 const NO_OTHER_RESULT: &str =
     "No other result is open. Pin this tab to keep it, then run another statement.";
 
-struct ComparedSide {
-    title: SharedString,
-    result: Arc<QueryResult>,
-    rows: LoadedRows,
-    key: Vec<String>,
+/// A statement with what it takes to run it somewhere else.
+pub(crate) struct RepeatedStatement {
+    pub(crate) store: WeakEntity<DatabaseStore>,
+    pub(crate) database: String,
+    pub(crate) fetch_target: usize,
+    pub(crate) sql: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct ComparedSide {
+    pub(crate) title: SharedString,
+    pub(crate) result: Arc<QueryResult>,
+    pub(crate) rows: LoadedRows,
+    pub(crate) key: Vec<String>,
 }
 
 /// Every result tab of the window: those of the bottom dock, where the consoles
@@ -12636,7 +12720,14 @@ fn choose_result_to_compare_with(view: &WeakEntity<ResultView>, window: &mut Win
             return;
         };
         window.defer(cx, move |window, cx| {
-            open_comparison(&left, &right, window, cx);
+            let sides = left
+                .read(cx)
+                .compared_side(cx)
+                .zip(right.read(cx).compared_side(cx));
+            if let Some((left, right)) = sides {
+                let key = shared_key(&left.key, &right.key);
+                open_comparison(left, right, key, window, cx);
+            }
         });
     });
     workspace.update(cx, |workspace, cx| {
@@ -12646,22 +12737,22 @@ fn choose_result_to_compare_with(view: &WeakEntity<ResultView>, window: &mut Win
     });
 }
 
-fn open_comparison(
-    left: &Entity<ResultView>,
-    right: &Entity<ResultView>,
+pub(crate) fn open_comparison(
+    left: ComparedSide,
+    right: ComparedSide,
+    key: Vec<String>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (Some(left), Some(right), Some(workspace)) = (
-        left.read(cx).compared_side(cx),
-        right.read(cx).compared_side(cx),
-        Workspace::for_window(window, cx),
-    ) else {
+    let Some(workspace) = Workspace::for_window(window, cx) else {
         return;
     };
     let comparison = Comparison {
-        title: format!("Compare: {} vs {}", left.title, right.title).into(),
-        key: shared_key(&left.key, &right.key),
+        names: [left.title, right.title].map(|title| {
+            let name = title.strip_suffix(" — Results").unwrap_or(&title);
+            SharedString::from(name.to_string())
+        }),
+        key,
         left: left.result,
         right: right.result,
         left_rows: left.rows,
@@ -12674,7 +12765,7 @@ fn open_comparison(
 }
 
 /// The key both sides have, or none when only one is known or they differ.
-fn shared_key(left: &[String], right: &[String]) -> Vec<String> {
+pub(crate) fn shared_key(left: &[String], right: &[String]) -> Vec<String> {
     let has = |names: &[String], name: &String| {
         names
             .iter()
@@ -13935,6 +14026,14 @@ impl Render for ResultView {
                     choose_result_to_compare_with(&view, window, cx);
                 });
             }))
+            .on_action(
+                cx.listener(|_, _: &CompareWithAnotherDatabase, window, cx| {
+                    let view = cx.weak_entity();
+                    window.defer(cx, move |window, cx| {
+                        choose_another_database(&view, window, cx);
+                    });
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleFindFilterRows, _window, cx| {
                 this.toggle_find_filter_rows(cx);
             }))
